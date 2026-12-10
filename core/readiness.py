@@ -1,0 +1,216 @@
+"""Production readiness 8-check weighted scorecard evaluator."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+import sqlite3
+from typing import Any, Optional
+import urllib.parse
+
+
+def _score_status(score: int, statuses: list[str]) -> str:
+    if any(s == "FAIL" for s in statuses) or score < 50:
+        return "BLOCKED"
+    if any(s == "WARN" for s in statuses) or score < 85:
+        return "CAUTION"
+    return "READY"
+
+
+def evaluate_production_readiness(
+    *,
+    config: Any,
+    state: Any = None,
+    db: Any = None,
+    executor: Any = None,
+    rest_client: Any = None,
+    backup_dir: str | Path = "data/backups",
+) -> dict[str, Any]:
+    """Compute an 8-check 0-100 operational readiness scorecard."""
+    checks: list[dict[str, Any]] = []
+
+    def _add(cid: str, label: str, status: str, weight: int, detail: str) -> None:
+        checks.append(
+            {
+                "id": cid,
+                "name": label,
+                "status": status,
+                "ok": status == "PASS",
+                "weight": weight,
+                "detail": detail,
+            }
+        )
+
+    # 1. Database & WAL health (15)
+    if db is not None and callable(getattr(db, "get_storage_health", None)):
+        sh = db.get_storage_health()
+        st_map = {"ok": "PASS", "warn": "WARN", "critical": "FAIL"}
+        db_status = st_map.get(str(sh.get("status", "ok")).lower(), "WARN")
+        _add(
+            "db_health",
+            "SQLite WAL Storage",
+            db_status,
+            15,
+            f"{sh.get('total_mb', 0)} MB · avg write {sh.get('avg_write_ms', 0)} ms",
+        )
+    else:
+        _add("db_health", "SQLite WAL Storage", "FAIL", 15, "Database handle unavailable")
+
+    # 2. Admin token entropy (15)
+    tok = str(getattr(config, "bot_admin_token", "") or "")
+    if len(tok) >= 32 and "placeholder" not in tok.lower() and "changeme" not in tok.lower():
+        _add("admin_token", "Admin Token Strength", "PASS", 15, f"{len(tok)} chars configured")
+    elif len(tok) >= 16:
+        _add("admin_token", "Admin Token Strength", "WARN", 15, f"Short token ({len(tok)} < 32 chars)")
+    else:
+        _add("admin_token", "Admin Token Strength", "FAIL", 15, "Missing or weak BOT_ADMIN_TOKEN")
+
+    # 3. Core risk guard configuration & grid TP sizing alignment (15)
+    ex_cfg = getattr(config, "exchange", None)
+    testnet = bool(getattr(ex_cfg, "testnet", True))
+    risk = getattr(config, "risk", None)
+    paper = bool(getattr(risk, "paper_trading", True))
+    is_live_mainnet = (not testnet) and (not paper)
+    daily_max = float(getattr(risk, "daily_max_loss_usdt", 0.0) or 0.0)
+    sl_pct = float(getattr(risk, "stop_loss_pct", 0.0) or 0.0)
+    grid_enabled = bool(getattr(risk, "grid_tp_enabled", False))
+    order_quote = float(getattr(risk, "order_quote_usdt", 0.0) or 0.0)
+    sizing_mode = str(getattr(risk, "sizing_mode", "fixed") or "fixed").strip().lower()
+    if daily_max > 0.0 and sl_pct > 0.0:
+        if grid_enabled and sizing_mode in ("fixed", "fixed_usdt") and 0.0 < order_quote < 11.0:
+            _add(
+                "risk_guards",
+                "Risk Circuit Guards",
+                "FAIL" if is_live_mainnet else "WARN",
+                15,
+                f"SL {sl_pct:.2f}% · order_quote_usdt=${order_quote:.2f} too small for Grid TP minNotional (~$11)",
+            )
+        else:
+            _add(
+                "risk_guards",
+                "Risk Circuit Guards",
+                "PASS",
+                15,
+                f"SL {sl_pct:.2f}% · Daily max loss -${daily_max:.2f}",
+            )
+    else:
+        _add("risk_guards", "Risk Circuit Guards", "FAIL", 15, "Missing stop_loss_pct or daily_max_loss_usdt")
+
+    # 4. API weight headroom (10)
+    rl = getattr(rest_client, "rate_limiter", None) if rest_client is not None else None
+    if rl is not None and callable(getattr(rl, "snapshot", None)):
+        snap = rl.snapshot()
+        wpct = float(snap.get("weight_pct", 0.0))
+        w_st = "FAIL" if wpct >= 90.0 else "WARN" if wpct >= 75.0 else "PASS"
+        _add(
+            "api_weight",
+            "Binance Weight Headroom",
+            w_st,
+            10,
+            f"{snap.get('used_weight_1m', 0)}/{snap.get('max_weight_1m', 6000)} ({wpct:.1f}%)",
+        )
+    else:
+        _add("api_weight", "Binance Weight Headroom", "PASS", 10, "No weight pressure recorded")
+
+    # 5. Exchange symbol filters loaded (15)
+    flt_cache = getattr(executor, "filters", None) if executor is not None else None
+    symbols = list(getattr(getattr(config, "exchange", None), "symbols", []) or [])
+    if state is not None and callable(getattr(state, "get_monitored_symbols", None)):
+        mon = state.get_monitored_symbols()
+        if mon:
+            symbols = list(mon)
+    if flt_cache is not None and callable(getattr(flt_cache, "get_filters", None)) and symbols:
+        loaded = sum(1 for s in symbols if flt_cache.get_filters(s) is not None)
+        if loaded == len(symbols):
+            _add("exchange_filters", "Exchange Symbol Filters", "PASS", 15, f"{loaded}/{len(symbols)} loaded")
+        elif loaded > 0:
+            _add("exchange_filters", "Exchange Symbol Filters", "WARN", 15, f"{loaded}/{len(symbols)} loaded")
+        else:
+            _add("exchange_filters", "Exchange Symbol Filters", "FAIL", 15, "0 symbol filters loaded")
+    else:
+        _add("exchange_filters", "Exchange Symbol Filters", "WARN", 15, "Filter cache uninitialized")
+
+    # 6. Binance credentials vs mode (+ optional Live Mainnet shadow soak check) (10)
+    api_key = str(getattr(config, "binance_api_key", "") or "").strip()
+    has_api_key = bool(api_key and "placeholder" not in api_key.lower() and "your_" not in api_key.lower())
+    min_soak_raw = getattr(risk, "min_shadow_soak_trades", 0)
+    min_soak = int(min_soak_raw) if isinstance(min_soak_raw, (int, float)) and not isinstance(min_soak_raw, bool) else 0
+    if not has_api_key and not paper:
+        _add("credentials", "Exchange Credentials", "FAIL", 10, "Live trading requires API credentials")
+    elif not has_api_key and paper:
+        _add("credentials", "Exchange Credentials", "WARN", 10, "Paper mode active without API keys")
+    elif is_live_mainnet and min_soak > 0:
+        shadow_db = Path(str(getattr(risk, "shadow_db_path", "data/bot_shadow_mainnet.db") or "data/bot_shadow_mainnet.db"))
+        soak_trades = 0
+        if shadow_db.is_file():
+            try:
+                uri = f"file:{urllib.parse.quote(str(shadow_db.resolve()))}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+                try:
+                    row = conn.execute("SELECT COUNT(*) FROM positions WHERE status != 'OPEN'").fetchone()
+                    soak_trades = int(row[0]) if row else 0
+                finally:
+                    conn.close()
+            except Exception:
+                soak_trades = 0
+        if soak_trades < min_soak:
+            _add(
+                "credentials",
+                "Exchange Credentials",
+                "FAIL",
+                10,
+                f"Shadow soak {soak_trades}/{min_soak} closed trades required before Live Mainnet",
+            )
+        else:
+            _add(
+                "credentials",
+                "Exchange Credentials",
+                "PASS",
+                10,
+                f"API key present · shadow soak {soak_trades}/{min_soak}",
+            )
+    else:
+        _add("credentials", "Exchange Credentials", "PASS", 10, "API key present")
+
+    # 7. SQLite online backup freshness (10)
+    bdir = Path(backup_dir)
+    latest_age_h: Optional[float] = None
+    if bdir.is_dir():
+        archives = sorted(bdir.glob("bot_audit_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if archives:
+            latest_age_h = max(0.0, (datetime.now(timezone.utc).timestamp() - archives[0].stat().st_mtime) / 3600.0)
+    if latest_age_h is not None and latest_age_h <= 24.0:
+        _add("sqlite_backup", "SQLite Backup Freshness", "PASS", 10, f"Latest {latest_age_h:.1f}h ago")
+    elif latest_age_h is not None and latest_age_h <= 168.0:
+        _add("sqlite_backup", "SQLite Backup Freshness", "WARN", 10, f"Backup {latest_age_h / 24.0:.1f}d old")
+    else:
+        _add("sqlite_backup", "SQLite Backup Freshness", "WARN", 10, "No recent backup snapshot")
+
+    # 8. Outbound notifications configured (10)
+    notif = getattr(config, "notifications", None)
+    has_notif = bool(
+        notif
+        and (
+            (getattr(notif, "telegram_bot_token", "") and getattr(notif, "telegram_chat_id", ""))
+            or getattr(notif, "discord_webhook_url", "")
+            or getattr(notif, "alert_webhook_url", "")
+        )
+    )
+    if has_notif:
+        _add("notifications", "Outbound Alerting", "PASS", 10, "Telegram or Webhook active")
+    else:
+        _add("notifications", "Outbound Alerting", "WARN", 10, "No alert channel configured")
+
+    mult = {"PASS": 1.0, "WARN": 0.55, "FAIL": 0.0}
+    total_w = sum(c["weight"] for c in checks) or 100
+    raw_score = sum(c["weight"] * mult.get(c["status"], 0.0) for c in checks)
+    score = max(0, min(100, int(round((raw_score / total_w) * 100))))
+    status = _score_status(score, [c["status"] for c in checks])
+
+    return {
+        "score": score,
+        "status": status,
+        "live_arming_allowed": status != "BLOCKED",
+        "checks": checks,
+        "evaluated_at": datetime.now(timezone.utc).isoformat(),
+    }

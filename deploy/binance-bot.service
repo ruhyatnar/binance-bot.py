@@ -1,0 +1,39 @@
+[Unit]
+Description=Binance Spot Full-Stack Trading Bot (Bare-Metal)
+After=network-online.target time-sync.target chrony.service
+Wants=network-online.target time-sync.target chrony.service
+
+[Service]
+Type=simple
+User=<LINUX_USER>
+Group=<LINUX_USER>
+WorkingDirectory=/opt/binance_bot
+EnvironmentFile=/opt/binance_bot/.env
+ExecStart=/opt/binance_bot/venv/bin/python /opt/binance_bot/main.py
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+LimitNOFILE=65535
+
+# Hardening Bare-Metal
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+CapabilityBoundingSet=
+UMask=0077
+ReadWritePaths=/opt/binance_bot/data -/opt/binance_bot/logs /opt/binance_bot/config -/opt/binance_bot/.env -/opt/binance_bot/keys
+
+Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
+MemoryHigh=640M
+MemoryMax=896M
+CPUQuota=150%
+
+[Install]
+WantedBy=multi-user.target

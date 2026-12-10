@@ -1,0 +1,31 @@
+# Safe starting point. Local operator settings belong in config/config.yaml.
+exchange:
+  testnet: true
+  symbols:
+    - BTCUSDT
+    - SOLUSDT
+    - XRPUSDT
+  enable_microstructure_observer: false
+
+strategy:
+  enable_mtf_regime: false
+
+risk:
+  paper_trading: true
+  armed_for_live_orders: false
+  order_quote_usdt: 25.0
+  max_order_notional_usdt: 100.0
+  max_open_positions: 2
+  daily_max_loss_usdt: 50.0
+  stop_loss_pct: 1.5
+  enable_order_test_preflight: true
+
+server:
+  host: 127.0.0.1
+  port: 8000
+
+database:
+  path: data/bot_audit.db
+
+screener:
+  enabled: false

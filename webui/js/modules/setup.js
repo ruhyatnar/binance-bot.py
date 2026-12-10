@@ -1,0 +1,246 @@
+import { apiFetch } from "./api.js?v=10";
+import { closeConfigDrawer } from "./config-drawer.js?v=10";
+import { showBanner } from "./modals.js?v=10";
+import { state } from "./state.js?v=10";
+
+function getSelectedRadioValue(name, fallback) {
+  const el = document.querySelector(`input[name="${name}"]:checked`);
+  return el ? el.value : fallback;
+}
+
+function syncSetupAuthFields() {
+  const method = getSelectedRadioValue("setup-auth-method", "hmac");
+  const hmacGroup = document.getElementById("setup-hmac-group");
+  const edGroup = document.getElementById("setup-ed25519-group");
+  if (hmacGroup) hmacGroup.classList.toggle("hidden", method !== "hmac");
+  if (edGroup) edGroup.classList.toggle("hidden", method !== "ed25519");
+}
+
+export function closeSetupModal() {
+  const modal = document.getElementById("setup-modal");
+  const backdrop = document.getElementById("setup-backdrop");
+  if (modal) modal.classList.add("hidden");
+  if (backdrop) backdrop.classList.add("hidden");
+}
+
+export async function openSetupModal() {
+  const modal = document.getElementById("setup-modal");
+  const backdrop = document.getElementById("setup-backdrop");
+  if (!modal) return;
+  closeConfigDrawer();
+  const overlay = document.getElementById("setup-restart-overlay");
+  if (overlay) overlay.classList.add("hidden");
+  const saveStatus = document.getElementById("setup-save-status");
+  if (saveStatus) saveStatus.textContent = "";
+  const testResult = document.getElementById("setup-test-result");
+  if (testResult) testResult.textContent = "";
+  const clearNotifs = document.getElementById("setup-clear-notifs");
+  if (clearNotifs) clearNotifs.checked = false;
+
+  if (backdrop) backdrop.classList.remove("hidden");
+  modal.classList.remove("hidden");
+
+  try {
+    const info = await apiFetch(state.token, "/api/v1/setup/status");
+    if (info && info.mode) {
+      const modeRadio = document.querySelector(`input[name="setup-mode"][value="${info.mode}"]`);
+      if (modeRadio) modeRadio.checked = true;
+    }
+    if (info && info.auth_method) {
+      const authRadio = document.querySelector(`input[name="setup-auth-method"][value="${info.auth_method}"]`);
+      if (authRadio) authRadio.checked = true;
+    }
+    state.setupPrivateKeyPath = info && info.private_key_path ? String(info.private_key_path) : "";
+    const tgTokenInput = document.getElementById("setup-tg-token");
+    if (tgTokenInput) {
+      tgTokenInput.placeholder = info && info.has_telegram
+        ? "Configured (leave blank to keep)"
+        : "123456:ABC-DEF...";
+    }
+    const discordInput = document.getElementById("setup-discord-webhook");
+    if (discordInput) {
+      discordInput.placeholder = info && info.has_discord
+        ? "Configured (leave blank to keep)"
+        : "https://discord.com/api/webhooks/...";
+    }
+    const notifHint = document.getElementById("setup-notif-status");
+    if (notifHint) {
+      const parts = [];
+      if (info && info.has_telegram) parts.push("Telegram configured");
+      if (info && info.has_discord) parts.push("Discord configured");
+      notifHint.textContent = parts.length ? `${parts.join(" · ")} (leave blank to preserve)` : "";
+    }
+    const pubKeyPem = info && (info.public_key_pem || info.public_key);
+    if (pubKeyPem) {
+      const pubBox = document.getElementById("setup-pubkey-box");
+      if (pubBox) {
+        pubBox.textContent = pubKeyPem;
+        pubBox.classList.remove("hidden");
+      }
+    }
+  } catch {
+    // Keep modal open with defaults if status fetch is unavailable
+  }
+  syncSetupAuthFields();
+}
+
+async function pollHealthAndRebootstrap(onBootstrap) {
+  const deadline = Date.now() + 30000;
+  const overlay = document.getElementById("setup-restart-overlay");
+  const saveStatus = document.getElementById("setup-save-status");
+
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    try {
+      const res = await fetch("/api/v1/health", { cache: "no-store" });
+      if (res.ok) {
+        if (overlay) overlay.classList.add("hidden");
+        closeSetupModal();
+        if (typeof onBootstrap === "function") await onBootstrap();
+        showBanner("Setup saved and bot restarted.", "info");
+        return;
+      }
+    } catch {
+      // Server still restarting
+    }
+  }
+
+  if (overlay) overlay.classList.add("hidden");
+  if (saveStatus) {
+    saveStatus.textContent = "Restart timeout (30s). Please refresh the page or check server status.";
+  }
+}
+
+export function initSetupWizard(onBootstrap) {
+  const btnOpen = document.getElementById("btn-open-setup");
+  const btnSystem = document.getElementById("btn-system-setup");
+  const btnCancel = document.getElementById("btn-setup-cancel");
+  const setupBackdrop = document.getElementById("setup-backdrop");
+  const btnKeygen = document.getElementById("btn-setup-keygen");
+  const btnTest = document.getElementById("btn-setup-test");
+  const form = document.getElementById("setup-form");
+
+  if (btnOpen) btnOpen.addEventListener("click", openSetupModal);
+  if (btnSystem) btnSystem.addEventListener("click", openSetupModal);
+  if (btnCancel) btnCancel.addEventListener("click", closeSetupModal);
+  if (setupBackdrop) setupBackdrop.addEventListener("click", closeSetupModal);
+
+  document.querySelectorAll('input[name="setup-mode"]').forEach((radio) => {
+    radio.addEventListener("change", () => {
+      const testResult = document.getElementById("setup-test-result");
+      if (testResult) testResult.textContent = "";
+    });
+  });
+
+  document.querySelectorAll('input[name="setup-auth-method"]').forEach((radio) => {
+    radio.addEventListener("change", syncSetupAuthFields);
+  });
+
+  if (btnKeygen) {
+    btnKeygen.addEventListener("click", async () => {
+      const pubBox = document.getElementById("setup-pubkey-box");
+      btnKeygen.disabled = true;
+      try {
+        const res = await apiFetch(state.token, "/api/v1/setup/keygen", { method: "POST" });
+        state.setupPrivateKeyPath = res && res.private_key_path ? String(res.private_key_path) : "";
+        const pubKeyPem = res && (res.public_key_pem || res.public_key);
+        if (pubBox) {
+          pubBox.textContent = pubKeyPem || JSON.stringify(res, null, 2);
+          pubBox.classList.remove("hidden");
+        }
+      } catch (err) {
+        if (pubBox) {
+          pubBox.textContent = "Keygen failed: " + err.message;
+          pubBox.classList.remove("hidden");
+        }
+      } finally {
+        btnKeygen.disabled = false;
+      }
+    });
+  }
+
+  if (btnTest) {
+    btnTest.addEventListener("click", async () => {
+      const resultEl = document.getElementById("setup-test-result");
+      if (resultEl) resultEl.textContent = "Testing connection...";
+      btnTest.disabled = true;
+      try {
+        const authMethod = getSelectedRadioValue("setup-auth-method", "hmac");
+        const payload = {
+          mode: getSelectedRadioValue("setup-mode", "testnet_paper"),
+          auth_method: authMethod,
+          api_key: (document.getElementById("setup-api-key")?.value || "").trim(),
+          api_secret: (document.getElementById("setup-api-secret")?.value || "").trim(),
+        };
+        if (authMethod === "ed25519") {
+          payload.private_key_path = state.setupPrivateKeyPath || "keys/binance_ed25519.pem";
+        }
+        const res = await apiFetch(state.token, "/api/v1/setup/test-connection", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (resultEl) {
+          resultEl.textContent = res.ok
+            ? `Connected (${res.message || "OK"})`
+            : `Failed: ${res.error || res.message || "Unknown error"}`;
+        }
+      } catch (err) {
+        if (resultEl) resultEl.textContent = "Test failed: " + err.message;
+      } finally {
+        btnTest.disabled = false;
+      }
+    });
+  }
+
+  if (form) {
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const saveBtn = document.getElementById("btn-setup-save");
+      const saveStatus = document.getElementById("setup-save-status");
+      const overlay = document.getElementById("setup-restart-overlay");
+
+      if (saveStatus) saveStatus.textContent = "Saving configuration...";
+      if (saveBtn) saveBtn.disabled = true;
+
+      try {
+        const authMethod = getSelectedRadioValue("setup-auth-method", "hmac");
+        const payload = {
+          mode: getSelectedRadioValue("setup-mode", "testnet_paper"),
+          auth_method: authMethod,
+          api_key: (document.getElementById("setup-api-key")?.value || "").trim(),
+          api_secret: (document.getElementById("setup-api-secret")?.value || "").trim(),
+        };
+        const clearNotifs = Boolean(document.getElementById("setup-clear-notifs")?.checked);
+        if (clearNotifs) {
+          payload.clear_notifications = true;
+        } else {
+          const tgTok = (document.getElementById("setup-tg-token")?.value || "").trim();
+          const tgChat = (document.getElementById("setup-tg-chat-id")?.value || "").trim();
+          const discUrl = (document.getElementById("setup-discord-webhook")?.value || "").trim();
+          if (tgTok) payload.telegram_bot_token = tgTok;
+          if (tgChat) payload.telegram_chat_id = tgChat;
+          if (discUrl) payload.discord_webhook_url = discUrl;
+        }
+        if (authMethod === "ed25519") {
+          payload.private_key_path = state.setupPrivateKeyPath || "keys/binance_ed25519.pem";
+        }
+        const res = await apiFetch(state.token, "/api/v1/setup/complete", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (res && res.restarting) {
+          if (overlay) overlay.classList.remove("hidden");
+          await pollHealthAndRebootstrap(onBootstrap);
+        } else {
+          closeSetupModal();
+          if (typeof onBootstrap === "function") await onBootstrap();
+          showBanner("Setup saved.", "info");
+        }
+      } catch (err) {
+        if (saveStatus) saveStatus.textContent = "Save failed: " + err.message;
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
+      }
+    });
+  }
+}

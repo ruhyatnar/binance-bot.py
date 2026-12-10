@@ -1,0 +1,421 @@
+from __future__ import annotations
+
+from decimal import Decimal
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from fastapi.testclient import TestClient
+
+from core.config import AppConfig, load_config, validate_and_apply_runtime_patch
+from core.database import DatabaseManager as Database
+from core.state import SystemState as BotState
+from server.app import create_app
+
+
+def _make_test_app(tmp_path: Path):
+    cfg = load_config("config/config.yaml")
+    cfg.bot_admin_token = "test-secret-token"
+    cfg.database.path = str(tmp_path / "test.db")
+    cfg.strategy.symbols = ["BTCUSDT"]
+
+    db = Database(cfg.database.path)
+
+    state = BotState()
+
+    executor = MagicMock()
+    executor.ws_client = MagicMock()
+    executor.rest_client = MagicMock()
+    executor.notifier = MagicMock()
+
+    async def _fake_close_manual(position_id: int):
+        return {
+            "position_id": position_id,
+            "symbol": "BTCUSDT",
+            "status": "CLOSED",
+            "order": {"orderId": 101, "status": "FILLED"},
+        }
+
+    executor.close_position_manual = MagicMock(side_effect=_fake_close_manual)
+    executor.update_position_stops = MagicMock(
+        return_value={
+            "position_id": 1,
+            "symbol": "BTCUSDT",
+            "stop_loss_price": 49000.0,
+            "take_profit_price": 55000.0,
+        }
+    )
+    executor.ws_client.cancel_order = MagicMock(
+        return_value={"orderId": 999, "symbol": "BTCUSDT", "status": "CANCELED"}
+    )
+    executor.rest_client.get_klines = MagicMock(
+        return_value=[
+            [1700000000000, "50000", "50100", "49900", "50050", "10.0"],
+            [1700000060000, "50050", "50200", "50000", "50150", "12.0"],
+        ]
+    )
+
+    app = create_app(
+        config=cfg,
+        state=state,
+        db=db,
+        executor=executor,
+        config_path=str(tmp_path / "config.yaml"),
+    )
+    return app, db, cfg, executor
+
+
+def test_webui_control_endpoints(tmp_path: Path, monkeypatch):
+    app, db, _cfg, executor = _make_test_app(tmp_path)
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    with TestClient(app) as client:
+        # Unauthenticated request is rejected
+        assert client.get("/api/v1/audit-orders").status_code == 401
+
+        # 1. Close position (with idempotency)
+        r = client.post(
+            "/api/v1/positions/1/close",
+            headers={**headers, "Idempotency-Key": "close-1"},
+        )
+        assert r.status_code == 200
+        assert r.json()["status"] == "CLOSED"
+        r2 = client.post(
+            "/api/v1/positions/1/close",
+            headers={**headers, "Idempotency-Key": "close-1"},
+        )
+        assert r2.status_code == 200
+        assert executor.close_position_manual.call_count == 1
+
+        # 2. Update position stops
+        r = client.patch(
+            "/api/v1/positions/1/stops",
+            headers={**headers, "Idempotency-Key": "stops-1"},
+            json={"stop_loss_price": 49000.0, "take_profit_price": 55000.0},
+        )
+        assert r.status_code == 200
+        assert r.json()["stop_loss_price"] == 49000.0
+
+        # 3. Cancel order
+        r = client.delete(
+            "/api/v1/orders/BTCUSDT/999",
+            headers={**headers, "Idempotency-Key": "cancel-1"},
+        )
+        assert r.status_code == 200
+        assert r.json()["status"] == "canceled"
+        executor.ws_client.cancel_order.assert_called_once_with("BTCUSDT", 999)
+
+        # 4. System doctor & 5. System preflight (subprocesses mocked hermetically)
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="OK", stderr=""),
+        )
+        r = client.post("/api/v1/system/doctor", headers=headers)
+        assert r.status_code == 200
+        assert r.json()["ok"] is True
+
+        r = client.post("/api/v1/system/preflight", headers=headers)
+        assert r.status_code == 200
+        assert r.json()["ok"] is True
+
+        # 6. Test notification
+        r = client.post("/api/v1/system/test-notification", headers=headers)
+        assert r.status_code == 200
+        assert r.json()["sent"] is True
+        executor.notifier.notify.assert_called_once()
+
+        # 7. Audit orders
+        db.upsert_trade_audit(
+            order_id="12345",
+            symbol="BTCUSDT",
+            side="BUY",
+            order_type="MARKET",
+            price=50000.0,
+            quantity=0.01,
+            executed_qty=0.01,
+            status="FILLED",
+        )
+        r = client.get("/api/v1/audit-orders?limit=10", headers=headers)
+        assert r.status_code == 200
+        assert len(r.json()["orders"]) == 1
+        assert r.json()["orders"][0]["order_id"] == "12345"
+
+        # 8. Backtest run
+        monkeypatch.setattr(
+            "scripts.backtest.run_backtest",
+            lambda candles, config: {
+                "total_trades": 1,
+                "wins": 1,
+                "losses": 0,
+                "win_rate_pct": Decimal("100"),
+                "gross_pnl": Decimal("10.5"),
+                "net_pnl": Decimal("10.0"),
+                "max_drawdown": Decimal("0"),
+                "profit_factor": Decimal("999"),
+            },
+        )
+        r = client.post(
+            "/api/v1/backtest/run",
+            headers=headers,
+            json={"symbol": "BTCUSDT", "interval": "1m", "limit": 2},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["candles"] == 2
+        assert body["result"]["total_trades"] == 1
+        assert body["result"]["net_pnl"] == 10.0
+
+        # 8b. Backtest forwards optional fee_rate_pct and slippage_bps & rejects negative values
+        captured_kw: dict = {}
+
+        def _capture_bt(candles, config, **kwargs):
+            captured_kw.update(kwargs)
+            return {"total_trades": 0, "net_pnl": Decimal("0")}
+
+        monkeypatch.setattr("scripts.backtest.run_backtest", _capture_bt)
+        r_bt = client.post(
+            "/api/v1/backtest/run",
+            headers=headers,
+            json={"symbol": "BTCUSDT", "interval": "1m", "limit": 2, "fee_rate_pct": 0.05, "slippage_bps": 2.0},
+        )
+        assert r_bt.status_code == 200
+        assert captured_kw["fee_rate"] == Decimal("0.05") / Decimal("100")
+        assert captured_kw["slippage_bps"] == Decimal("2.0")
+
+        r_bad_bt = client.post(
+            "/api/v1/backtest/run",
+            headers=headers,
+            json={"symbol": "BTCUSDT", "interval": "1m", "limit": 2, "fee_rate": -0.01},
+        )
+        assert r_bad_bt.status_code == 400
+
+    db.close()
+
+
+def test_runtime_patch_session_windows_and_symbol_overrides():
+    cfg = load_config("config/config.yaml")
+    updated = validate_and_apply_runtime_patch(
+        cfg,
+        {
+            "risk": {"utc_session_windows": ["08:00-12:00", "13:30-17:00"]},
+            "strategy": {"symbol_overrides": {"ethusdt": {"gain_threshold_pct": 1.8}}},
+        },
+    )
+    assert updated["risk"]["utc_session_windows"] == ["08:00-12:00", "13:30-17:00"]
+    assert updated["strategy"]["symbol_overrides"] == {"ETHUSDT": {"gain_threshold_pct": 1.8}}
+
+    try:
+        validate_and_apply_runtime_patch(
+            cfg,
+            {"strategy": {"symbol_overrides": {"ETHUSDT": {"ema_fast": 5}}}},
+        )
+        assert False, "Expected ValueError for unknown symbol_overrides field"
+    except ValueError as exc:
+        assert "symbol_overrides" in str(exc)
+
+    try:
+        validate_and_apply_runtime_patch(cfg, {"risk": {"armed_for_live_orders": True}})
+        assert False, "Expected ValueError for armed_for_live_orders"
+    except ValueError as exc:
+        assert "armed_for_live_orders" in str(exc)
+
+
+def test_test_notification_with_real_notifier_manager(tmp_path: Path):
+    from core.notifier import NotifierManager
+
+    app, db, _cfg, executor = _make_test_app(tmp_path)
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    # No providers configured -> sent: False
+    executor.notifier = NotifierManager([])
+    with TestClient(app) as client:
+        r = client.post("/api/v1/system/test-notification", headers=headers)
+        assert r.status_code == 200
+        assert r.json() == {"sent": False, "detail": "No notification providers configured"}
+
+        # With a provider -> sent: True and provider.send called with 3 args (title, message, level)
+        provider = MagicMock()
+        executor.notifier = NotifierManager([provider])
+        r = client.post("/api/v1/system/test-notification", headers=headers)
+        assert r.status_code == 200
+        assert r.json() == {"sent": True, "detail": "Test notification dispatched"}
+        provider.send.assert_called_once_with(
+            "webui_test",
+            "Binance Bot WebUI",
+            "Test notification from Binance Bot WebUI",
+            "INFO",
+        )
+
+    db.close()
+
+
+def test_audit_orders_when_db_is_none(tmp_path: Path):
+    cfg = load_config("config/config.yaml")
+    cfg.bot_admin_token = "test-secret-token"
+    app = create_app(config=cfg, state=BotState(), db=None, executor=None)
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    with TestClient(app) as client:
+        r = client.get("/api/v1/audit-orders", headers=headers)
+        assert r.status_code == 200
+        assert r.json() == {"orders": []}
+
+
+def test_backtest_run_rest_client_fallback_and_trades(tmp_path: Path):
+    cfg = load_config("config/config.yaml")
+    cfg.bot_admin_token = "test-secret-token"
+    cfg.strategy.symbols = ["BTCUSDT"]
+
+    fallback_rest = MagicMock()
+    fallback_rest.get_klines = MagicMock(
+        return_value=[
+            [1700000000000, "50000", "50100", "49900", "50050", "10.0"],
+            [1700000060000, "50050", "50200", "50000", "50150", "12.0"],
+        ]
+    )
+    app = create_app(config=cfg, state=BotState(), db=None, executor=None, rest_client=fallback_rest)
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/v1/backtest/run",
+            headers=headers,
+            json={"symbol": "BTCUSDT", "interval": "1m", "limit": 2},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["candles"] == 2
+        assert isinstance(body["result"]["trades"], list)
+        fallback_rest.get_klines.assert_called_once_with("BTCUSDT", "1m", 2)
+
+
+def test_favicon_and_logs_endpoints(tmp_path: Path):
+    cfg = load_config("config/config.yaml")
+    cfg.bot_admin_token = "test-secret-token"
+    state = BotState()
+    state.add_log("INFO", "hello info")
+    state.add_log("WARNING", "hello warn")
+    state.add_log("ERROR", "hello error")
+
+    app = create_app(config=cfg, state=state, db=None, executor=None)
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    with TestClient(app) as client:
+        fav = client.get("/favicon.ico")
+        assert fav.status_code in (200, 204)
+
+        assert client.get("/api/v1/logs").status_code == 401
+        r_all = client.get("/api/v1/logs?limit=10", headers=headers)
+        assert r_all.status_code == 200
+        assert len(r_all.json()["logs"]) == 3
+
+        r_warn = client.get("/api/v1/logs?limit=10&level=warning", headers=headers)
+        assert r_warn.status_code == 200
+        logs = r_warn.json()["logs"]
+        assert len(logs) == 1
+        assert logs[0]["level"] == "WARNING"
+        assert logs[0]["message"] == "hello warn"
+
+
+def test_system_doctor_passes_skip_port_and_config(tmp_path: Path, monkeypatch):
+    import subprocess
+
+    cfg = load_config("config/config.yaml")
+    cfg.bot_admin_token = "test-secret-token"
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("exchange:\n  testnet: true\n", encoding="utf-8")
+
+    captured_cmd: list[str] = []
+
+    def _fake_run(cmd, **kwargs):
+        captured_cmd.extend(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    app = create_app(config=cfg, state=BotState(), config_path=str(cfg_file))
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    with TestClient(app) as client:
+        r = client.post("/api/v1/system/doctor", headers=headers)
+        assert r.status_code == 200
+        assert r.json()["ok"] is True
+        assert "--skip-port" in captured_cmd
+        assert "--config" in captured_cmd
+        assert str(cfg_file) in captured_cmd
+
+
+def test_screener_refresh_cooldown_and_status_config_payload(tmp_path: Path):
+    cfg = load_config("config/config.yaml")
+    cfg.bot_admin_token = "test-secret-token"
+    state = BotState()
+    state.set_screener_snapshot({"enabled": True, "mode": "DYNAMIC", "active_symbols": ["ETHUSDT"]})
+
+    calls = {"count": 0}
+
+    async def _on_refresh():
+        calls["count"] += 1
+        snap = {"enabled": True, "mode": "DYNAMIC", "active_symbols": ["SOLUSDT"]}
+        state.set_screener_snapshot(snap)
+        return snap
+
+    app = create_app(
+        config=cfg,
+        state=state,
+        on_screener_refresh=_on_refresh,
+    )
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    with TestClient(app) as client:
+        assert client.post("/api/v1/screener/refresh").status_code == 401
+
+        r_cfg = client.get("/api/v1/config", headers=headers)
+        assert r_cfg.status_code == 200
+        assert "screener" in r_cfg.json()
+
+        r1 = client.post("/api/v1/screener/refresh", headers=headers)
+        assert r1.status_code == 200
+        assert r1.json()["status"] == "refreshed"
+        assert r1.json()["screener"]["active_symbols"] == ["SOLUSDT"]
+        assert calls["count"] == 1
+
+        # Second call within 15s cooldown returns 429
+        r2 = client.post("/api/v1/screener/refresh", headers=headers)
+        assert r2.status_code == 429
+
+        r_status = client.get("/api/v1/status", headers=headers)
+        assert r_status.status_code == 200
+        assert r_status.json()["screener"]["active_symbols"] == ["SOLUSDT"]
+
+
+def test_status_endpoint_exposes_active_circuit_breakers(tmp_path: Path):
+    from core.risk_manager import RiskManager
+
+    cfg = load_config("config/config.yaml")
+    cfg.bot_admin_token = "test-secret-token"
+    cfg.risk.daily_max_loss_usdt = 1.0
+    state = BotState()
+    state.set_daily_pnl(-3.25)
+
+    executor = MagicMock()
+    executor.risk_manager = RiskManager(cfg.risk, state)
+    executor.ws_client = None
+
+    app = create_app(
+        config=cfg,
+        state=state,
+        executor=executor,
+        config_path=str(tmp_path / "config.yaml"),
+    )
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    with TestClient(app) as client:
+        r_status = client.get("/api/v1/status", headers=headers)
+        assert r_status.status_code == 200
+        guards = r_status.json()["risk_guards"]
+        assert guards["circuit_breaker_active"] is True
+        assert guards["daily_loss_breaker_active"] is True
+        assert guards["daily_pnl"] == -3.25
+        assert guards["daily_max_loss_usdt"] == 1.0
+        assert any(b["code"] == "daily_loss_circuit_breaker" for b in guards["active_breakers"])
