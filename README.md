@@ -26,6 +26,7 @@ Buka `http://127.0.0.1:8000/ui`. Simpan kredensial hanya di `.env` atau `keys/`;
 ## Dokumentasi
 
 - [Panduan project](docs/PROJECT_GUIDE.md) — struktur direktori, arsitektur, strategi, workflow operasi/pengembangan, status, dan pekerjaan tertunda.
+- [Troubleshooting](docs/PROJECT_GUIDE.md#8-troubleshooting) — diagnosis instalasi, startup, koneksi Binance, WebUI, dan operasi.
 - [Rencana Fase 3: pengumpulan dan evaluasi microstructure](docs/superpowers/plans/2026-12-10-phase3-microstructure-draft.md).
 - [Rencana Fase 4: integrated replay offline](docs/superpowers/plans/2026-12-10-phase4-integrated-replay-draft.md).
 

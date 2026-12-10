@@ -8,7 +8,7 @@ Project ini menjalankan bot Binance Spot, mengumpulkan data pasar, mengevaluasi 
 
 WebUI/API adalah control plane administratif. Simpan `BOT_ADMIN_TOKEN` secara privat, ikat server ke loopback kecuali ada deployment terproteksi, dan akses VPS melalui SSH tunnel/VPN. Gunakan API key tanpa izin withdraw, IP allowlist, dan kredensial khusus Testnet untuk pengujian. `config/config.yaml`, `.env`, private keys, audit DB, logs, serta data collector adalah state lokal dan tidak boleh dikomit.
 
-Dokumentasi ini tidak khawatirkan hasil trading sebagai jaminan. Backtest, Testnet, paper broker, serta telemetry riset tidak membuktikan profitabilitas atau kesiapan Mainnet.
+Dokumentasi ini tidak menjanjikan hasil trading. Backtest, Testnet, paper broker, serta telemetry riset tidak membuktikan profitabilitas atau kesiapan Mainnet.
 
 ## 2. Peta direktori dan kepemilikan
 
@@ -110,7 +110,50 @@ API groups meliputi health/status, candles, control toggle/panic-exit, positions
 
 SQLite audit/history memakai `data/bot_audit.db`; konfigurasi dapat menunjuk DB lain. File data microstructure berada di `data/microstructure/` sebagai gzip JSONL per partisi. Logs, database, lock files, research partitions, report runs, dan keypair bersifat lokal. `.gitignore` sengaja mengecualikan semuanya.
 
-## 8. Status pengembangan dan hasil terbaru
+## 8. Troubleshooting
+
+Mulai dari pemeriksaan lokal yang tidak menghubungi Binance atau mengubah konfigurasi:
+
+```bash
+./venv/bin/python main.py doctor --skip-rest --skip-port
+```
+
+Doctor memeriksa pemuatan konfigurasi, kelengkapan `.env`, izin file sensitif, SQLite WAL, bind safety, dan placeholder kredensial. Opsi `--skip-port` penting bila bot sedang berjalan: port yang sudah dipakai oleh bot adalah normal, tetapi akan dianggap tidak tersedia untuk proses baru. Setelah pemeriksaan lokal lulus, pemeriksaan REST dan offset waktu dapat dijalankan dengan `./venv/bin/python main.py doctor --skip-port`; ini menghubungi Binance sesuai mode Testnet/Mainnet pada konfigurasi. `./venv/bin/python main.py preflight` adalah probe read-only tambahan. Jangan jalankan dua instance bot untuk mengatasi masalah startup.
+
+| Gejala | Pemeriksaan dan tindakan |
+|---|---|
+| `venv/bin/python` atau dependency tidak ditemukan | Jalankan dari direktori project dan pastikan virtualenv ada. Buat/perbaiki environment melalui `./install.sh`; bila instalasi manual, buat venv dan pasang `requirements.txt` sesuai bagian instalasi. Jalankan command Python dengan `./venv/bin/python`, bukan Python global. |
+| `Configuration file not found`, YAML tidak valid, atau startup berhenti saat memuat config | Pastikan `config/config.yaml` tersedia dan valid. Bila file belum ada, salin template dengan `cp config/config.example.yaml config/config.yaml`; jangan menimpa konfigurasi operator yang sudah ada. Jalankan doctor untuk melihat kesalahan pemuatan. Periksa indentation YAML serta nilai mode Testnet/paper yang memang dimaksud. |
+| `ModuleNotFoundError` saat menjalankan script | Gunakan entrypoint package, misalnya `./venv/bin/python -m scripts.run_microstructure_collector --help` atau `./venv/bin/python -m scripts.microstructure_replay --help`, dari root project. Pemanggilan file script secara langsung dapat membuat root project tidak masuk ke import path. |
+| Port WebUI sudah digunakan | Periksa pemilik port, misalnya `ss -ltnp 'sport = :8000'`. Jika itu instance bot yang memang diinginkan, jangan start instance kedua dan jalankan doctor dengan `--skip-port`. Jika prosesnya tidak dikenal, identifikasi dan hentikan hanya setelah dipastikan aman; jangan membunuh proses berdasarkan nomor port tanpa verifikasi. |
+| Health endpoint tidak merespons | Coba `curl -fsS http://127.0.0.1:8000/api/v1/health`, lalu periksa status proses/service dan log startup. Pastikan host/port pada config cocok dengan URL yang diuji; jika bind hanya loopback, akses dari mesin lain tidak akan berhasil tanpa SSH tunnel/VPN atau konfigurasi jaringan yang disengaja. |
+| API/WebUI memberi 401/unauthorized | Pastikan token admin yang digunakan cocok dengan `BOT_ADMIN_TOKEN` pada `.env` runtime dan konfigurasi yang sedang dibaca service. Saat token kosong, startup dapat membuat token dan menyimpannya ke `.env`. Jangan menaruh token di URL, issue, screenshot, atau output terminal yang dibagikan. |
+| Binance REST/auth gagal atau order ditolak | Pastikan jaringan dan mode exchange pada config sesuai dengan kredensial (Testnet key untuk Testnet), kredensial tidak berupa placeholder, permission Spot tepat, dan konfigurasi HMAC/Ed25519 konsisten. Untuk Ed25519, periksa path private key dan bahwa public key terkait sudah didaftarkan pada akun. Jangan kirim secret/key saat meminta bantuan. Baca pesan error yang sudah disamarkan di doctor/log. |
+| Doctor melaporkan offset jam besar atau timestamp error | Periksa sinkronisasi waktu sistem (`timedatectl status`) dan layanan NTP/chrony. Sinkronkan jam sebelum mengulang probe; jangan memperbesar `recv_window` sebagai pengganti memperbaiki clock drift. |
+| Bot hidup tetapi tidak membuka trade | Status `running` hanya berarti proses berjalan, bukan bahwa sinyal atau order pasti terjadi. Periksa status WebUI/log dan diagnostik kandidat untuk alasan skip; pastikan market data tidak stale, symbol aktif/valid, saldo dan minimum notional terpenuhi, serta tidak ada cooldown, batas posisi/loss, session window, readiness, atau order guard yang menolak entry. Jangan menonaktifkan hard risk limits atau memaksa order untuk membuat aktivitas terlihat. |
+| WebSocket/data pasar stale atau putus-sambung | Periksa konektivitas keluar, log reconnect, jam sistem, serta apakah simbol dan interval candle valid. Biarkan mekanisme reconnect bekerja; jangan membuat instance tambahan. Jika status tidak pulih, simpan waktu/gejala dan log yang sudah disamarkan sebelum restart terencana. |
+| Binance rate-limit (429) atau IP ban (418) | Kurangi atau hentikan permintaan manual dan biarkan backoff aplikasi bekerja. Hindari loop restart atau menjalankan banyak probe/instance sekaligus. Untuk 418, tunggu sampai ban berakhir dan tinjau pola request sebelum mencoba lagi. |
+| SQLite busy/WAL atau state tidak konsisten | Pastikan hanya satu instance memakai file database/runtime yang sama. Jangan hapus `data/bot_audit.db`, file `-wal`/`-shm`, atau lock file ketika proses masih hidup. Ambil backup yang konsisten dan periksa database hanya setelah menghentikan service dengan tertib; eskalasi bila pemeriksaan WAL tetap gagal. |
+| systemd service gagal start/restart | Periksa `systemctl status binance-bot --no-pager` dan `journalctl -u binance-bot -n 100 --no-pager`. Unit di `deploy/binance-bot.service` adalah template: sesuaikan `<LINUX_USER>`, `WorkingDirectory`, `EnvironmentFile`, `ExecStart`, serta `ReadWritePaths` dengan instalasi sebelum dipasang. Pastikan user service dapat membaca `.env`/key dan menulis ke direktori runtime. |
+| Tes Playwright gagal atau mengubah bot | Jalankan E2E hanya terhadap instance disposable yang terisolasi, dengan akun/data uji, dan set `BOT_E2E_URL` ke target itu. Tes dapat mengubah config, toggle, atau memicu panic-exit; jangan arahkan ke bot aktif. Untuk backend, `npm test` menjalankan pytest. |
+| Arsip collector gagal `gzip -t` atau replay menolak dataset | Jangan gunakan partisi yang masih ditulis atau arsip yang gagal integritas. Pertahankan file asli untuk diagnosis; hanya gunakan partisi yang sudah ditutup dan lolos validasi integritas/schema sesuai rencana fase. Jangan menganggap file parsial sebagai dataset valid. |
+
+### Pemeriksaan proses dan log
+
+Untuk eksekusi foreground, jalankan `./venv/bin/python main.py` dari root project dan baca output terminal. Untuk service systemd:
+
+```bash
+systemctl status binance-bot --no-pager
+journalctl -u binance-bot -n 100 --no-pager
+```
+
+Nama unit bisa berbeda jika operator mengubah nama saat instalasi. Health endpoint di atas tidak memerlukan token; endpoint administratif dan log API memerlukannya. Sebelum membagikan log/diagnostik, hapus API key, secret, token, private key, alamat IP sensitif, dan informasi akun. Jangan menyalin `.env`, `config/config.yaml`, atau key ke laporan.
+
+### Kumpulkan bukti untuk debugging
+
+Sertakan sistem operasi, cara menjalankan (foreground/systemd), langkah reproduksi, waktu kejadian beserta zona waktu, output `doctor --skip-rest --skip-port`, health/status ringkas, dan potongan log yang telah disamarkan. Jangan sertakan file database, kredensial, screenshot yang mengandung token, atau dump konfigurasi runtime.
+
+## 9. Status pengembangan dan hasil terbaru
 
 ### Yang sudah ada di codebase
 
@@ -132,7 +175,7 @@ Health endpoint localhost pada **2026-12-10 18:52 WIB** merespons `running=true`
 
 Rincian protokol, input, split, syarat, checklist, dan alur CLI terdapat di dua draft fase yang ditautkan pada README. Jangan memakai partisi aktif/tidak lengkap, data sintetis, atau data Testnet untuk menggantikan arsip riset Mainnet publik.
 
-## 9. Peta dokumentasi dan riwayat rencana
+## 10. Peta dokumentasi dan riwayat rencana
 
 `README.md` berisi start cepat dan pointer; panduan ini adalah sumber utama struktur/workflow/status. Dokumen lama 3 Desember (audit-fixes, migrasi SDK, dan rencana/desain installer) dihapus karena sudah usang terhadap source/test sekarang. Detail yang masih berguna dirangkum di sini. Hanya roadmap Fase 3 dan Fase 4 yang dipertahankan sebagai rencana aktif.
 
