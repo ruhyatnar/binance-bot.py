@@ -1916,10 +1916,10 @@ def cli_main(argv: list[str] | None = None) -> int:
         try:
             try:
                 import uvloop  # type: ignore[import-not-found]
-
-                rc = asyncio.run(run_bot(), loop_factory=uvloop.new_event_loop)
             except ImportError:
                 rc = asyncio.run(run_bot())
+            else:
+                rc = uvloop.run(run_bot())
         except (FileNotFoundError, ValueError, yaml.YAMLError) as exc:
             print(f"Startup configuration error: {exc}", file=sys.stderr)
             return 1
