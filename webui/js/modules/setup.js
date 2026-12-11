@@ -1,5 +1,5 @@
 import { apiFetch } from "./api.js?v=10";
-import { closeConfigDrawer } from "./config-drawer.js?v=10";
+import { closeConfigDrawer } from "./config-drawer.js?v=11";
 import { showBanner } from "./modals.js?v=10";
 import { state } from "./state.js?v=10";
 

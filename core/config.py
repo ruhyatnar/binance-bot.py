@@ -552,10 +552,7 @@ def load_config(
     private_key_env = os.environ.get("BINANCE_PRIVATE_KEY_PATH", "").strip()
     binance_private_key_path = private_key_env if private_key_env else None
 
-    if "cooldown_seconds" in nt_raw and nt_raw["cooldown_seconds"] is not None:
-        notify_cooldown = float(nt_raw["cooldown_seconds"])
-    else:
-        notify_cooldown = float(os.environ.get("NOTIFY_COOLDOWN_SECONDS", "30.0"))
+    notify_cooldown = float(nt_raw.get("cooldown_seconds", 30.0))
     _require_non_negative("notifications.cooldown_seconds", notify_cooldown)
 
     notifications = NotificationConfig(
@@ -981,6 +978,9 @@ def _coerce_and_validate_field(
     value: Any,
     current: Any,
 ) -> Any:
+    if section == "exchange" and name == "symbols":
+        return _normalize_symbols(value)
+
     if section == "risk" and name == "utc_session_windows":
         return _normalize_utc_session_windows(value)
 
@@ -1027,7 +1027,18 @@ def _coerce_and_validate_field(
     else:
         raise ValueError(f"Config '{section}.{name}' is not editable at runtime")
 
-    if section == "strategy":
+    if section == "exchange":
+        if name in {"recv_window_ms", "ws_stale_seconds", "request_timeout_sec"}:
+            _require_positive(f"{section}.{name}", coerced)
+        elif name == "engine_poll_interval_seconds" and not 0.05 <= coerced <= 60.0:
+            raise ValueError(f"Config '{section}.{name}' must be between 0.05 and 60.0")
+        elif name == "kline_refresh_interval_seconds" and coerced < 5.0:
+            raise ValueError(f"Config '{section}.{name}' must be >= 5.0")
+        elif name == "htf_refresh_interval_seconds" and coerced < 10.0:
+            raise ValueError(f"Config '{section}.{name}' must be >= 10.0")
+        elif name == "reconcile_interval_seconds" and coerced < 5.0:
+            raise ValueError(f"Config '{section}.{name}' must be >= 5.0")
+    elif section == "strategy":
         if name in _POSITIVE_STRATEGY_FIELDS:
             _require_positive(f"{section}.{name}", coerced)
         elif name in _NON_NEGATIVE_STRATEGY_FIELDS:
@@ -1070,31 +1081,33 @@ def _coerce_and_validate_field(
         elif name in _NON_NEGATIVE_SCREENER_FIELDS:
             _require_non_negative(f"{section}.{name}", coerced)
         _validate_screener_field_bounds(name, coerced)
+    elif section == "server":
+        if name == "port" and not 1 <= coerced <= 65535:
+            raise ValueError("Config 'server.port' must be between 1 and 65535")
+        if name == "ws_push_interval_seconds":
+            _require_positive(f"{section}.{name}", coerced)
+        if name == "max_ws_clients":
+            _require_positive(f"{section}.{name}", coerced)
+    elif section == "notifications" and name == "cooldown_seconds":
+        _require_non_negative(f"{section}.{name}", coerced)
     return coerced
-
-
-_NON_EDITABLE_RISK_FIELDS = frozenset(
-    {
-        "paper_trading",
-        "shadow_db_path",
-        "local_paper_broker_on_testnet",
-        "enforce_readiness_arming_gate",
-        "min_shadow_soak_trades",
-    }
-)
 
 
 def validate_and_apply_runtime_patch(
     config: AppConfig,
     patch: dict[str, Any],
 ) -> dict[str, Any]:
-    """Validate and apply a whitelisted runtime config patch to strategy/risk/screener."""
+    """Validate and apply an authenticated configuration patch."""
     if not isinstance(patch, dict) or not patch:
         raise ValueError("Patch payload must be a non-empty JSON object")
 
     allowed_sections = {
+        "exchange": config.exchange,
         "strategy": config.strategy,
         "risk": config.risk,
+        "server": config.server,
+        "database": config.database,
+        "notifications": config.notifications,
         "screener": config.screener,
     }
     for section in patch:
@@ -1103,20 +1116,16 @@ def validate_and_apply_runtime_patch(
         if not isinstance(patch[section], dict):
             raise ValueError(f"Section '{section}' must be an object")
 
-    staged: dict[str, dict[str, Any]] = {"strategy": {}, "risk": {}, "screener": {}}
+    staged: dict[str, dict[str, Any]] = {section: {} for section in allowed_sections}
     for section, updates in patch.items():
         target = allowed_sections[section]
-        valid_fields = {
-            f.name for f in fields(target) if f.name != "armed_for_live_orders"
-        }
+        valid_fields = {f.name for f in fields(target)}
+        if section == "notifications":
+            valid_fields = {"cooldown_seconds"}
         for key, raw_val in updates.items():
             if key not in valid_fields:
                 raise ValueError(f"Field '{section}.{key}' is not editable at runtime")
             current_val = getattr(target, key)
-            if section == "risk" and key in _NON_EDITABLE_RISK_FIELDS:
-                if type(raw_val) is type(current_val) and raw_val == current_val:
-                    continue
-                raise ValueError(f"Field 'risk.{key}' is not editable at runtime")
             staged[section][key] = _coerce_and_validate_field(
                 section, key, raw_val, current_val
             )
@@ -1167,15 +1176,24 @@ def validate_and_apply_runtime_patch(
         for key, val in updates.items():
             setattr(target, key, val)
 
+    return editable_config_payload(config)
+
+
+def editable_config_payload(config: AppConfig) -> dict[str, Any]:
+    """Return user-configurable values without exposing credentials."""
     return {
+        "exchange": asdict(config.exchange),
         "strategy": asdict(config.strategy),
         "risk": asdict(config.risk),
+        "server": asdict(config.server),
+        "database": asdict(config.database),
+        "notifications": {"cooldown_seconds": config.notifications.cooldown_seconds},
         "screener": asdict(config.screener),
     }
 
 
 def save_config_atomic(config: AppConfig, config_path: str) -> None:
-    """Atomically persist strategy, risk, and screener sections to YAML via temp file + os.replace."""
+    """Atomically persist non-credential configuration to YAML."""
     target = Path(config_path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1185,9 +1203,17 @@ def save_config_atomic(config: AppConfig, config_path: str) -> None:
         if isinstance(loaded, dict):
             existing = loaded
 
-    existing["strategy"] = asdict(config.strategy)
-    existing["risk"] = asdict(config.risk)
-    existing["screener"] = asdict(config.screener)
+    existing.update(
+        {
+            "exchange": asdict(config.exchange),
+            "strategy": asdict(config.strategy),
+            "risk": asdict(config.risk),
+            "server": asdict(config.server),
+            "database": asdict(config.database),
+            "notifications": {"cooldown_seconds": config.notifications.cooldown_seconds},
+            "screener": asdict(config.screener),
+        }
+    )
 
     tmp_path: Optional[str] = None
     try:

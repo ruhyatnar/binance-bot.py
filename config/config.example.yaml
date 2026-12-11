@@ -1,31 +1,171 @@
-# Safe starting point. Local operator settings belong in config/config.yaml.
+# Complete non-secret configuration template. Credentials belong in .env.
 exchange:
   testnet: true
   symbols:
     - BTCUSDT
     - SOLUSDT
     - XRPUSDT
+  recv_window_ms: 5000
+  ws_stale_seconds: 20.0
+  request_timeout_sec: 3.0
+  engine_poll_interval_seconds: 0.5
+  kline_refresh_interval_seconds: 30.0
+  htf_refresh_interval_seconds: 60.0
+  reconcile_interval_seconds: 30.0
+  enable_ws_klines: true
   enable_microstructure_observer: false
 
 strategy:
+  gain_threshold_pct: 2.5
+  window_seconds: 300
+  min_volume_multiplier: 1.5
+  max_spread_pct: 0.25
+  kline_interval: 1m
+  kline_limit: 100
   enable_mtf_regime: false
+  mtf_ema_period: 50
+  mtf_kline_interval: 15m
+  mtf_slope_bars: 2
+  chase_guard_pct: 0.0
+  knife_guard_pct: 0.0
+  knife_guard_lookback_bars: 20
+  anti_chase_max_atr_dist: 0.0
+  anti_chase_ema_period: 20
+  candle_min_close_strength: 0.0
+  candle_min_body_ratio: 0.0
+  atr_expansion_min_ratio: 0.0
+  atr_expansion_sma_period: 50
+  max_bar_gap_multiplier: 0.0
+  max_fee_to_target_pct: 0.0
+  max_rsi: 0.0
+  rsi_period: 14
+  atr_period: 14
+  volume_lookback_bars: 20
+  correlation_guard_enabled: true
+  max_portfolio_correlation: 0.85
+  correlation_lookback_bars: 36
+  min_window_coverage_ratio: 0.0
+  chase_guard_allow_breakout: false
+  symbol_overrides: {}
 
 risk:
+  order_quote_usdt: 25.0
+  max_open_positions: 2
+  take_profit_pct: 3.0
+  stop_loss_pct: 1.5
+  trailing_stop_pct: 1.0
+  trailing_activation_pct: 0.0
+  trailing_rsi_exhaustion_threshold: 70.0
+  trailing_rsi_tighten_factor: 0.55
+  trailing_amend_step_pct: 0.3
+  sl_mode: fixed_pct
+  atr_sl_multiplier: 1.5
+  atr_tp_multiplier: 3.0
+  target_volatility_pct: 1.0
+  kelly_fraction: 0.25
+  kelly_min_trades: 30
+  include_unrealized_in_daily_loss: true
+  rolling_drawdown_reset_daily: false
+  enforce_readiness_arming_gate: true
+  min_shadow_soak_trades: 0
+  cusum_enabled: true
+  cusum_min_trades: 15
+  cusum_slack_k: 0.5
+  cusum_threshold_h: 4.0
+  cusum_hard_threshold_h: 6.0
+  cusum_action: throttle
+  max_step_dust_pct: 0.0
+  order_timeout_seconds: 90
+  symbol_cooldown_seconds: 600
+  daily_max_loss_usdt: 50.0
+  breakeven_trigger_pct: 0.0
+  breakeven_fee_buffer_pct: 0.2
+  estimated_fee_rate_pct: 0.1
+  time_stop_seconds: 0
+  enable_exchange_stop_loss: false
+  exchange_stop_limit_offset_pct: 0.3
+  enable_orphan_adoption: false
+  orphan_adopt_window_hours: 24
+  max_slippage_pct: 0.5
+  sizing_mode: fixed
+  risk_per_trade_pct: 1.0
+  max_symbol_allocation_pct: 25.0
+  max_trades_per_day: 0
+  max_loss_streak: 0
+  loss_streak_pause_seconds: 3600
+  rolling_drawdown_limit_usdt: 0.0
+  rolling_drawdown_window_trades: 50
   paper_trading: true
   armed_for_live_orders: false
-  order_quote_usdt: 25.0
   max_order_notional_usdt: 100.0
-  max_open_positions: 2
-  daily_max_loss_usdt: 50.0
-  stop_loss_pct: 1.5
   enable_order_test_preflight: true
+  btc_crash_drop_pct: 0.0
+  btc_crash_window_seconds: 900
+  btc_crash_stale_seconds: 120
+  pair_daily_max_loss_usdt: 0.0
+  utc_session_windows: []
+  entry_order_type: MARKET
+  limit_entry_offset_bps: 0.0
+  limit_order_timeout_seconds: 15
+  limit_order_max_reprices: 2
+  limit_order_max_chase_pct: 0.3
+  limit_order_timeout_action: cancel
+  grid_tp_enabled: true
+  grid_tp_steps:
+    - target_pct: 2.2
+      sell_share_pct: 50.0
+    - target_pct: 4.5
+      sell_share_pct: 50.0
+  pending_smart_cancel_enabled: true
+  pending_max_runaway_atr: 1.8
+  pending_max_bars_ttl: 6
+  daily_profit_lock_usdt: 0.0
+  shadow_initial_usdt: 1000.0
+  shadow_latency_ms: 120
+  shadow_maker_fee_pct: 0.1
+  shadow_taker_fee_pct: 0.1
+  shadow_db_path: data/bot_shadow_mainnet.db
+  local_paper_broker_on_testnet: false
 
 server:
   host: 127.0.0.1
   port: 8000
+  ws_push_interval_seconds: 0.5
+  max_ws_clients: 10
 
 database:
   path: data/bot_audit.db
 
+notifications:
+  cooldown_seconds: 30.0
+
 screener:
   enabled: false
+  scan_interval_minutes: 15
+  top_n_symbols: 5
+  candidate_pool_size: 25
+  trend_kline_interval: 15m
+  trend_kline_limit: 100
+  min_quote_volume_usdt: 5000000.0
+  testnet_min_quote_volume_usdt: 1000.0
+  max_spread_pct: 0.25
+  testnet_max_spread_pct: 1.5
+  min_adx: 18.0
+  min_rsi: 45.0
+  max_rsi: 75.0
+  ema_fast_period: 20
+  ema_slow_period: 50
+  adx_period: 14
+  rsi_period: 14
+  atr_period: 14
+  atr_score_min_pct: 0.2
+  atr_score_max_pct: 5.0
+  retain_score_bonus: 5.0
+  denylist_symbols:
+    - USDCUSDT
+    - FDUSDUSDT
+    - TUSDUSDT
+    - USDPUSDT
+    - DAIUSDT
+    - EURUSDT
+    - PAXGUSDT

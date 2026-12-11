@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
@@ -14,12 +15,35 @@ from core.config import (
     ExchangeConfig,
     RiskConfig,
     ServerConfig,
+    ScreenerConfig,
     StrategyConfig,
     load_config,
     validate_and_apply_runtime_patch,
 )
 from core.state import SystemState
 from server.app import create_app
+
+
+def test_config_example_is_complete_and_credential_free() -> None:
+    config_path = Path(__file__).parents[1] / "config" / "config.example.yaml"
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    sections = {
+        "exchange": ExchangeConfig,
+        "strategy": StrategyConfig,
+        "risk": RiskConfig,
+        "server": ServerConfig,
+        "database": DatabaseConfig,
+    }
+    for section, config_type in sections.items():
+        expected = {field.name for field in fields(config_type)}
+        assert expected <= set(raw[section])
+
+    assert set(raw["notifications"]) == {"cooldown_seconds"}
+    assert {field.name for field in fields(ScreenerConfig)} <= set(raw["screener"])
+    config = load_config(str(config_path), env_path=None)
+    assert config.risk.paper_trading is True
+    assert config.risk.armed_for_live_orders is False
+    assert config.notifications.cooldown_seconds == 30.0
 
 
 def _make_config(token: str = "test-admin-token") -> AppConfig:
@@ -47,10 +71,10 @@ def test_patch_config_rejects_disallowed_or_invalid_fields(tmp_path: Path) -> No
     unauth = client.get("/api/v1/config")
     assert unauth.status_code in (401, 403)
 
-    # Disallowed section (exchange.testnet)
+    # Credentials are never editable through the config API.
     resp_disallowed = client.patch(
         "/api/v1/config",
-        json={"exchange": {"testnet": False}},
+        json={"notifications": {"telegram_bot_token": "must-not-be-editable"}},
         headers=headers,
     )
     assert resp_disallowed.status_code in (400, 422)
@@ -74,13 +98,19 @@ def test_patch_config_updates_runtime_and_writes_yaml_atomically(tmp_path: Path)
     client = TestClient(app)
     headers = {"Authorization": "Bearer test-admin-token"}
 
-    # GET /api/v1/config returns whitelisted strategy & risk only
+    cfg.binance_api_key = "private-api-key"
+    cfg.binance_api_secret = "private-api-secret"
+    cfg.notifications.telegram_bot_token = "private-telegram-token"
+
+    # GET /api/v1/config returns every non-secret config section only
     get_resp = client.get("/api/v1/config", headers=headers)
     assert get_resp.status_code == 200
     get_data = get_resp.json()
-    assert "strategy" in get_data and "risk" in get_data
-    for forbidden in ("exchange", "server", "database", "bot_admin_token", "binance_api_key", "binance_api_secret"):
+    for section in ("exchange", "strategy", "risk", "server", "database", "notifications", "screener"):
+        assert section in get_data
+    for forbidden in ("bot_admin_token", "binance_api_key", "binance_api_secret"):
         assert forbidden not in get_data
+    assert get_data["notifications"] == {"cooldown_seconds": 30.0}
 
     # PATCH /api/v1/config updates runtime and writes YAML atomically
     patch_resp = client.patch(
@@ -91,8 +121,42 @@ def test_patch_config_updates_runtime_and_writes_yaml_atomically(tmp_path: Path)
     assert patch_resp.status_code == 200
     assert cfg.risk.take_profit_pct == 4.0
 
+    live_patch = {"risk": {"paper_trading": False, "armed_for_live_orders": True}}
+    needs_confirmation = client.patch("/api/v1/config", json=live_patch, headers=headers)
+    assert needs_confirmation.status_code == 400
+    confirmed = client.patch(
+        "/api/v1/config",
+        json={**live_patch, "confirm_live_trading": True},
+        headers=headers,
+    )
+    assert confirmed.status_code == 200
+    assert cfg.risk.paper_trading is False
+    assert cfg.risk.armed_for_live_orders is True
+
+    infra_patch = client.patch(
+        "/api/v1/config",
+        json={
+            "exchange": {"symbols": ["ethusdt"]},
+            "server": {"port": 8001},
+            "notifications": {"cooldown_seconds": 12.5},
+        },
+        headers=headers,
+    )
+    assert infra_patch.status_code == 200
+    assert infra_patch.json()["exchange"]["symbols"] == ["ETHUSDT"]
+    assert infra_patch.json()["notifications"]["cooldown_seconds"] == 12.5
+    assert set(infra_patch.json()["restart_required"]) == {
+        "exchange.symbols",
+        "server.port",
+        "notifications.cooldown_seconds",
+    }
+
     persisted = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
     assert persisted["risk"]["take_profit_pct"] == 4.0
+    assert persisted["exchange"]["symbols"] == ["ETHUSDT"]
+    assert persisted["server"]["port"] == 8001
+    assert persisted["notifications"] == {"cooldown_seconds": 12.5}
+    assert "telegram_bot_token" not in persisted["notifications"]
 
 
 def test_patch_config_offloads_save_to_worker_thread(
@@ -200,9 +264,8 @@ def test_ws_stale_seconds_and_safety_arming_load_and_patch(tmp_path):
     validate_and_apply_runtime_patch(cfg, {"risk": {"sizing_mode": "fixed_fractional"}})
     assert cfg.risk.sizing_mode == "fixed_fractional"
 
-    # armed_for_live_orders is read-only at runtime
-    with pytest.raises(ValueError, match="not editable at runtime"):
-        validate_and_apply_runtime_patch(cfg, {"risk": {"armed_for_live_orders": False}})
+    validate_and_apply_runtime_patch(cfg, {"risk": {"armed_for_live_orders": False}})
+    assert cfg.risk.armed_for_live_orders is False
 
 
 @pytest.mark.parametrize(
@@ -289,7 +352,7 @@ def test_trailing_stop_zero_and_request_timeout_sec_validation(tmp_path: Path) -
         load_config(str(bad_timeout))
 
 
-def test_get_config_excludes_armed_for_live_orders_and_patch_roundtrip(tmp_path: Path) -> None:
+def test_get_config_includes_symbol_overrides_and_arming_for_patch_roundtrip(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
     from core.state import SystemState
     from server.app import create_app
@@ -311,8 +374,8 @@ def test_get_config_excludes_armed_for_live_orders_and_patch_roundtrip(tmp_path:
     get_resp = client.get("/api/v1/config", headers=headers)
     assert get_resp.status_code == 200
     data = get_resp.json()
-    assert "symbol_overrides" not in data["strategy"]
-    assert "armed_for_live_orders" not in data["risk"]
+    assert "symbol_overrides" in data["strategy"]
+    assert "armed_for_live_orders" in data["risk"]
 
     data["risk"].pop("utc_session_windows", None)
     patch_resp = client.patch("/api/v1/config", json=data, headers=headers)
@@ -320,8 +383,7 @@ def test_get_config_excludes_armed_for_live_orders_and_patch_roundtrip(tmp_path:
     assert patch_resp.json()["status"] == "updated"
 
 
-def test_newly_exposed_yaml_fields_and_strict_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("NOTIFY_COOLDOWN_SECONDS", raising=False)
+def test_newly_exposed_yaml_fields_and_strict_bounds(tmp_path: Path) -> None:
     yaml_path = tmp_path / "config.yaml"
     yaml_path.write_text(
         yaml.safe_dump(
@@ -448,24 +510,24 @@ def test_phase1_shadow_and_strategy_parity_config_fields_and_bounds(tmp_path: Pa
         {"risk": {"shadow_initial_usdt": 0.0}},
         {"risk": {"shadow_latency_ms": 6000}},
         {"risk": {"shadow_maker_fee_pct": 5.5}},
-        {"risk": {"shadow_db_path": "data/other.db"}},
-        {"risk": {"local_paper_broker_on_testnet": False}},
     ):
         with pytest.raises(ValueError):
             validate_and_apply_runtime_patch(cfg, bad_patch)
 
-    # No-op patch on non-editable fields remains allowed for full GET->PATCH roundtrip
+    # Configuration that is initialized during startup is editable and saved for restart.
     validate_and_apply_runtime_patch(
         cfg,
         {
             "risk": {
-                "shadow_db_path": "data/custom_shadow.db",
-                "local_paper_broker_on_testnet": True,
+                "shadow_db_path": "data/other.db",
+                "local_paper_broker_on_testnet": False,
                 "shadow_initial_usdt": 750.0,
             }
         },
     )
     assert cfg.risk.shadow_initial_usdt == 750.0
+    assert cfg.risk.shadow_db_path == "data/other.db"
+    assert cfg.risk.local_paper_broker_on_testnet is False
 
 
 def test_phase2_config_fields_and_bounds(tmp_path: Path) -> None:
@@ -513,8 +575,6 @@ def test_phase2_config_fields_and_bounds(tmp_path: Path) -> None:
         {"risk": {"sl_mode": "atr", "atr_sl_multiplier": 3.0, "atr_tp_multiplier": 2.5}},
         {"risk": {"cusum_threshold_h": 6.0, "cusum_hard_threshold_h": 4.0}},
         {"risk": {"cusum_action": "invalid"}},
-        {"risk": {"enforce_readiness_arming_gate": False}},
-        {"risk": {"min_shadow_soak_trades": 0}},
     ):
         with pytest.raises(ValueError):
             validate_and_apply_runtime_patch(cfg, bad_patch)

@@ -5,7 +5,7 @@ import {
   closeConfigDrawer,
   initConfigDrawer,
   openConfigDrawer,
-} from "./modules/config-drawer.js?v=10";
+} from "./modules/config-drawer.js?v=11";
 import {
   closeStopsModal,
   initStopsModal,
@@ -14,7 +14,7 @@ import {
 } from "./modules/modals.js?v=10";
 import { initOrderbook } from "./modules/orderbook.js?v=10";
 import { flushNow, initVisibilityResume } from "./modules/render-scheduler.js?v=10";
-import { closeSetupModal, initSetupWizard } from "./modules/setup.js?v=10";
+import { closeSetupModal, initSetupWizard } from "./modules/setup.js?v=11";
 import { dom, state } from "./modules/state.js?v=10";
 import { initSystemDiagnostics, refreshSystemOps } from "./modules/system.js?v=10";
 import {
@@ -39,7 +39,7 @@ import {
   setAuthBarState,
   setConnectionState,
   setWsThresholdsPreset,
-} from "./modules/ws.js?v=10";
+} from "./modules/ws.js?v=11";
 
 function updateOfflineBanner() {
   const banner = document.getElementById("offline-banner");

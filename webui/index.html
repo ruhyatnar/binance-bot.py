@@ -8,7 +8,7 @@
   <script src="/ui/js/theme-init.js?v=10"></script>
   <link rel="stylesheet" href="/ui/css/style.css?v=10">
   <script src="/ui/vendor/lightweight-charts.standalone.production.js"></script>
-  <script type="module" src="/ui/js/main.js?v=10"></script>
+  <script type="module" src="/ui/js/main.js?v=11"></script>
 </head>
 <body>
   <header class="topbar">
@@ -926,8 +926,11 @@
         <button type="button" class="cfg-cat-btn" data-group="guards">Guards</button>
         <button type="button" class="cfg-cat-btn" data-group="sizing">Sizing &amp; Orders</button>
         <button type="button" class="cfg-cat-btn" data-group="circuit">Circuit</button>
+        <button type="button" class="cfg-cat-btn" data-group="exchange">Exchange</button>
         <button type="button" class="cfg-cat-btn" data-group="screener">Screener</button>
+        <button type="button" class="cfg-cat-btn" data-group="runtime">Server &amp; Storage</button>
       </div>
+      <div class="panel-meta">Credentials stay in .env. Exchange, server, storage, and notification changes require a restart.</div>
     </div>
     <form id="config-form" class="config-drawer-form">
       <div id="config-fields" class="config-fields-grid"></div>
@@ -935,7 +938,7 @@
         <div id="config-status" class="panel-meta config-status-msg"></div>
         <div class="config-footer-actions">
           <button type="button" class="btn btn-ghost" id="btn-config-reset">Reset</button>
-          <button type="submit" class="btn btn-primary" id="btn-config-save">Save &amp; Apply</button>
+          <button type="submit" class="btn btn-primary" id="btn-config-save">Save Configuration</button>
         </div>
       </div>
     </form>

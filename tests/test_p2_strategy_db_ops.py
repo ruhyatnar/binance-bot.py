@@ -29,7 +29,7 @@ from strategy.correlation import evaluate_portfolio_correlation
 from strategy.scanner import VolatilityDetector, _interval_to_seconds
 
 
-def test_p2_config_bool_parsing_paper_trading_lock_and_utc_validation(tmp_path: Path) -> None:
+def test_p2_config_bool_parsing_paper_trading_and_utc_validation(tmp_path: Path) -> None:
     cfg_path = tmp_path / "cfg.yaml"
     cfg_path.write_text(
         yaml.safe_dump(
@@ -49,8 +49,8 @@ def test_p2_config_bool_parsing_paper_trading_lock_and_utc_validation(tmp_path: 
     assert cfg.risk.paper_trading is False
     assert cfg.risk.armed_for_live_orders is False
 
-    with pytest.raises(ValueError, match="not editable at runtime"):
-        validate_and_apply_runtime_patch(cfg, {"risk": {"paper_trading": True}})
+    validate_and_apply_runtime_patch(cfg, {"risk": {"paper_trading": True}})
+    assert cfg.risk.paper_trading is True
 
     with pytest.raises(ValueError, match="stop_loss_pct"):
         validate_and_apply_runtime_patch(cfg, {"risk": {"stop_loss_pct": 96.0, "take_profit_pct": 99.0}})

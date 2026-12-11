@@ -21,7 +21,12 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from core.config import AppConfig, save_config_atomic, validate_and_apply_runtime_patch
+from core.config import (
+    AppConfig,
+    editable_config_payload,
+    save_config_atomic,
+    validate_and_apply_runtime_patch,
+)
 from core.executor import OrderLifecycleManager
 from core.json_fast import USING_ORJSON, dumps_str as _fast_json_dumps
 from core.notifier import NotifierManager, validate_webhook_url
@@ -404,15 +409,7 @@ def create_app(
         return norm in allowed
 
     def _sanitized_config_payload() -> dict[str, Any]:
-        return {
-            "strategy": {
-                k: v for k, v in asdict(config.strategy).items() if k != "symbol_overrides"
-            },
-            "risk": {
-                k: v for k, v in asdict(config.risk).items() if k != "armed_for_live_orders"
-            },
-            "screener": asdict(config.screener),
-        }
+        return editable_config_payload(config)
 
     def _is_shadow_backend() -> bool:
         ws_exec = getattr(executor, "ws_client", None) if executor is not None else None
@@ -735,6 +732,26 @@ def create_app(
         payload: dict[str, Any] = Body(...),
         _token: str = Depends(require_auth),
     ) -> dict[str, Any]:
+        payload = dict(payload)
+        confirm_live_trading = payload.pop("confirm_live_trading", False)
+        if type(confirm_live_trading) is not bool:
+            raise HTTPException(status_code=400, detail="confirm_live_trading must be a boolean")
+        risk_patch = payload.get("risk", {})
+        if not isinstance(risk_patch, dict):
+            raise HTTPException(status_code=400, detail="Section 'risk' must be an object")
+        will_enable_live_trading = (
+            risk_patch.get("paper_trading", config.risk.paper_trading) is False
+            and risk_patch.get("armed_for_live_orders", config.risk.armed_for_live_orders) is True
+        )
+        changes_live_switch = bool(
+            {"paper_trading", "armed_for_live_orders"} & risk_patch.keys()
+        )
+        if will_enable_live_trading and changes_live_switch and not confirm_live_trading:
+            raise HTTPException(
+                status_code=400,
+                detail="Explicit confirmation is required to enable live orders",
+            )
+
         async def _do() -> dict[str, Any]:
             async with config_lock:
                 before_vals: dict[tuple[str, str], Any] = {}
@@ -775,7 +792,23 @@ def create_app(
                     except Exception as exc:
                         logger.warning("on_config_updated callback failed: %s", exc)
                 _invalidate_ws_cache(priority=True)
-                return {"status": "updated", "config_version": cfg_version, **updated}
+                restart_required = sorted(
+                    key
+                    for key in changed_keys
+                    if key.split(".", 1)[0]
+                    in {"exchange", "server", "database", "notifications"}
+                    or key
+                    in {
+                        "risk.shadow_db_path",
+                        "risk.local_paper_broker_on_testnet",
+                    }
+                )
+                return {
+                    "status": "updated",
+                    "config_version": cfg_version,
+                    "restart_required": restart_required,
+                    **updated,
+                }
 
         key = _get_idempotency_key(request)
         return await _idempotent(f"patch-config:{key}" if key else None, _do)

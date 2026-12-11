@@ -215,11 +215,8 @@ def test_runtime_patch_session_windows_and_symbol_overrides():
     except ValueError as exc:
         assert "symbol_overrides" in str(exc)
 
-    try:
-        validate_and_apply_runtime_patch(cfg, {"risk": {"armed_for_live_orders": True}})
-        assert False, "Expected ValueError for armed_for_live_orders"
-    except ValueError as exc:
-        assert "armed_for_live_orders" in str(exc)
+    validate_and_apply_runtime_patch(cfg, {"risk": {"armed_for_live_orders": True}})
+    assert cfg.risk.armed_for_live_orders is True
 
 
 def test_test_notification_with_real_notifier_manager(tmp_path: Path):

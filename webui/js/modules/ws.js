@@ -8,7 +8,7 @@ import {
   updateLatestCandle,
   updateLiveMidPriceCandle,
 } from "./chart.js?v=10";
-import { closeConfigDrawer, syncConfigFromWs } from "./config-drawer.js?v=10";
+import { closeConfigDrawer, syncConfigFromWs } from "./config-drawer.js?v=11";
 import { formatNumber, formatTimestamp } from "./format.js?v=10";
 import { closeStopsModal, showBanner, showToast } from "./modals.js?v=10";
 import { renderOrderbook } from "./orderbook.js?v=10";

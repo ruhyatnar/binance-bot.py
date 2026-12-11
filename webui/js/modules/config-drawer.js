@@ -2,15 +2,6 @@ import { apiFetch } from "./api.js?v=10";
 import { showBanner, showToast } from "./modals.js?v=10";
 import { dom, state } from "./state.js?v=10";
 
-const CONFIG_READONLY_KEYS = new Set([
-  "armed_for_live_orders",
-  "paper_trading",
-  "symbol_overrides",
-  "shadow_db_path",
-  "local_paper_broker_on_testnet",
-  "enforce_readiness_arming_gate",
-  "min_shadow_soak_trades",
-]);
 const CONFIG_ENUMS = {
   sizing_mode: [
     "fixed",
@@ -159,6 +150,24 @@ const CONFIG_GROUPS = [
     ],
   },
   {
+    id: "exchange",
+    title: "Exchange & Market Data",
+    sections: ["exchange"],
+    keys: [
+      "testnet",
+      "symbols",
+      "recv_window_ms",
+      "ws_stale_seconds",
+      "request_timeout_sec",
+      "engine_poll_interval_seconds",
+      "kline_refresh_interval_seconds",
+      "htf_refresh_interval_seconds",
+      "reconcile_interval_seconds",
+      "enable_ws_klines",
+      "enable_microstructure_observer",
+    ],
+  },
+  {
     id: "screener",
     title: "Pair Screener",
     sections: ["screener"],
@@ -187,6 +196,19 @@ const CONFIG_GROUPS = [
       "denylist_symbols",
     ],
   },
+  {
+    id: "runtime",
+    title: "Server, Storage & Notifications",
+    sections: ["server", "database", "notifications"],
+    keys: [
+      "host",
+      "port",
+      "ws_push_interval_seconds",
+      "max_ws_clients",
+      "path",
+      "cooldown_seconds",
+    ],
+  },
 ];
 
 let lastLoadedConfig = null;
@@ -200,6 +222,7 @@ function formatConfigLabel(key) {
 
 function isCsvListField(section, key) {
   return (
+    (section === "exchange" && key === "symbols") ||
     (section === "risk" && key === "utc_session_windows") ||
     (section === "screener" && key === "denylist_symbols")
   );
@@ -300,28 +323,21 @@ function applyFieldFilters() {
   }
 }
 
-const CONFIG_VISIBLE_READONLY_KEYS = new Set([
-  "paper_trading",
-  "enforce_readiness_arming_gate",
-  "min_shadow_soak_trades",
-]);
-
 export function renderConfigFields(cfg) {
   if (!dom.configFields) return;
   dom.configFields.textContent = "";
 
   const items = [];
-  ["strategy", "risk", "screener"].forEach((section) => {
+  ["exchange", "strategy", "risk", "server", "database", "notifications", "screener"].forEach((section) => {
     const sectionData = cfg[section] || {};
     Object.keys(sectionData).forEach((key) => {
-      if (CONFIG_READONLY_KEYS.has(key) && !CONFIG_VISIBLE_READONLY_KEYS.has(key)) return;
       const val = sectionData[key];
       const special =
         isCsvListField(section, key) ||
         (section === "strategy" && key === "symbol_overrides") ||
         (section === "risk" && key === "grid_tp_steps");
       if (typeof val === "object" && val !== null && !special) return;
-      items.push({ section, key, val, readonly: CONFIG_READONLY_KEYS.has(key) });
+      items.push({ section, key, val });
     });
   });
 
@@ -345,13 +361,6 @@ export function renderConfigFields(cfg) {
       title.className = "config-field-label";
       title.textContent = labelText;
       title.title = it.section + "." + it.key;
-      if (it.readonly) {
-        const roTag = document.createElement("span");
-        roTag.className = "badge badge-muted";
-        roTag.style.marginLeft = "6px";
-        roTag.textContent = "Read-Only (Setup Wizard / YAML)";
-        title.appendChild(roTag);
-      }
       wrap.appendChild(title);
 
       const enumOptions = CONFIG_ENUMS[it.key];
@@ -412,8 +421,6 @@ export function renderConfigFields(cfg) {
           control = input;
         }
       }
-      if (it.readonly) control.disabled = true;
-
       control.addEventListener("input", updateDirtyState);
       control.addEventListener("change", updateDirtyState);
       wrap.appendChild(control);
@@ -551,7 +558,7 @@ export function initConfigDrawer(onUnauthorized, closeSetupFn) {
         for (const field of fields) {
           const sec = field.dataset.section;
           const key = field.dataset.key;
-          if (!sec || !key || CONFIG_READONLY_KEYS.has(key)) continue;
+          if (!sec || !key) continue;
           const curVal = readFieldValue(field);
           const baseVal = lastLoadedConfig && lastLoadedConfig[sec] ? lastLoadedConfig[sec][key] : undefined;
           if (lastLoadedConfig && valuesEqual(curVal, baseVal)) continue;
@@ -604,6 +611,22 @@ export function initConfigDrawer(onUnauthorized, closeSetupFn) {
         }
       }
 
+      const enablesLiveTrading =
+        effRisk.paper_trading === false && effRisk.armed_for_live_orders === true;
+      const changesLiveSwitch =
+        patch.risk &&
+        ("paper_trading" in patch.risk || "armed_for_live_orders" in patch.risk);
+      if (
+        enablesLiveTrading &&
+        changesLiveSwitch &&
+        !window.confirm("This enables live orders. Continue only if this is intentional.")
+      ) {
+        return;
+      }
+      if (enablesLiveTrading && changesLiveSwitch) {
+        patch.confirm_live_trading = true;
+      }
+
       const saveBtn = document.getElementById("btn-config-save");
       if (saveBtn) saveBtn.disabled = true;
       if (dom.configStatus) dom.configStatus.textContent = "Saving...";
@@ -617,16 +640,30 @@ export function initConfigDrawer(onUnauthorized, closeSetupFn) {
           state.lastPatchedConfigVersion = Number(res.config_version);
         }
         if (res && res.strategy && res.risk && res.screener) {
-          lastLoadedConfig = {
-            strategy: res.strategy,
-            risk: res.risk,
-            screener: res.screener,
-          };
+          lastLoadedConfig = Object.fromEntries(
+            ["exchange", "strategy", "risk", "server", "database", "notifications", "screener"]
+              .filter((section) => res[section])
+              .map((section) => [section, res[section]])
+          );
         }
         renderConfigFields(lastLoadedConfig);
-        if (dom.configStatus) dom.configStatus.textContent = "Saved and applied live.";
-        showBanner("Runtime configuration updated.", "success");
-        showToast("Config saved & applied live", "success");
+        const restartRequired = Array.isArray(res && res.restart_required)
+          ? res.restart_required
+          : [];
+        const statusText = restartRequired.length
+          ? `Saved. Restart required for: ${restartRequired.join(", ")}`
+          : "Saved and applied live.";
+        if (dom.configStatus) dom.configStatus.textContent = statusText;
+        showBanner(
+          restartRequired.length
+            ? "Configuration saved. Some changes require a bot restart."
+            : "Runtime configuration updated.",
+          restartRequired.length ? "info" : "success"
+        );
+        showToast(
+          restartRequired.length ? "Config saved; restart required" : "Config saved & applied live",
+          restartRequired.length ? "info" : "success"
+        );
       } catch (err) {
         if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
           closeConfigDrawer();
