@@ -28,6 +28,9 @@ jobs:
       - name: Byte-compile check
         run: python -m compileall -q config core scripts server strategy tests main.py
 
+      - name: Create credential template for drift check
+        run: cp .env.example .env
+
       - name: Check .env.example drift
         run: python scripts/check_env_drift.py
 
