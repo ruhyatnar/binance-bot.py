@@ -38,7 +38,10 @@ def validate_bind_safety(host: str, admin_token: str) -> None:
                 f"Refusing to bind server to non-loopback host '{host}' with "
                 "a placeholder BOT_ADMIN_TOKEN."
             )
-    elif has_placeholder:
+    if not is_loopback:
+        logger.warning("Binding to non-loopback host '%s' over plain HTTP: the admin token is sent unencrypted. "
+                       "Use an SSH tunnel/VPN or a TLS reverse proxy.", host)
+    if is_loopback and has_placeholder:
         logger.warning("BOT_ADMIN_TOKEN appears to contain a placeholder value on loopback host '%s'.", host)
 
 from core.config import AppConfig, ScreenerConfig, load_config

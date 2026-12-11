@@ -85,6 +85,14 @@ def evaluate_production_readiness(
                 15,
                 f"SL {sl_pct:.2f}% · order_quote_usdt=${order_quote:.2f} too small for Grid TP minNotional (~$11)",
             )
+        elif is_live_mainnet and not bool(getattr(risk, "enable_exchange_stop_loss", False)):
+            _add(
+                "risk_guards",
+                "Risk Circuit Guards",
+                "FAIL",
+                15,
+                "Live mainnet needs risk.enable_exchange_stop_loss=true (protects positions if the bot dies)",
+            )
         else:
             _add(
                 "risk_guards",
