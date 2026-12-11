@@ -222,15 +222,15 @@ def save_setup_config_atomic(
         # creating sibling temp files in a read-only parent directory is forbidden.
         if (
             isinstance(exc, PermissionError) or getattr(exc, "errno", None) in (errno.EACCES, errno.EPERM, errno.EROFS)
-        ) and env_path.exists():
-            fd = os.open(env_path, os.O_WRONLY | os.O_TRUNC, 0o600)
+        ) and config_path.exists():
+            fd = os.open(config_path, os.O_WRONLY | os.O_TRUNC, 0o600)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     fd = -1
-                    f.write(content)
+                    f.write(rendered)
                     f.flush()
                     os.fsync(f.fileno())
-                os.chmod(env_path, 0o600)
+                os.chmod(config_path, 0o600)
             except Exception:
                 if fd >= 0:
                     os.close(fd)

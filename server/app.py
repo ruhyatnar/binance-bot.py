@@ -11,7 +11,6 @@ import threading
 import time
 import urllib.parse
 from collections import OrderedDict
-from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -746,7 +745,13 @@ def create_app(
         changes_live_switch = bool(
             {"paper_trading", "armed_for_live_orders"} & risk_patch.keys()
         )
-        if will_enable_live_trading and changes_live_switch and not confirm_live_trading:
+        exch_patch = payload.get("exchange", {})
+        loosens_live_guard = (
+            isinstance(exch_patch, dict) and exch_patch.get("testnet") is False
+        ) or risk_patch.get("enforce_readiness_arming_gate") is False
+        if (
+            (will_enable_live_trading and changes_live_switch) or loosens_live_guard
+        ) and not confirm_live_trading:
             raise HTTPException(
                 status_code=400,
                 detail="Explicit confirmation is required to enable live orders",

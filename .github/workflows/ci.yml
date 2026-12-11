@@ -31,5 +31,8 @@ jobs:
       - name: Check .env.example drift
         run: python scripts/check_env_drift.py
 
+      - name: Create runtime config from template
+        run: cp config/config.example.yaml config/config.yaml
+
       - name: Run pytest
         run: pytest -q

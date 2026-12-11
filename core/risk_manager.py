@@ -242,7 +242,7 @@ class RiskManager:
                     if math.isfinite(mid) and mid > 0.0:
                         total += (mid - entry) * qty
             except Exception:
-                pass
+                logger.warning("unrealized PnL calc failed; daily-loss may be understated", exc_info=True)
         return round(total, 4)
 
     def _rolling_window_size(self) -> int:

@@ -247,6 +247,7 @@ def test_hard_readiness_arming_gate_blocks_live_mainnet_only(tmp_path: Path) -> 
             enforce_readiness_arming_gate=True,
             min_shadow_soak_trades=30,
             shadow_db_path=shadow_db_path,
+            enable_exchange_stop_loss=True,
         ),
         server=ServerConfig(),
         database=DatabaseConfig(path=live_db_path),

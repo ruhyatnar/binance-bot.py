@@ -2600,7 +2600,7 @@ class OrderLifecycleManager:
                 try:
                     self.db.update_position(int(pos_id), protective_order_id=new_oid)
                 except Exception:
-                    pass
+                    logger.warning("persist protective_order_id failed for position %s", pos_id, exc_info=True)
             with self._lock:
                 cur = self.state.get_position(sym)
                 if cur is not None:
@@ -3352,7 +3352,7 @@ class OrderLifecycleManager:
             try:
                 cands += [dict(p) for p in self.db.get_open_positions()]
             except Exception:
-                pass
+                logger.warning("load open positions from DB failed", exc_info=True)
             pos = next(
                 (
                     p for p in cands
