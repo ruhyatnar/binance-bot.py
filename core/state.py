@@ -406,6 +406,33 @@ class SystemState:
             self._section_versions["diagnostics"] += 1
         self._notify(priority=False)
 
+    def update_signal_diagnostic_feed_status(self, symbol: str, status: str) -> None:
+        if status not in {"fresh", "stale", "waiting"}:
+            raise ValueError(f"Unsupported signal diagnostic feed status: {status}")
+        key = symbol.strip().upper()
+        with self._lock:
+            previous = self.signal_diagnostics.get(key, {})
+            updated = dict(previous)
+            updated["feed_status"] = status
+            depth = self.depth_by_symbol.get(key)
+            market_data_updated_at = depth.get("updated_at") if depth else None
+            updated["market_data_updated_at"] = market_data_updated_at
+            if not previous:
+                updated.update(
+                    triggered=False,
+                    reason={
+                        "fresh": "monitoring_market_data",
+                        "stale": "depth_feed_stale",
+                        "waiting": "waiting_for_depth",
+                    }[status],
+                    checks=[],
+                )
+            if updated == previous:
+                return
+            self.signal_diagnostics[key] = updated
+            self._section_versions["diagnostics"] += 1
+        self._notify(priority=False)
+
     # --- Dynamic Symbol Sets & Screener ---
 
     def set_symbol_sets(

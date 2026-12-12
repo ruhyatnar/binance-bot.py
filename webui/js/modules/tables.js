@@ -28,6 +28,63 @@ let posLiveNodes = [];
 let screenerTimerStarted = false;
 let equityThemeBound = false;
 
+const DIAGNOSTIC_REASON_LABELS = {
+  depth_feed_stale: "Market-depth data is stale",
+  gain_below_threshold: "Price gain is below the required threshold",
+  invalid_book: "The order book data is invalid",
+  mtf_unavailable: "Higher-timeframe data is not available",
+  no_credentials: "Exchange credentials are not configured",
+  open_rejected: "The entry order was rejected",
+  paused: "The bot is paused",
+  spread_too_wide: "The bid/ask spread is above the allowed limit",
+  triggered: "Signal conditions passed",
+  volume_too_low: "Trading volume is below the required level",
+  waiting_for_depth: "Waiting for market-depth data",
+  warmup_window_incomplete: "Signal history is still warming up",
+};
+
+function humanizeDiagnosticLabel(value) {
+  const text = String(value || "").trim();
+  return text.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function diagnosticFeedStatus(diagnostic) {
+  const value = diagnostic && diagnostic.feed_status;
+  return ["fresh", "stale", "waiting"].includes(value) ? value : "unknown";
+}
+
+function diagnosticFeedLabel(status) {
+  if (status === "fresh") return "FEED LIVE";
+  if (status === "stale") return "FEED STALE";
+  if (status === "waiting") return "WAITING FOR FEED";
+  return "FEED UNKNOWN";
+}
+
+function diagnosticFeedTitle(diagnostic, status) {
+  const updatedAt = Number(diagnostic && diagnostic.market_data_updated_at);
+  if (status === "stale" && Number.isFinite(updatedAt) && updatedAt > 0) {
+    return `Last market-depth update: ${new Date(updatedAt * 1000).toLocaleString()}`;
+  }
+  if (status === "fresh") return "Market-depth data is within the freshness limit.";
+  if (status === "waiting") return "No market-depth update has been received yet.";
+  return "Market-depth freshness is unavailable.";
+}
+
+function diagnosticSignalLabel(status, triggered) {
+  if (status === "stale") return "STALE DATA";
+  if (status === "waiting") return "WAITING";
+  if (status !== "fresh") return "UNKNOWN";
+  return triggered ? "READY" : "BLOCKED";
+}
+
+function diagnosticReason(diagnostic, feedStatus) {
+  if (feedStatus === "stale") return "Market-depth data is stale; new entries are paused.";
+  if (feedStatus === "waiting") return "Waiting for a market-depth update.";
+  if (feedStatus !== "fresh") return "Market-data freshness is unknown.";
+  const reason = String((diagnostic && diagnostic.reason) || "").trim();
+  return DIAGNOSTIC_REASON_LABELS[reason] || humanizeDiagnosticLabel(reason) || "Monitoring market data";
+}
+
 export function resetTableCaches() {
   lastAssetBalancesSig = null;
   lastPositionsSig = null;
@@ -648,6 +705,7 @@ export function renderSignalDiagnostics(diagnostics, onSelectSymbol) {
       sym,
       Boolean(d && d.triggered),
       (d && d.reason) || "-",
+      diagnosticFeedStatus(d),
       typeof (d && d.gain_pct) === "number" ? d.gain_pct.toFixed(2) : "0.00",
       typeof (d && d.vol_ratio) === "number" ? d.vol_ratio.toFixed(2) : "0.00",
       typeof (d && d.spread_pct) === "number" ? d.spread_pct.toFixed(3) : "0.000",
@@ -673,10 +731,11 @@ export function renderSignalDiagnostics(diagnostics, onSelectSymbol) {
       for (const [symbol, diag] of entries) {
         const d = diag || {};
         const isTriggered = Boolean(d.triggered);
+        const feedStatus = diagnosticFeedStatus(d);
         const card = document.createElement("div");
         card.className =
           "diag-gate-card" +
-          (isTriggered ? " is-triggered" : "") +
+          (isTriggered && feedStatus === "fresh" ? " is-triggered" : "") +
           (symbol === state.selectedSymbol ? " is-selected" : "");
         card.addEventListener("click", () => {
           if (typeof onSelectSymbol === "function") onSelectSymbol(symbol);
@@ -686,14 +745,21 @@ export function renderSignalDiagnostics(diagnostics, onSelectSymbol) {
         top.className = "diag-card-top";
         const symTitle = document.createElement("strong");
         symTitle.textContent = symbol;
+        const statusGroup = document.createElement("span");
+        statusGroup.className = "diag-status-group";
         const badge = document.createElement("span");
-        badge.className = `diag-badge ${isTriggered ? "diag-triggered" : "diag-blocked"}`;
-        badge.textContent = isTriggered ? "PASS / READY" : "WAIT";
-        top.append(symTitle, badge);
+        badge.className = `diag-badge ${isTriggered && feedStatus === "fresh" ? "diag-triggered" : "diag-blocked"}`;
+        badge.textContent = diagnosticSignalLabel(feedStatus, isTriggered);
+        const feedBadge = document.createElement("span");
+        feedBadge.className = `diag-feed-badge diag-feed-${feedStatus}`;
+        feedBadge.textContent = diagnosticFeedLabel(feedStatus);
+        feedBadge.title = diagnosticFeedTitle(d, feedStatus);
+        statusGroup.append(badge, feedBadge);
+        top.append(symTitle, statusGroup);
 
         const reasonEl = document.createElement("div");
         reasonEl.className = "diag-card-reason";
-        reasonEl.textContent = d.reason ? String(d.reason) : "Monitoring ticks";
+        reasonEl.textContent = diagnosticReason(d, feedStatus);
 
         const statsEl = document.createElement("div");
         statsEl.className = "diag-card-stats num";
@@ -707,11 +773,11 @@ export function renderSignalDiagnostics(diagnostics, onSelectSymbol) {
         const checks = Array.isArray(d.checks) ? d.checks : [];
         for (const chk of checks) {
           const isObj = chk && typeof chk === "object";
-          const name = isObj ? String(chk.label || chk.name || chk.gate || "gate") : String(chk);
+          const name = humanizeDiagnosticLabel(isObj ? chk.label || chk.name || chk.gate || "gate" : chk);
           const passed = isObj ? Boolean(chk.passed ?? chk.ok) : true;
           const badgeEl = document.createElement("span");
           badgeEl.className = `diag-check-badge ${passed ? "diag-check-ok" : "diag-check-fail"}`;
-          badgeEl.textContent = `${name}: ${passed ? "PASS" : "BLOCK"}`;
+          badgeEl.textContent = `${name}: ${passed ? "PASS" : "BLOCKED"}`;
           if (isObj && chk.detail) badgeEl.title = String(chk.detail);
           pillsWrap.appendChild(badgeEl);
         }
@@ -738,6 +804,7 @@ export function renderSignalDiagnostics(diagnostics, onSelectSymbol) {
   const frag = document.createDocumentFragment();
   for (const [symbol, diag] of entries) {
     const d = diag || {};
+    const feedStatus = diagnosticFeedStatus(d);
     const tr = document.createElement("tr");
 
     const symTd = document.createElement("td");
@@ -745,15 +812,22 @@ export function renderSignalDiagnostics(diagnostics, onSelectSymbol) {
     tr.appendChild(symTd);
 
     const statusTd = document.createElement("td");
-    const badge = document.createElement("span");
     const isTriggered = Boolean(d.triggered);
-    badge.className = `diag-badge ${isTriggered ? "diag-triggered" : "diag-blocked"}`;
-    badge.textContent = isTriggered ? "TRIGGERED" : "BLOCKED";
-    statusTd.appendChild(badge);
+    const statusGroup = document.createElement("span");
+    statusGroup.className = "diag-status-group";
+    const badge = document.createElement("span");
+    badge.className = `diag-badge ${isTriggered && feedStatus === "fresh" ? "diag-triggered" : "diag-blocked"}`;
+    badge.textContent = diagnosticSignalLabel(feedStatus, isTriggered);
+    const feedBadge = document.createElement("span");
+    feedBadge.className = `diag-feed-badge diag-feed-${feedStatus}`;
+    feedBadge.textContent = diagnosticFeedLabel(feedStatus);
+    feedBadge.title = diagnosticFeedTitle(d, feedStatus);
+    statusGroup.append(badge, feedBadge);
+    statusTd.appendChild(statusGroup);
     tr.appendChild(statusTd);
 
     const reasonTd = document.createElement("td");
-    reasonTd.textContent = d.reason ? String(d.reason) : "-";
+    reasonTd.textContent = diagnosticReason(d, feedStatus);
     tr.appendChild(reasonTd);
 
     const gainTd = document.createElement("td");
@@ -780,11 +854,11 @@ export function renderSignalDiagnostics(diagnostics, onSelectSymbol) {
     } else {
       for (const chk of checks) {
         const isObj = chk && typeof chk === "object";
-        const name = isObj ? String(chk.label || chk.name || chk.gate || "gate") : String(chk);
+        const name = humanizeDiagnosticLabel(isObj ? chk.label || chk.name || chk.gate || "gate" : chk);
         const passed = isObj ? Boolean(chk.passed ?? chk.ok) : true;
         const badgeEl = document.createElement("span");
         badgeEl.className = `diag-check-badge ${passed ? "diag-check-ok" : "diag-check-fail"}`;
-        badgeEl.textContent = `${name}: ${passed ? "OK" : "BLOCKED"}`;
+        badgeEl.textContent = `${name}: ${passed ? "PASS" : "BLOCKED"}`;
         if (isObj && chk.detail) badgeEl.title = String(chk.detail);
         checksWrap.appendChild(badgeEl);
       }

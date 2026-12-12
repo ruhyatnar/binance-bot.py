@@ -732,7 +732,7 @@ async def trading_engine_loop(
         htf_closes_cache = {}
     last_depth_restart: Optional[float] = None
     last_symbol_recover: dict[str, float] = {}
-    stale_symbols_window: dict[str, float] = {}
+    last_depth_stale_warning: dict[str, float] = {}
     last_user_stale_warn: Optional[float] = None
     last_user_heartbeat_probe: Optional[float] = None
     user_stream_was_stale = False
@@ -794,9 +794,9 @@ async def trading_engine_loop(
             for stale_sym in list(last_symbol_recover.keys()):
                 if stale_sym not in monitored_set:
                     last_symbol_recover.pop(stale_sym, None)
-            for stale_sym in list(stale_symbols_window.keys()):
+            for stale_sym in list(last_depth_stale_warning.keys()):
                 if stale_sym not in monitored_set:
-                    stale_symbols_window.pop(stale_sym, None)
+                    last_depth_stale_warning.pop(stale_sym, None)
             raw_entry = (
                 state.get_entry_symbols()
                 if hasattr(state, "get_entry_symbols")
@@ -874,59 +874,66 @@ async def trading_engine_loop(
                 else:
                     depth_ver = -1
                     bids, asks = await asyncio.to_thread(depth_engine.get_orderbook, sym)
-                if not bids or not asks:
-                    return
+                has_book = bool(bids and asks)
+                if has_book:
+                    if depth_ver < 0 or last_depth_versions.get(sym) != depth_ver:
+                        state.update_depth(sym, bids, asks)
+                        if depth_ver >= 0:
+                            last_depth_versions[sym] = depth_ver
+                    best_bid = float(bids[0][0])
+                    best_ask = float(asks[0][0])
+                    mid_price = (best_bid + best_ask) / 2.0
 
-                if depth_ver < 0 or last_depth_versions.get(sym) != depth_ver:
-                    state.update_depth(sym, bids, asks)
-                    if depth_ver >= 0:
-                        last_depth_versions[sym] = depth_ver
-                best_bid = float(bids[0][0])
-                best_ask = float(asks[0][0])
-                mid_price = (best_bid + best_ask) / 2.0
+                    if sym.upper() == "BTCUSDT" and hasattr(executor.risk_manager, "update_btc_price"):
+                        executor.risk_manager.update_btc_price(mid_price)
 
-                if sym.upper() == "BTCUSDT" and hasattr(executor.risk_manager, "update_btc_price"):
-                    executor.risk_manager.update_btc_price(mid_price)
+                    if getattr(ws_client, "is_paper_broker", False) is True and ws_client.has_open_orders(sym):
+                        await asyncio.to_thread(ws_client.on_depth_tick, sym, bids, asks, int(time.time() * 1000))
 
-                if getattr(ws_client, "is_paper_broker", False) is True and ws_client.has_open_orders(sym):
-                    await asyncio.to_thread(ws_client.on_depth_tick, sym, bids, asks, int(time.time() * 1000))
-
-                # Always monitor open positions for TP/SL/trailing stop using sellable best_bid
-                has_pos = state.has_position(sym) if isinstance(state, SystemState) else True
-                if has_pos:
-                    await asyncio.to_thread(executor.on_price_tick, sym, mid_price, best_bid)
+                    # Always monitor open positions for TP/SL/trailing stop using sellable best_bid
+                    has_pos = state.has_position(sym) if isinstance(state, SystemState) else True
+                    if has_pos:
+                        await asyncio.to_thread(executor.on_price_tick, sym, mid_price, best_bid)
 
                 if sym.upper() not in entry_set:
                     return
 
-                if depth_engine.is_stale(sym, config.exchange.ws_stale_seconds):
-                    if state.is_running and has_creds:
-                        logger.warning("Depth stream stale for %s; skipping new entry", sym)
-                        now_rec = time.monotonic()
-                        stale_symbols_window[sym] = now_rec
-                        for ks, ts_s in list(stale_symbols_window.items()):
-                            if (now_rec - ts_s) > 10.0:
-                                stale_symbols_window.pop(ks, None)
-                        supports_per_sym = (
-                            (isinstance(DepthCacheEngine, type) and isinstance(depth_engine, DepthCacheEngine))
-                            or "resubscribe_symbol" in getattr(depth_engine, "__dict__", {})
+                depth_stale = depth_engine.is_stale(sym, config.exchange.ws_stale_seconds)
+                if depth_stale or not has_book:
+                    if isinstance(state, SystemState):
+                        state.update_signal_diagnostic_feed_status(
+                            sym,
+                            "stale" if depth_stale else "waiting",
                         )
-                        if len(stale_symbols_window) >= 2 or not supports_per_sym:
-                            if last_depth_restart is None or (now_rec - last_depth_restart) >= 60.0:
-                                await asyncio.to_thread(depth_engine.force_restart)
-                                last_depth_restart = time.monotonic()
-                                stale_symbols_window.clear()
-                        else:
-                            prev_sym_rec = last_symbol_recover.get(sym)
-                            if prev_sym_rec is None or (now_rec - prev_sym_rec) >= 30.0:
-                                ok = await asyncio.to_thread(depth_engine.resubscribe_symbol, sym)
-                                last_symbol_recover[sym] = time.monotonic()
-                                if ok is not True and (
-                                    last_depth_restart is None or (time.monotonic() - last_depth_restart) >= 60.0
-                                ):
+                    last_diag_sent.pop(sym, None)
+
+                    if state.is_running and has_creds:
+                        if depth_stale:
+                            now_rec = time.monotonic()
+                            previous_warning = last_depth_stale_warning.get(sym)
+                            if previous_warning is None or now_rec - previous_warning >= 30.0:
+                                logger.warning("Depth stream stale for %s; skipping new entry", sym)
+                                last_depth_stale_warning[sym] = now_rec
+                            supports_per_sym = (
+                                (isinstance(DepthCacheEngine, type) and isinstance(depth_engine, DepthCacheEngine))
+                                or "resubscribe_symbol" in getattr(depth_engine, "__dict__", {})
+                            )
+                            if not supports_per_sym:
+                                if last_depth_restart is None or (now_rec - last_depth_restart) >= 60.0:
                                     await asyncio.to_thread(depth_engine.force_restart)
                                     last_depth_restart = time.monotonic()
-                                    stale_symbols_window.clear()
+                            else:
+                                prev_sym_rec = last_symbol_recover.get(sym)
+                                if prev_sym_rec is None or (now_rec - prev_sym_rec) >= 30.0:
+                                    ok = await asyncio.to_thread(depth_engine.resubscribe_symbol, sym)
+                                    last_symbol_recover[sym] = time.monotonic()
+                                    if ok is not True and (
+                                        last_depth_restart is None or (time.monotonic() - last_depth_restart) >= 60.0
+                                    ):
+                                        await asyncio.to_thread(depth_engine.force_restart)
+                                        last_depth_restart = time.monotonic()
+                    return
+                if not has_book:
                     return
 
                 latest_vol, avg_vol = volume_stats_cache.get(sym, (0.0, 0.0))
@@ -1149,6 +1156,7 @@ async def trading_engine_loop(
                 prev_diag = last_diag_sent.get(sym)
                 if prev_diag is None or prev_diag[0] != diag_sig or (now_mono - prev_diag[1]) >= 5.0:
                     last_diag_sent[sym] = (diag_sig, now_mono)
+                    depth_state = state.get_depth(sym) if isinstance(state, SystemState) else None
                     diag_payload = {
                         "triggered": bool(triggered),
                         "reason": reason,
@@ -1156,6 +1164,8 @@ async def trading_engine_loop(
                         "vol_ratio": vol_val,
                         "spread_pct": spread_val,
                         "checks": checks_val,
+                        "feed_status": "fresh",
+                        "market_data_updated_at": depth_state.get("updated_at") if depth_state else None,
                         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     }
                     if isinstance(state, SystemState):

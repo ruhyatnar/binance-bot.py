@@ -21,6 +21,45 @@ def test_state_snapshot_includes_signal_diagnostics():
     assert snap["signal_diagnostics"]["BTCUSDT"]["gain_pct"] == 1.2
 
 
+def test_diagnostic_feed_status_preserves_metrics_and_notifies_only_on_change():
+    state = SystemState()
+    state.update_depth("BTCUSDT", [[100.0, 1.0]], [[101.0, 1.0]])
+    state.update_signal_diagnostic(
+        "BTCUSDT",
+        {"triggered": True, "reason": "triggered", "gain_pct": 2.5},
+    )
+    notices = []
+    state.register_change_listener(notices.append)
+
+    state.update_signal_diagnostic_feed_status("btcusdt", "stale")
+    state.update_signal_diagnostic_feed_status("BTCUSDT", "stale")
+
+    diagnostic = state.snapshot()["signal_diagnostics"]["BTCUSDT"]
+    assert diagnostic["feed_status"] == "stale"
+    assert diagnostic["market_data_updated_at"] == state.get_depth("BTCUSDT")["updated_at"]
+    assert diagnostic["triggered"] is True
+    assert diagnostic["gain_pct"] == 2.5
+    assert notices == [False]
+
+
+def test_initial_diagnostic_feed_status_waits_for_depth():
+    state = SystemState()
+
+    state.update_signal_diagnostic_feed_status("BTCUSDT", "waiting")
+
+    diagnostic = state.snapshot()["signal_diagnostics"]["BTCUSDT"]
+    assert diagnostic["feed_status"] == "waiting"
+    assert diagnostic["reason"] == "waiting_for_depth"
+    assert diagnostic["market_data_updated_at"] is None
+
+
+def test_diagnostic_feed_status_rejects_unknown_status():
+    import pytest
+
+    with pytest.raises(ValueError, match="Unsupported signal diagnostic feed status"):
+        SystemState().update_signal_diagnostic_feed_status("BTCUSDT", "unknown")
+
+
 def test_trading_engine_maps_volume_ratio_to_vol_ratio():
     import asyncio
     from types import SimpleNamespace
@@ -76,6 +115,98 @@ def test_trading_engine_maps_volume_ratio_to_vol_ratio():
     diag = state.snapshot()["signal_diagnostics"]["BTCUSDT"]
     assert diag["vol_ratio"] == 2.35
     assert diag["checks"] == ["gain_ok", "spread_ok"]
+    assert diag["feed_status"] == "fresh"
+    assert diag["market_data_updated_at"] is not None
+
+
+def test_trading_engine_marks_empty_stale_book_and_throttles_warning(monkeypatch, caplog):
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import main
+
+    monkeypatch.setattr(main, "_ENGINE_POLL_INTERVAL_SECONDS", 0.05)
+    state = SystemState()
+    state.is_running = True
+    shutdown_event = asyncio.Event()
+    config = SimpleNamespace(
+        exchange=SimpleNamespace(symbols=["BTCUSDT"], ws_stale_seconds=0.1),
+        strategy=SimpleNamespace(kline_interval="1m", kline_limit=10),
+    )
+    depth_engine = MagicMock()
+    depth_engine.get_orderbook.return_value = ([], [])
+    depth_engine.is_stale.return_value = True
+
+    async def _run_multiple_ticks():
+        task = asyncio.create_task(
+            main.trading_engine_loop(
+                config=config,
+                depth_engine=depth_engine,
+                rest_client=MagicMock(),
+                scanner=MagicMock(),
+                executor=MagicMock(),
+                state=state,
+                shutdown_event=shutdown_event,
+                has_creds=True,
+            )
+        )
+        await asyncio.sleep(0.13)
+        shutdown_event.set()
+        await task
+
+    with caplog.at_level(logging.WARNING, logger="main"):
+        asyncio.run(_run_multiple_ticks())
+
+    diagnostic = state.snapshot()["signal_diagnostics"]["BTCUSDT"]
+    assert diagnostic["feed_status"] == "stale"
+    assert diagnostic["reason"] == "depth_feed_stale"
+    assert depth_engine.force_restart.call_count == 1
+    assert sum("Depth stream stale for BTCUSDT" in record.message for record in caplog.records) == 1
+
+
+def test_trading_engine_recovers_stale_symbols_individually(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import main
+
+    monkeypatch.setattr(main, "_ENGINE_POLL_INTERVAL_SECONDS", 0.05)
+    state = SystemState()
+    state.is_running = True
+    shutdown_event = asyncio.Event()
+    config = SimpleNamespace(
+        exchange=SimpleNamespace(symbols=["BTCUSDT", "ETHUSDT"], ws_stale_seconds=0.1),
+        strategy=SimpleNamespace(kline_interval="1m", kline_limit=10),
+    )
+    depth_engine = MagicMock()
+    depth_engine.get_orderbook.return_value = ([], [])
+    depth_engine.is_stale.return_value = True
+    depth_engine.resubscribe_symbol = MagicMock(return_value=True)
+
+    async def _run_multiple_symbols():
+        task = asyncio.create_task(
+            main.trading_engine_loop(
+                config=config,
+                depth_engine=depth_engine,
+                rest_client=MagicMock(),
+                scanner=MagicMock(),
+                executor=MagicMock(),
+                state=state,
+                shutdown_event=shutdown_event,
+                has_creds=True,
+            )
+        )
+        await asyncio.sleep(0.02)
+        shutdown_event.set()
+        await task
+
+    asyncio.run(_run_multiple_symbols())
+
+    assert depth_engine.resubscribe_symbol.call_count == 2
+    depth_engine.force_restart.assert_not_called()
 
 
 def test_trading_engine_uses_volume_stats_cache_without_get_candles_per_tick():

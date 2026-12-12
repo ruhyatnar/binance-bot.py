@@ -1268,6 +1268,38 @@ th.num {
   color: #fbbf24;
 }
 
+.diag-status-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.diag-feed-badge {
+  display: inline-block;
+  padding: 2px 6px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  font-size: 0.65rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+.diag-feed-fresh {
+  color: #34d399;
+}
+
+.diag-feed-stale {
+  color: #f87171;
+}
+
+.diag-feed-waiting,
+.diag-feed-unknown {
+  color: var(--text-muted);
+}
+
 /* Mode badge variants (Cognitive-Safety: Mint PAPER vs Amber LIVE) */
 .badge-paper {
   background-color: var(--accent-mint-bg);
@@ -2515,6 +2547,8 @@ th.num {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .diag-card-reason {
