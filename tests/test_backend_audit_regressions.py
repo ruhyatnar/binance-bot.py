@@ -432,38 +432,6 @@ def test_executor_partial_exit_subtracts_sell_qty_after_protective_partial(tmp_p
         db.close()
 
 
-def test_recorder_commits_complete_gzip_member_before_stop(tmp_path: Path) -> None:
-    import gzip
-    import json
-    import time
-    from datetime import datetime, timezone
-
-    from core.microstructure_recorder import MicrostructureRecorder
-
-    recorder = MicrostructureRecorder(tmp_path)
-    recorder.start()
-    try:
-        ts = datetime.now(timezone.utc).isoformat()
-        assert recorder.record({"receipt_time_utc": ts, "sample_type": "periodic"})
-        gz_path = tmp_path / f"{ts[:10]}.jsonl.gz"
-        deadline = time.monotonic() + 2.0
-        rows = []
-        while time.monotonic() < deadline:
-            if gz_path.exists() and gz_path.stat().st_size > 0:
-                try:
-                    with gzip.open(gz_path, "rt", encoding="utf-8") as handle:
-                        rows = [json.loads(line) for line in handle]
-                    if rows:
-                        break
-                except (EOFError, OSError):
-                    pass
-            time.sleep(0.02)
-        assert len(rows) == 1
-        assert rows[0]["sample_type"] == "periodic"
-    finally:
-        recorder.stop()
-
-
 def test_walk_forward_stitched_curve_is_strictly_ascending(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import strategy.validation as val_mod
 
@@ -515,97 +483,6 @@ def test_walk_forward_stitched_curve_is_strictly_ascending(monkeypatch: pytest.M
     curve = wfo["stitched_equity_curve"]
     times = [pt["time"] for pt in curve]
     assert times == sorted(set(times))
-
-
-def test_microstructure_replay_isolates_dev_and_holdout_candidate_counts(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    import gzip
-    import json
-    import scripts.microstructure_replay as replay_mod
-
-    p3 = tmp_path / "phase3.json"
-    p3.write_text(json.dumps({"gate_passed": True, "data_end_ms": 1_700_000_000_000}), encoding="utf-8")
-    cfg_path = tmp_path / "cfg.yaml"
-    cfg_path.write_text("exchange:\n  symbols: [BTCUSDT, SOLUSDT, XRPUSDT]\n", encoding="utf-8")
-    t0 = 1_700_000_000_000 + 16 * 60_000
-    day_ms = 86_400_000
-    hour_ms = 3_600_000
-    t_holdout_sample = t0 + 28 * day_ms
-    t_end = t0 + 31 * day_ms
-    candle_files = {}
-    for sym in ("BTCUSDT", "SOLUSDT", "XRPUSDT"):
-        p = tmp_path / f"{sym}.json"
-        p.write_text(
-            json.dumps([{"open_time": t0 + i * hour_ms, "close": "100"} for i in range(31 * 24)]),
-            encoding="utf-8",
-        )
-        candle_files[sym] = str(p.name)
-
-    from datetime import datetime, timezone
-
-    tel_path = tmp_path / "2023-11-14.jsonl.gz"
-    with gzip.open(tel_path, "wt", encoding="utf-8") as fh:
-        for ts_ms in (t0, t_end - 1_000):
-            ts_iso = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).isoformat()
-            for sym in ("BTCUSDT", "SOLUSDT", "XRPUSDT"):
-                fh.write(
-                    json.dumps({
-                        "schema_version": 1,
-                        "market_data_source": "binance_spot_mainnet",
-                        "symbol": sym,
-                        "receipt_time_utc": ts_iso,
-                        "sample_type": "periodic",
-                        "depth_stale": False,
-                        "orderbook_valid": True,
-                        "obi": 0.2,
-                        "microprice_delta_bps": 1.0,
-                        "cvd_60s_valid": True,
-                        "cvd_60s_imbalance": 0.1,
-                    })
-                    + "\n"
-                )
-
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(
-        json.dumps({
-            "schema_version": 1,
-            "phase3_report": str(p3.name),
-            "phase4_start_ms": t0,
-            "phase4_end_ms": t_end,
-            "candle_files": candle_files,
-            "microstructure_files": [str(tel_path.name)],
-            "config_file": str(cfg_path.name),
-            "output_dir": "out",
-        }),
-        encoding="utf-8",
-    )
-
-    def _fake_wfo(dev_candles, cfg, **kwargs):
-        ef = kwargs.get("entry_filter")
-        if callable(ef):
-            ef(t0 + 60_000)
-            ef(t0 + 20 * 60_000)
-        return {"status": "ok", "wfe": 0.8}
-
-    def _fake_bt(candles, cfg, **kwargs):
-        ef = kwargs.get("entry_filter")
-        if callable(ef):
-            ef(t_holdout_sample)
-        return {"trades": [], "total_trades": 0, "net_pnl": 0.0, "max_drawdown_pct": 0.0}
-
-    monkeypatch.setattr(replay_mod, "run_walk_forward_optimization", _fake_wfo)
-    monkeypatch.setattr(replay_mod, "run_backtest", _fake_bt)
-
-    dev_report = replay_mod.run_replay(manifest)
-    assert dev_report["symbols"]["BTCUSDT"]["independent_candidates_development"] == 2
-    report = replay_mod.run_replay(manifest, open_holdout=True)
-    assert report["symbols"]["BTCUSDT"]["independent_candidates_development"] == 2
-    assert report["independent_candidates_by_symbol"] == {
-        "BTCUSDT": 1,
-        "SOLUSDT": 1,
-        "XRPUSDT": 1,
-    }
 
 
 def test_server_candles_setup_and_compare_audit_fixes(tmp_path: Path, monkeypatch) -> None:
@@ -740,61 +617,6 @@ def test_setup_wizard_does_not_echo_admin_token_prefix(
     assert token[:8] not in captured.out
 
 
-def test_microstructure_collector_logs_dropped_symbols_above_ten(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    import logging
-    import sys
-
-    import scripts.run_microstructure_collector as collector_mod
-
-    started: list[list[str]] = []
-
-    class _FakeObserver:
-        def __init__(self, symbols: list[str], data_directory: str) -> None:
-            self.symbols = list(symbols)
-            self.dropped_records = 0
-
-        def start(self) -> None:
-            started.append(self.symbols)
-
-        def stop(self) -> None:
-            return None
-
-    class _ImmediateStopEvent:
-        def set(self) -> None:
-            return None
-
-        def wait(self, _timeout: float | None = None) -> bool:
-            return True
-
-    syms = [f"SYM{i}USDT" for i in range(12)]
-    monkeypatch.setattr(collector_mod, "MicrostructureObserver", _FakeObserver)
-    monkeypatch.setattr(collector_mod.threading, "Event", _ImmediateStopEvent)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "run_microstructure_collector.py",
-            "--symbols",
-            ",".join(syms),
-            "--duration-days",
-            "0.01",
-            "--data-directory",
-            str(tmp_path / "micro"),
-        ],
-    )
-
-    with caplog.at_level(logging.WARNING, logger="microstructure_collector"):
-        rc = collector_mod.main()
-
-    assert rc == 0
-    assert started == [syms[:10]]
-    assert "dropping" in caplog.text.lower()
-    assert "SYM10USDT" in caplog.text
-    assert "SYM11USDT" in caplog.text
-
-
 def test_main_on_config_updated_sets_kline_refresh_event_for_ws_klines(monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
     from types import SimpleNamespace
@@ -815,7 +637,6 @@ def test_main_on_config_updated_sets_kline_refresh_event_for_ws_klines(monkeypat
             request_timeout_sec=1.0,
             symbols=["BTCUSDT"],
             enable_ws_klines=True,
-            enable_microstructure_observer=False,
         ),
         strategy=SimpleNamespace(kline_interval="1m", htf_interval="15m"),
         risk=SimpleNamespace(paper_trading=False, enforce_readiness_arming_gate=False),

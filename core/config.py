@@ -73,7 +73,6 @@ class ExchangeConfig:
     htf_refresh_interval_seconds: float = 60.0
     reconcile_interval_seconds: float = 30.0
     enable_ws_klines: bool = True
-    enable_microstructure_observer: bool = False
 
 
 @dataclass
@@ -330,11 +329,6 @@ def load_config(
         htf_refresh_interval_seconds=float(ex_raw.get("htf_refresh_interval_seconds", 60.0)),
         reconcile_interval_seconds=float(ex_raw.get("reconcile_interval_seconds", 30.0)),
         enable_ws_klines=_parse_bool(ex_raw.get("enable_ws_klines"), True, "exchange.enable_ws_klines"),
-        enable_microstructure_observer=_parse_bool(
-            ex_raw.get("enable_microstructure_observer"),
-            False,
-            "exchange.enable_microstructure_observer",
-        ),
     )
 
     strategy = StrategyConfig(

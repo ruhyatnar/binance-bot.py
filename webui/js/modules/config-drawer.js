@@ -168,7 +168,6 @@ const CONFIG_GROUPS = [
       "htf_refresh_interval_seconds",
       "reconcile_interval_seconds",
       "enable_ws_klines",
-      "enable_microstructure_observer",
     ],
   },
   {

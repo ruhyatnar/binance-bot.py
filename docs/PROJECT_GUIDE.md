@@ -15,15 +15,14 @@ Dokumentasi ini tidak menjanjikan hasil trading. Backtest, Testnet, paper broker
 | Direktori/file | Tanggung jawab |
 |---|---|
 | `main.py` | Entrypoint, startup/shutdown, wiring komponen, loop engine, candle refresh, reconciliation, screener, dan server. |
-| `core/` | Runtime dan infrastruktur trading: `config.py` memuat YAML/env; `rest_client.py` akses REST; `ws_client.py` eksekusi WebSocket API; `depth_manager.py` stream/cache market data; `executor.py` lifecycle order/posisi; `risk_manager.py` guard dan sizing; `paper_broker.py` simulasi lokal; `state.py` state/snapshot; `database.py` dan `history_store.py` persistence; `microstructure_observer.py` dan `microstructure_recorder.py` telemetry; `readiness.py`, `telemetry.py`, `rate_limiter.py`, `notifier.py`, `telegram_rpc.py`, `error_taxonomy.py`, `instance_lock.py`, `async_bridge.py`, `filters.py`, `json_fast.py` mendukung operasi. |
-| `strategy/` | Sinyal dan riset: `scanner.py`, `indicators.py`, `filters.py`, `trade_policy.py`, `pair_screener.py`, `correlation.py`, `drift_monitor.py`, `validation.py`, `microstructure.py`, dan `microstructure_replay.py`. |
+| `core/` | Runtime dan infrastruktur trading: `config.py` memuat YAML/env; `rest_client.py` akses REST; `ws_client.py` eksekusi WebSocket API; `depth_manager.py` stream/cache market data; `executor.py` lifecycle order/posisi; `risk_manager.py` guard dan sizing; `paper_broker.py` simulasi lokal; `state.py` state/snapshot; `database.py` dan `history_store.py` persistence; `readiness.py`, `telemetry.py`, `rate_limiter.py`, `notifier.py`, `telegram_rpc.py`, `error_taxonomy.py`, `instance_lock.py`, `async_bridge.py`, `filters.py`, `json_fast.py` mendukung operasi. |
+| `strategy/` | Sinyal dan riset: `scanner.py`, `indicators.py`, `filters.py`, `trade_policy.py`, `pair_screener.py`, `correlation.py`, `drift_monitor.py`, `validation.py`. |
 | `server/` | API FastAPI, autentikasi dan rate limit (`auth.py`), status/diagnostics/control/config/backtest endpoints, setup API, serta WebSocket stream. |
 | `webui/` | UI statis tanpa build step: `index.html`, `css/`, `js/main.js`, `js/modules/` (API, state, WS, chart, orderbook, config drawer, setup, controls, tables, theme, system, rendering), `favicon.svg`, dan library chart vendored di `vendor/`. |
-| `scripts/` | Operator dan riset: `setup_wizard.py`, `doctor.py`, `preflight_probe.py`, `check_env_drift.py`, `keygen.py`, `backtest.py`, `soak_watchdog.py`, `run_microstructure_collector.py`, dan `microstructure_replay.py`. |
+| `scripts/` | Operator dan riset: `setup_wizard.py`, `doctor.py`, `preflight_probe.py`, `check_env_drift.py`, `keygen.py`, `backtest.py`, dan `soak_watchdog.py`. |
 | `config/` | `config.example.yaml` adalah template aman yang dilacak Git; `config.yaml` adalah konfigurasi operator lokal dan di-ignore. |
 | `deploy/` | Unit contoh `systemd` untuk menjalankan service. Sesuaikan user/path dan hak tulis lokal sebelum memasang. |
 | `tests/` | Tes unit/integrasi backend; `tests/e2e/` berisi spesifikasi Playwright WebUI dan performa. |
-| `docs/superpowers/plans/` | Rencana riset Fase 3 dan Fase 4 yang masih relevan; bukan bukti bahwa gate empiris sudah lulus. |
 | `.github/workflows/ci.yml` | Pipeline CI untuk compile, environment drift, dan pytest. |
 | `install.sh`, `.env.example`, `requirements*.txt`, `package*.json`, `playwright.config.ts` | Instalasi, contoh env, dependency Python, tooling E2E, dan konfigurasi test browser. |
 | `data/`, `logs/`, `keys/`, `.codegraph/`, `venv/`, `node_modules/` | Artefak runtime/development lokal; tidak dikirim ke GitHub. |
@@ -32,7 +31,7 @@ Dokumentasi ini tidak menjanjikan hasil trading. Backtest, Testnet, paper broker
 
 1. `main.py` memuat `config/config.yaml` dan environment (`.env`), membuat state/database serta klien exchange, lalu menyalakan layanan/loop yang dibutuhkan.
 2. `DepthCacheEngine` memperoleh order-book/depth dan candle stream; klien REST melengkapi metadata, candle, ticker, dan operasi fallback. User-data stream mengirim update akun/order saat kredensial tersedia.
-3. Screener opsional memperbarui himpunan simbol yang dipantau. Loop trading membaca cache depth/candle dan mengevaluasi kandidat melalui `VolatilityDetector`/scanner. Observer microstructure, bila diaktifkan, mengumpulkan telemetry secara terpisah dan bukan default filter live.
+3. Screener opsional memperbarui himpunan simbol yang dipantau. Loop trading membaca cache depth/candle dan mengevaluasi kandidat melalui `VolatilityDetector`/scanner.
 4. Kandidat melewati pemeriksaan kualitas data/pasar dan strategi: spread, volume, coverage, gain/regime MTF, serta guard/filter yang dikonfigurasi. Signal diagnostics mencatat alasan kandidat dilewati.
 5. Risk manager memvalidasi batas order, saldo/sizing, posisi terbuka, loss/drawdown/cooldown dan guard lain. Execution engine menjalankan order memakai WebSocket API dengan fallback REST sesuai klasifikasi hasil; state dan database mencatat lifecycle/audit.
 6. Executor memantau posisi, stop/target/trailing, pending order dan rekonsiliasi terhadap exchange. Reconciliation memperbaiki perbedaan state tanpa mengandalkan snapshot UI.
@@ -58,9 +57,6 @@ Risk controls berada terutama di `core/risk_manager.py`, `core/executor.py`, dan
 
 `scripts/backtest.py` menjalankan replay candle dengan fee, slippage, exit/policy dan opsi detail timeframe. `strategy/validation.py` menyediakan validasi/walk-forward dan metrik seperti Deflated Sharpe Ratio. Gunakan split kronologis dan hindari look-ahead; hasil fixture/unit test hanya memvalidasi implementasi, bukan edge pasar.
 
-### Microstructure research
-
-`strategy/microstructure.py` menghitung fitur dari depth/trade flow; observer/recorder di `core/` merekam feed publik melalui collector terpisah. `scripts/microstructure_replay.py` dan `strategy/microstructure_replay.py` menyediakan loader, validasi skema/alignment, filter entry offline, dan replay eksperimen. Observer default nonaktif dan fitur tidak boleh memengaruhi order live sebelum seluruh gate riset serta review terpisah selesai.
 
 ## 5. Konfigurasi dan kredensial
 
@@ -98,7 +94,6 @@ WebUI tersedia di `/ui`; health check publik di `/api/v1/health`. Semua endpoint
 ./venv/bin/python -m compileall -q config core scripts server strategy tests main.py
 ./venv/bin/python scripts/check_env_drift.py
 ./venv/bin/python -m scripts.backtest --help
-./venv/bin/python -m scripts.microstructure_replay --help
 npx playwright test
 ```
 
@@ -108,7 +103,7 @@ Playwright E2E memerlukan dependency npm/browser dan target WebUI terpisah yang 
 
 API groups meliputi health/status, candles, control toggle/panic-exit, positions/orders, trades/metrics/audit, config, screener, system doctor/preflight/test-notification, setup wizard, dan backtest. WebSocket `/ws/stream` memerlukan auth frame pertama; delta mode mengurangi payload dan membangunkan UI ketika state berubah. Auth failure limiter, idempotency, security headers, batas WebSocket clients dan input validation berada di server/API.
 
-SQLite audit/history memakai `data/bot_audit.db`; konfigurasi dapat menunjuk DB lain. File data microstructure berada di `data/microstructure/` sebagai gzip JSONL per partisi. Logs, database, lock files, research partitions, report runs, dan keypair bersifat lokal. `.gitignore` sengaja mengecualikan semuanya.
+SQLite audit/history memakai `data/bot_audit.db`; konfigurasi dapat menunjuk DB lain. Logs, database, lock files, research partitions, report runs, dan keypair bersifat lokal. `.gitignore` sengaja mengecualikan semuanya.
 
 ## 8. Troubleshooting
 
@@ -124,7 +119,7 @@ Doctor memeriksa pemuatan konfigurasi, kelengkapan `.env`, izin file sensitif, S
 |---|---|
 | `venv/bin/python` atau dependency tidak ditemukan | Jalankan dari direktori project dan pastikan virtualenv ada. Buat/perbaiki environment melalui `./install.sh`; bila instalasi manual, buat venv dan pasang `requirements.txt` sesuai bagian instalasi. Jalankan command Python dengan `./venv/bin/python`, bukan Python global. |
 | `Configuration file not found`, YAML tidak valid, atau startup berhenti saat memuat config | Pastikan `config/config.yaml` tersedia dan valid. Bila file belum ada, salin template dengan `cp config/config.example.yaml config/config.yaml`; jangan menimpa konfigurasi operator yang sudah ada. Jalankan doctor untuk melihat kesalahan pemuatan. Periksa indentation YAML serta nilai mode Testnet/paper yang memang dimaksud. |
-| `ModuleNotFoundError` saat menjalankan script | Gunakan entrypoint package, misalnya `./venv/bin/python -m scripts.run_microstructure_collector --help` atau `./venv/bin/python -m scripts.microstructure_replay --help`, dari root project. Pemanggilan file script secara langsung dapat membuat root project tidak masuk ke import path. |
+| `ModuleNotFoundError` saat menjalankan script | Gunakan entrypoint package, misalnya `./venv/bin/python -m scripts.backtest --help`, dari root project. Pemanggilan file script secara langsung dapat membuat root project tidak masuk ke import path. |
 | Port WebUI sudah digunakan | Periksa pemilik port, misalnya `ss -ltnp 'sport = :8000'`. Jika itu instance bot yang memang diinginkan, jangan start instance kedua dan jalankan doctor dengan `--skip-port`. Jika prosesnya tidak dikenal, identifikasi dan hentikan hanya setelah dipastikan aman; jangan membunuh proses berdasarkan nomor port tanpa verifikasi. |
 | Health endpoint tidak merespons | Coba `curl -fsS http://127.0.0.1:8000/api/v1/health`, lalu periksa status proses/service dan log startup. Pastikan host/port pada config cocok dengan URL yang diuji; jika bind hanya loopback, akses dari mesin lain tidak akan berhasil tanpa SSH tunnel/VPN atau konfigurasi jaringan yang disengaja. |
 | API/WebUI memberi 401/unauthorized | Pastikan token admin yang digunakan cocok dengan `BOT_ADMIN_TOKEN` pada `.env` runtime dan konfigurasi yang sedang dibaca service. Saat token kosong, startup dapat membuat token dan menyimpannya ke `.env`. Jangan menaruh token di URL, issue, screenshot, atau output terminal yang dibagikan. |
@@ -158,8 +153,7 @@ Sertakan sistem operasi, cara menjalankan (foreground/systemd), langkah reproduk
 ### Yang sudah ada di codebase
 
 - Runtime Testnet/paper/live-disarmed controls, exchange REST/WS clients (official `binance-sdk-spot`), order lifecycle, reconciliation, protective exits, risk manager, local paper broker, SQLite audit, diagnostics, FastAPI control plane, serta WebUI.
-- Setup wizard, doctor, preflight, one-click installer, deployment unit contoh, backtest, WFO/validasi, screener, telemetry/microstructure observer dan recorder sudah memiliki implementasi dan test.
-- Jalur replay microstructure offline sudah memiliki loader/validator/filter serta test engineering; keberadaan harness bukan kelulusan empiris.
+- Setup wizard, doctor, preflight, one-click installer, deployment unit contoh, backtest, WFO/validasi, screener sudah memiliki implementasi dan test.
 - Verifikasi pada pembaruan ini: full pytest **406 passed** (satu peringatan deprecation Starlette/httpx); compileall, Bash syntax, dan env drift juga lulus. WebUI browser E2E tidak dijalankan ulang pada perubahan dokumentasi/installer ini.
 
 ### Status runtime saat pembaruan dokumen
@@ -168,15 +162,13 @@ Health endpoint localhost pada **2026-12-10 18:52 WIB** merespons `running=true`
 
 ### Riset tertunda
 
-- Collector microstructure **tidak terlihat berjalan** saat pengecekan ini. Partisi lokal `2026-12-10.jsonl.gz` gagal `gzip -t` karena `unexpected end of file`, jadi belum layak dipakai untuk replay empiris. File ini lokal dan tidak diupload.
-- **Fase 3 belum lulus** dan perlu pengumpulan ulang/lanjutan ke partisi yang sudah ditutup dan lolos integritas. Kriteria pokok pada rencana: minimal 30 hari, 300 kandidat independen sesuai definisi, split kronologis 60/20/20 dengan embargo, validitas/coverage memadai, dan gate holdout net return/CI/peningkatan per simbol.
-- **Fase 4 belum menjalankan replay empiris**. Ia bergantung pada Fase 3 lulus plus set data Fase 4 yang independen (rentang minimal 30 hari, 300 kandidat dan holdout tersendiri). Gate mencakup WFE >= 0.5, DSR > 0, expectancy OOS positif setelah biaya pada slippage 5 bps/sisi, drawdown tidak lebih buruk dari baseline, dan reproducibility/no leakage.
-- Fase 5 (regime observasional) bersifat opsional setelah gate Fase 4. Fase 6 (shadow/paper/live influence) memerlukan review dan persetujuan eksplisit terpisah. Tidak ada perubahan pada sinyal/order live yang dibenarkan hanya oleh draft atau fixture.
 
 Rincian protokol, input, split, syarat, checklist, dan alur CLI terdapat di dua draft fase yang ditautkan pada README. Jangan memakai partisi aktif/tidak lengkap, data sintetis, atau data Testnet untuk menggantikan arsip riset Mainnet publik.
 
 ## 10. Peta dokumentasi dan riwayat rencana
 
-`README.md` berisi start cepat dan pointer; panduan ini adalah sumber utama struktur/workflow/status. Dokumen lama 3 Desember (audit-fixes, migrasi SDK, dan rencana/desain installer) dihapus karena sudah usang terhadap source/test sekarang. Detail yang masih berguna dirangkum di sini. Hanya roadmap Fase 3 dan Fase 4 yang dipertahankan sebagai rencana aktif.
+- **Validasi edge (2026-12-13):** riset microstructure dihentikan dan kodenya dihapus (filter CVD pada arsip aggTrades 90 hari tidak lulus; OBI/microprice tidak punya arsip historis). Backtest config saat ini pada BTC/SOL/XRP, 730 hari klines publik, fee 0,1%/sisi, slippage 5 bps/sisi: gross PnL negatif, expectancy net negatif dan profit factor 0,55-0,72 pada 5m, 15m, dan 1h. Gate edge **belum lulus**; jangan menjalankan dengan dana nyata sebelum ada perubahan strategi yang lulus WFO/DSR (`--wfo`, `strategy/validation.py`).
+
+`README.md` berisi start cepat dan pointer; panduan ini adalah sumber utama struktur/workflow/status. Dokumen lama 3 Desember (audit-fixes, migrasi SDK, dan rencana/desain installer) dihapus karena sudah usang terhadap source/test sekarang. Detail yang masih berguna dirangkum di sini.
 
 Update status riset ini harus dicatat setelah memeriksa proses collector, integritas partisi tertutup, coverage, dan laporan gate—jangan hanya mengandalkan keberadaan file.

@@ -721,7 +721,6 @@ async def trading_engine_loop(
     config_refresh_event: Optional[asyncio.Event] = None,
     external_kline_refresh: bool = False,
     htf_closes_cache: dict[str, list[Decimal]] | None = None,
-    microstructure_observer: Any = None,
 ) -> None:
     """Continuously poll depth cache, refresh klines, evaluate signals, and manage positions."""
     if volume_stats_cache is None:
@@ -1044,15 +1043,6 @@ async def trading_engine_loop(
                     target_profit_pct=target_profit_pct,
                     round_trip_fee_pct=round_trip_fee_pct,
                 )
-                if triggered and microstructure_observer is not None and candles:
-                    latest_candle = candles[-1]
-                    candle_key = (
-                        latest_candle.get("open_time", latest_candle.get("time"))
-                        if isinstance(latest_candle, dict)
-                        else None
-                    )
-                    if isinstance(candle_key, (int, str)) and not isinstance(candle_key, bool):
-                        microstructure_observer.request_candidate_sample(sym, candle_key)
                 reason = str(metrics.get("reason", ""))
                 if triggered:
                     if not state.is_running:
@@ -1216,7 +1206,6 @@ async def reconcile_loop(
     shutdown_event: asyncio.Event,
     ws_client: Any = None,
     depth_engine: Optional[DepthCacheEngine] = None,
-    microstructure_observer: Any = None,
 ) -> None:
     """Periodically reconcile open orders and cancel stale timed-out orders."""
     while not shutdown_event.is_set():
@@ -1230,14 +1219,6 @@ async def reconcile_loop(
         await _wait_or_shutdown(shutdown_event, reconcile_sec)
         if shutdown_event.is_set():
             break
-        if microstructure_observer is not None:
-            try:
-                if await asyncio.to_thread(microstructure_observer.should_rotate):
-                    await asyncio.to_thread(microstructure_observer.force_restart)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("Microstructure observer rotation failed: %s", exc)
         if not (_has_valid_credentials(config) or getattr(ws_client, "is_paper_broker", False) is True):
             continue
         try:
@@ -1304,7 +1285,6 @@ async def run_bot() -> int:
     rest_client: Any = None
     raw_rest_client: BinanceRestClient | None = None
     depth_engine: DepthCacheEngine | None = None
-    microstructure_observer: Any = None
     ws_client: Any = None
     executor: OrderLifecycleManager | None = None
     shutdown_event = asyncio.Event()
@@ -1375,15 +1355,6 @@ async def run_bot() -> int:
                 symbols=config.exchange.symbols,
                 testnet=config.exchange.testnet,
             )
-        if getattr(config.exchange, "enable_microstructure_observer", False):
-            from core.microstructure_observer import MicrostructureObserver
-
-            observer_symbols = list(config.exchange.symbols[:10])
-            if len(config.exchange.symbols) > 10:
-                logger.warning(
-                    "Microstructure observer limited to the first 10 configured symbols"
-                )
-            microstructure_observer = MicrostructureObserver(observer_symbols)
         if use_paper_broker:
             from core.paper_broker import PaperExecutionBroker, PaperRestProxy
 
@@ -1508,11 +1479,6 @@ async def run_bot() -> int:
                     )
                     if set(monitored) != prev_monitored:
                         kline_refresh_event.set()
-                    if microstructure_observer is not None:
-                        await asyncio.to_thread(
-                            microstructure_observer.update_symbols,
-                            monitored[:10],
-                        )
                     snap = {
                         "enabled": False,
                         "mode": "STATIC",
@@ -1555,11 +1521,6 @@ async def run_bot() -> int:
                 )
                 if set(monitored) != prev_monitored:
                     kline_refresh_event.set()
-                if microstructure_observer is not None:
-                    await asyncio.to_thread(
-                        microstructure_observer.update_symbols,
-                        monitored[:10],
-                    )
                 snap = {
                     "enabled": True,
                     "mode": result.mode,
@@ -1641,15 +1602,6 @@ async def run_bot() -> int:
 
         # Load exchange info (symbol filters)
         initial_monitored = system_state.get_monitored_symbols() or list(config.exchange.symbols)
-        if microstructure_observer is not None:
-            if len(initial_monitored) > 10:
-                logger.warning(
-                    "Microstructure observer limited to the first 10 monitored symbols"
-                )
-            await asyncio.to_thread(
-                microstructure_observer.update_symbols,
-                initial_monitored[:10],
-            )
         try:
             await asyncio.to_thread(filters.load, initial_monitored)
         except Exception as exc:
@@ -1730,17 +1682,6 @@ async def run_bot() -> int:
         except Exception as exc:
             logger.warning("Failed to start DepthCacheEngine: %s", exc)
 
-        if microstructure_observer is not None:
-            try:
-                await asyncio.to_thread(microstructure_observer.start)
-            except Exception as exc:
-                logger.error("Failed to start read-only microstructure observer: %s", exc)
-                try:
-                    await asyncio.to_thread(microstructure_observer.stop)
-                except Exception as stop_exc:
-                    logger.warning("Failed to clean up microstructure observer: %s", stop_exc)
-                microstructure_observer = None
-
         # Start SpeedExecutionEngine (authenticated WS API & User Data streams)
         if has_creds:
             try:
@@ -1820,7 +1761,6 @@ async def run_bot() -> int:
                 config_refresh_event=config_refresh_event,
                 external_kline_refresh=True,
                 htf_closes_cache=htf_closes_cache,
-                microstructure_observer=microstructure_observer,
             ),
             name="trading_engine_loop",
         )
@@ -1831,7 +1771,6 @@ async def run_bot() -> int:
                 shutdown_event=shutdown_event,
                 ws_client=ws_client,
                 depth_engine=depth_engine,
-                microstructure_observer=microstructure_observer,
             ),
             name="reconcile_loop",
         )
@@ -1910,12 +1849,6 @@ async def run_bot() -> int:
                 logger.warning("Failed waiting for in-flight order drain during shutdown: %s", exc)
 
         for label, closer in (
-            (
-                "microstructure_observer.stop",
-                getattr(microstructure_observer, "stop", None)
-                if microstructure_observer is not None
-                else None,
-            ),
             ("depth_engine.stop", getattr(depth_engine, "stop", None) if depth_engine is not None else None),
             ("ws_client.stop", getattr(ws_client, "stop", None) if ws_client is not None else None),
             ("rest_client.close", getattr(rest_client, "close", None) if rest_client is not None else None),

@@ -538,7 +538,6 @@ def test_phase2_config_fields_and_bounds(tmp_path: Path) -> None:
                 "exchange": {
                     "symbols": ["BTCUSDT"],
                     "enable_ws_klines": False,
-                    "enable_microstructure_observer": True,
                 },
                 "risk": {
                     "trailing_amend_step_pct": 0.4,
@@ -563,7 +562,6 @@ def test_phase2_config_fields_and_bounds(tmp_path: Path) -> None:
 
     cfg = load_config(str(yaml_path), env_path=None)
     assert cfg.exchange.enable_ws_klines is False
-    assert cfg.exchange.enable_microstructure_observer is True
     assert cfg.risk.sl_mode == "atr"
     assert cfg.risk.sizing_mode == "fractional_kelly"
     assert cfg.risk.kelly_fraction == 0.25
@@ -592,10 +590,6 @@ def test_phase2_config_fields_and_bounds(tmp_path: Path) -> None:
     )
     assert cfg.risk.sizing_mode == "volatility_targeted"
     assert cfg.risk.target_volatility_pct == 1.5
-
-
-def test_microstructure_observer_is_disabled_by_default():
-    assert ExchangeConfig().enable_microstructure_observer is False
 
 
 
