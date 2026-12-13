@@ -1,6 +1,6 @@
-import { apiFetch } from "./api.js?v=10";
-import { showBanner, showToast } from "./modals.js?v=10";
-import { dom, state } from "./state.js?v=10";
+import { apiFetch } from "./api.js?v=12";
+import { showBanner, showToast } from "./modals.js?v=12";
+import { dom, state } from "./state.js?v=12";
 
 const CONFIG_ENUMS = {
   sizing_mode: [
@@ -45,6 +45,7 @@ const CONFIG_GROUPS = [
       "candle_min_close_strength",
       "candle_min_body_ratio",
       "atr_expansion_min_ratio",
+      "symbol_overrides",
     ],
   },
   {
@@ -118,6 +119,8 @@ const CONFIG_GROUPS = [
       "orphan_adopt_window_hours",
       "enable_order_test_preflight",
       "paper_trading",
+      "local_paper_broker_on_testnet",
+      "shadow_db_path",
       "shadow_initial_usdt",
       "shadow_latency_ms",
       "shadow_maker_fee_pct",
@@ -146,6 +149,7 @@ const CONFIG_GROUPS = [
       "cusum_hard_threshold_h",
       "cusum_action",
       "enforce_readiness_arming_gate",
+      "armed_for_live_orders",
       "min_shadow_soak_trades",
     ],
   },

@@ -1,7 +1,7 @@
-import { apiFetch } from "./api.js?v=10";
-import { closeConfigDrawer } from "./config-drawer.js?v=11";
-import { showBanner } from "./modals.js?v=10";
-import { state } from "./state.js?v=10";
+import { apiFetch } from "./api.js?v=12";
+import { closeConfigDrawer } from "./config-drawer.js?v=12";
+import { showBanner } from "./modals.js?v=12";
+import { state } from "./state.js?v=12";
 
 function getSelectedRadioValue(name, fallback) {
   const el = document.querySelector(`input[name="${name}"]:checked`);
@@ -36,6 +36,21 @@ export async function openSetupModal() {
   if (testResult) testResult.textContent = "";
   const clearNotifs = document.getElementById("setup-clear-notifs");
   if (clearNotifs) clearNotifs.checked = false;
+  for (const fieldId of [
+    "setup-api-key",
+    "setup-api-secret",
+    "setup-tg-token",
+    "setup-tg-chat-id",
+    "setup-discord-webhook",
+  ]) {
+    const inp = document.getElementById(fieldId);
+    if (inp) inp.value = "";
+  }
+  const pubBox = document.getElementById("setup-pubkey-box");
+  if (pubBox) {
+    pubBox.textContent = "";
+    pubBox.classList.add("hidden");
+  }
 
   if (backdrop) backdrop.classList.remove("hidden");
   modal.classList.remove("hidden");
@@ -43,7 +58,13 @@ export async function openSetupModal() {
   try {
     const info = await apiFetch(state.token, "/api/v1/setup/status");
     if (info && info.mode) {
-      const modeRadio = document.querySelector(`input[name="setup-mode"][value="${info.mode}"]`);
+      const radioMode =
+        info.mode === "live_armed"
+          ? "live_disarmed"
+          : info.mode === "testnet_live"
+            ? "testnet_paper"
+            : info.mode;
+      const modeRadio = document.querySelector(`input[name="setup-mode"][value="${radioMode}"]`);
       if (modeRadio) modeRadio.checked = true;
     }
     if (info && info.auth_method) {

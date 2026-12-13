@@ -392,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ENV_DRIFT_ERROR: {issues}", file=sys.stderr)
             return 1
         status = "generated" if generated else "preserved"
-        print(f"Setup WebUI ready (BOT_ADMIN_TOKEN {status}: {token[:8]}...).")
+        print(f"Setup WebUI ready (BOT_ADMIN_TOKEN {status} in {env_path}).")
         return 0
 
     print("=== Binance Bot Setup Wizard ===")
@@ -402,7 +402,7 @@ def main(argv: list[str] | None = None) -> int:
     if choice == "2":
         return _run_terminal_wizard(env_path, config_path, example_path)
 
-    print(f"Setup WebUI siap. Token tersimpan di {env_path} (BOT_ADMIN_TOKEN={token[:8]}...).")
+    print(f"Setup WebUI siap. BOT_ADMIN_TOKEN tersimpan di {env_path}.")
     return 0
 
 

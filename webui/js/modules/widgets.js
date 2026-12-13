@@ -1,5 +1,5 @@
-import { formatCompactUsd, formatNumber, formatPrice } from "./format.js?v=10";
-import { state } from "./state.js?v=10";
+import { formatCompactUsd, formatNumber, formatPrice, formatSignedUsd } from "./format.js?v=12";
+import { state } from "./state.js?v=12";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const SLICE_COLORS = ["#4c8df6", "#2fa37c", "#d99b38", "#06b6d4", "#a855f7", "#8fa1b5"];
@@ -161,7 +161,7 @@ function renderPerfCard() {
 
   const subline = document.createElement("div");
   subline.className = "bento-stat-sub num";
-  subline.textContent = `PF ${pf.toFixed(2)} · Exp ${exp >= 0 ? "+" : ""}$${formatNumber(exp, 2)}`;
+  subline.textContent = `PF ${pf.toFixed(2)} · Exp ${exp > 0 ? "+" : ""}${formatSignedUsd(exp, 2)}`;
 
   const spark = svgEl("svg", { viewBox: "0 0 140 28", width: 140, height: 28, class: "bento-spark" });
   const eqValues = curve.map((p) => Number(p.equity || 0)).slice(-20);

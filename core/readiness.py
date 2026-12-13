@@ -140,11 +140,16 @@ def evaluate_production_readiness(
 
     # 6. Binance credentials vs mode (+ optional Live Mainnet shadow soak check) (10)
     api_key = str(getattr(config, "binance_api_key", "") or "").strip()
+    api_secret = str(getattr(config, "binance_api_secret", "") or "").strip()
+    priv_key_path = str(getattr(config, "binance_private_key_path", "") or "").strip()
     has_api_key = bool(api_key and "placeholder" not in api_key.lower() and "your_" not in api_key.lower())
+    has_secret = bool(api_secret and "placeholder" not in api_secret.lower() and "your_" not in api_secret.lower())
+    has_key_file = bool(priv_key_path) and Path(priv_key_path).is_file()
+    has_signing_cred = has_secret or has_key_file
     min_soak_raw = getattr(risk, "min_shadow_soak_trades", 0)
     min_soak = int(min_soak_raw) if isinstance(min_soak_raw, (int, float)) and not isinstance(min_soak_raw, bool) else 0
-    if not has_api_key and not paper:
-        _add("credentials", "Exchange Credentials", "FAIL", 10, "Live trading requires API credentials")
+    if not paper and (not has_api_key or not has_signing_cred):
+        _add("credentials", "Exchange Credentials", "FAIL", 10, "Live trading requires API key and secret or private key")
     elif not has_api_key and paper:
         _add("credentials", "Exchange Credentials", "WARN", 10, "Paper mode active without API keys")
     elif is_live_mainnet and min_soak > 0:

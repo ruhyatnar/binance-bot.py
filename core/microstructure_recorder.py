@@ -88,15 +88,22 @@ class MicrostructureRecorder:
                 logger.warning("Could not remove expired microstructure partition %s: %s", path, exc)
 
     def _write_loop(self) -> None:
-        current_date: str | None = None
-        output = None
-        try:
-            while not self._stop_event.is_set() or not self._queue.empty():
+        while not self._stop_event.is_set() or not self._queue.empty():
+            try:
+                first_line = self._queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+
+            raw_lines = [first_line]
+            while len(raw_lines) < 64:
                 try:
-                    line = self._queue.get(timeout=0.25)
+                    raw_lines.append(self._queue.get_nowait())
                 except queue.Empty:
-                    continue
-                try:
+                    break
+
+            grouped: dict[str, list[str]] = {}
+            try:
+                for line in raw_lines:
                     try:
                         sample = json.loads(line)
                         stamp = datetime.fromisoformat(sample["receipt_time_utc"])
@@ -104,34 +111,23 @@ class MicrostructureRecorder:
                     except (KeyError, TypeError, ValueError) as exc:
                         self._drop(f"invalid receipt timestamp: {exc}")
                         continue
-                    if partition != current_date:
-                        if output is not None:
-                            output.close()
-                        output = gzip.open(
+                    grouped.setdefault(partition, []).append(line)
+
+                for partition, lines in grouped.items():
+                    try:
+                        with gzip.open(
                             self.directory / f"{partition}.jsonl.gz",
                             mode="at",
                             encoding="utf-8",
-                        )
-                        current_date = partition
-                    output.write(f"{line}\n")
-                    output.flush()
-                except OSError as exc:
-                    self._drop(f"disk write failed: {exc}")
-                    if output is not None:
-                        try:
-                            output.close()
-                        except OSError:
-                            pass
-                        output = None
-                        current_date = None
-                finally:
+                        ) as output:
+                            for line in lines:
+                                output.write(f"{line}\n")
+                    except OSError as exc:
+                        for _line in lines:
+                            self._drop(f"disk write failed: {exc}")
+            finally:
+                for _ in raw_lines:
                     self._queue.task_done()
-        finally:
-            if output is not None:
-                try:
-                    output.close()
-                except OSError as exc:
-                    logger.error("Could not close microstructure data file: %s", exc)
 
     def stop(self, timeout: float = 10.0) -> None:
         with self._lock:

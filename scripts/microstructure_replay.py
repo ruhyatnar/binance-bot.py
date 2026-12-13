@@ -512,15 +512,19 @@ def run_replay(
                 "replay inputs or code changed since development; rerun development"
             )
 
-    candidate_counters = {symbol: _CandidateCounter() for symbol in candles_by_symbol}
+    dev_candidate_counters: dict[str, dict[str, _CandidateCounter]] = {
+        symbol: {str(slippage): _CandidateCounter() for slippage in _SLIPPAGE_BPS}
+        for symbol in candles_by_symbol
+    }
     development_results: dict[str, dict[str, Any]] = {}
     for symbol in sorted(candles_by_symbol):
         development_results[symbol] = {}
         for slippage in _SLIPPAGE_BPS:
-            development_results[symbol][str(slippage)] = {}
+            slip_key = str(slippage)
+            development_results[symbol][slip_key] = {}
             for variant in _VARIANTS:
                 if variant == "B0":
-                    entry_filter = candidate_counters[symbol]
+                    entry_filter = dev_candidate_counters[symbol][slip_key]
                 else:
                     entry_filter = MicrostructureEntryFilter(index, symbol, variant)
                 result = run_walk_forward_optimization(
@@ -548,7 +552,7 @@ def run_replay(
                     result["candidate_counter"] = {
                         "independent_candidates": entry_filter.independent_count
                     }
-                development_results[symbol][str(slippage)][variant] = result
+                development_results[symbol][slip_key][variant] = result
                 if result.get("status") != "ok":
                     output["status"] = "insufficient_development_data"
                     output["symbols"] = {
@@ -558,9 +562,12 @@ def run_replay(
                     _write_json(manifest.output_dir / "development.json", output)
                     return output
 
+    primary_slip_key = str(Decimal("5"))
     output["symbols"] = {
         symbol: {
-            "independent_candidates_development": candidate_counters[symbol].independent_count,
+            "independent_candidates_development": dev_candidate_counters[symbol].get(
+                primary_slip_key, next(iter(dev_candidate_counters[symbol].values()))
+            ).independent_count,
             "development": development_results[symbol],
         }
         for symbol in sorted(candles_by_symbol)
@@ -589,15 +596,16 @@ def run_replay(
         variant: {str(slippage): {} for slippage in _SLIPPAGE_BPS}
         for variant in _VARIANTS
     }
-    independent_counts = {
-        symbol: candidate_counters[symbol].independent_count
-        for symbol in candles_by_symbol
+    holdout_counters_by_slippage: dict[str, dict[str, _CandidateCounter]] = {
+        str(slippage): {symbol: _CandidateCounter() for symbol in candles_by_symbol}
+        for slippage in _SLIPPAGE_BPS
     }
     for symbol in sorted(candles_by_symbol):
         for slippage in _SLIPPAGE_BPS:
+            slip_key = str(slippage)
             for variant in _VARIANTS:
                 if variant == "B0":
-                    counter = candidate_counters[symbol]
+                    counter = holdout_counters_by_slippage[slip_key][symbol]
 
                     def entry_filter(
                         timestamp: int,
@@ -629,6 +637,10 @@ def run_replay(
                 )
                 if isinstance(entry_filter, MicrostructureEntryFilter):
                     result["entry_filter_stats"] = entry_filter.stats.to_dict()
+                else:
+                    result["candidate_counter"] = {
+                        "independent_candidates": holdout_counters_by_slippage[slip_key][symbol].independent_count
+                    }
                 result["symbol"] = symbol
                 result["dsr"] = deflated_sharpe_ratio(
                     [
@@ -646,13 +658,24 @@ def run_replay(
                 result["daily_return_ci_95"] = block_bootstrap_mean_ci(
                     daily_returns,
                 )
-                holdout_results[variant][str(slippage)][symbol] = result
-        independent_counts[symbol] = candidate_counters[symbol].independent_count
+                holdout_results[variant][slip_key][symbol] = result
+
+    primary_counters = holdout_counters_by_slippage.get(
+        primary_slip_key, next(iter(holdout_counters_by_slippage.values()))
+    )
+    independent_counts = {
+        symbol: primary_counters[symbol].independent_count
+        for symbol in sorted(candles_by_symbol)
+    }
 
     report_variants: dict[str, Any] = {}
     baseline_by_slippage: dict[str, dict[str, Any]] = {}
     for slippage in _SLIPPAGE_BPS:
         key = str(slippage)
+        slip_indep_count = sum(
+            holdout_counters_by_slippage[key][symbol].independent_count
+            for symbol in candles_by_symbol
+        )
         baseline_by_slippage[key] = _aggregate_holdout(
             holdout_results["B0"][key],
             initial_capital=float(config.risk.order_quote_usdt) * len(candles_by_symbol),
@@ -673,9 +696,9 @@ def run_replay(
                 for symbol in sorted(candles_by_symbol)
             ]
             wfe = sum(per_symbol_wfe) / len(per_symbol_wfe) if per_symbol_wfe else 0.0
-            gate_passed = (
+            gate_passed = bool(
                 variant != "B0"
-                and sum(independent_counts.values()) >= _MIN_INDEPENDENT_CANDIDATES
+                and slip_indep_count >= _MIN_INDEPENDENT_CANDIDATES
                 and wfe >= 0.5
                 and aggregate["dsr"]["dsr_probability"] > 0
                 and aggregate["expectancy"] > 0
@@ -691,7 +714,7 @@ def run_replay(
                     "aggregate": aggregate,
                 },
                 "mean_wfe": wfe,
-                "independent_candidate_count": sum(independent_counts.values()),
+                "independent_candidate_count": slip_indep_count,
                 "gate_passed": gate_passed if slippage == Decimal("5") else None,
             }
 

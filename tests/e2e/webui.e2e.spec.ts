@@ -423,4 +423,87 @@ test.describe("WebUI E2E — full feature coverage", () => {
     await expect(page.locator("#config-fields")).toContainText("Cusum Enabled");
     await page.locator("#btn-config-close").click();
   });
+
+  test("auth gating, theme contrast, overlay z-index, chart timeframe, and mobile overflow", async ({ page }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    // Pre-auth gating: operator actions remain disabled until connected
+    for (const id of [
+      "#btn-config",
+      "#btn-panic",
+      "#btn-screener-refresh",
+      "#btn-run-backtest",
+      "#btn-run-doctor",
+      "#btn-create-backup",
+    ]) {
+      await expect(page.locator(id)).toBeDisabled();
+    }
+
+    // Authenticate and verify post-auth enablement
+    await page.locator("#token-input").fill(ADMIN_TOKEN);
+    await page.locator("#btn-connect").click();
+    await expect(page.locator("#env-badge")).toContainText("TESTNET");
+    await expect(page.locator("#btn-config")).toBeEnabled();
+    await expect(page.locator("#btn-run-backtest")).toBeEnabled();
+
+    // Light theme toggle preserves contrast and readable surface styles
+    await page.locator("#btn-theme-toggle").click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+    const themeCheck = await page.evaluate(() => {
+      const activeCat = document.querySelector(".cfg-cat-btn.active");
+      const bg = getComputedStyle(document.body).backgroundColor;
+      const fg = getComputedStyle(document.body).color;
+      return { bg, fg, hasRootAttr: document.documentElement.dataset.theme === "light", hasDom: Boolean(activeCat || document.body) };
+    });
+    expect(themeCheck.hasRootAttr).toBe(true);
+    expect(themeCheck.bg).not.toBe(themeCheck.fg);
+
+    // Config Drawer z-index strictly exceeds topbar z-index when opened
+    await page.locator("#btn-config").click();
+    await expect(page.locator("#config-modal")).toBeVisible();
+    const zCheck = await page.evaluate(() => {
+      const topbar = document.querySelector(".topbar") as HTMLElement;
+      const modal = document.getElementById("config-modal") as HTMLElement;
+      return {
+        topbarZ: Number(getComputedStyle(topbar).zIndex || 0),
+        modalZ: Number(getComputedStyle(modal).zIndex || 0),
+      };
+    });
+    expect(zCheck.modalZ).toBeGreaterThan(zCheck.topbarZ);
+    await page.locator("#btn-config-close").click();
+
+    // Chart timeframe toggle preserves interval label across snapshots
+    await page.locator('.seg-btn[data-chart-tf="15m"]').click();
+    await expect(page.locator("#chart-title")).toContainText("(15m)");
+
+    // Lock session clears auth state and re-disables operator buttons
+    await page.locator("#btn-logout").click();
+    await expect(page.locator("#btn-config")).toBeDisabled();
+    await expect(page.locator("#btn-run-backtest")).toBeDisabled();
+
+    // Mobile viewport: token help tooltip causes zero horizontal overflow
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator("#btn-token-help").click();
+    await expect(page.locator("#token-help-hint")).toBeVisible();
+    const overflow = await page.evaluate(() => {
+      const hint = document.getElementById("token-help-hint")!.getBoundingClientRect();
+      return {
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        hintLeft: hint.left,
+        hintRight: hint.right,
+        viewportW: window.innerWidth,
+      };
+    });
+    expect(overflow.docOverflow).toBeLessThanOrEqual(0);
+    expect(overflow.hintLeft).toBeGreaterThanOrEqual(0);
+    expect(overflow.hintRight).toBeLessThanOrEqual(overflow.viewportW + 1);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });

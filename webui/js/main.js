@@ -1,22 +1,22 @@
-import { apiFetch, clearStoredToken, saveStoredToken } from "./modules/api.js?v=10";
-import { initBacktest, syncBacktestSymbols } from "./modules/backtest.js?v=10";
-import { initChart, loadHistoricalCandles } from "./modules/chart.js?v=10";
+import { apiFetch, clearStoredToken, saveStoredToken } from "./modules/api.js?v=12";
+import { initBacktest, syncBacktestSymbols } from "./modules/backtest.js?v=12";
+import { initChart, loadHistoricalCandles } from "./modules/chart.js?v=12";
 import {
   closeConfigDrawer,
   initConfigDrawer,
   openConfigDrawer,
-} from "./modules/config-drawer.js?v=11";
+} from "./modules/config-drawer.js?v=12";
 import {
   closeStopsModal,
   initStopsModal,
   showBanner,
   showToast,
-} from "./modules/modals.js?v=10";
-import { initOrderbook } from "./modules/orderbook.js?v=10";
-import { flushNow, initVisibilityResume } from "./modules/render-scheduler.js?v=10";
-import { closeSetupModal, initSetupWizard } from "./modules/setup.js?v=11";
-import { dom, state } from "./modules/state.js?v=10";
-import { initSystemDiagnostics, refreshSystemOps } from "./modules/system.js?v=10";
+} from "./modules/modals.js?v=12";
+import { initOrderbook } from "./modules/orderbook.js?v=12";
+import { flushNow, initVisibilityResume } from "./modules/render-scheduler.js?v=12";
+import { closeSetupModal, initSetupWizard } from "./modules/setup.js?v=12";
+import { dom, state } from "./modules/state.js?v=12";
+import { initSystemDiagnostics, refreshSystemOps } from "./modules/system.js?v=12";
 import {
   exportTradesCsv,
   loadAuditOrders,
@@ -24,8 +24,8 @@ import {
   maybeRefreshMetricsAndTrades,
   renderLogs,
   renderScreener,
-} from "./modules/tables.js?v=10";
-import { syncThemeToggleButton, toggleTheme } from "./modules/theme.js?v=10";
+} from "./modules/tables.js?v=12";
+import { syncThemeToggleButton, toggleTheme } from "./modules/theme.js?v=12";
 import {
   bootstrapSession,
   disconnectWebSocket,
@@ -39,7 +39,7 @@ import {
   setAuthBarState,
   setConnectionState,
   setWsThresholdsPreset,
-} from "./modules/ws.js?v=11";
+} from "./modules/ws.js?v=12";
 
 function updateOfflineBanner() {
   const banner = document.getElementById("offline-banner");
@@ -269,13 +269,8 @@ function bindTopbarAndActions() {
       disconnectWebSocket(true);
       state.token = "";
       clearStoredToken();
-      setAuthBarState(false);
       if (dom.tokenInput) dom.tokenInput.value = "";
-      if (dom.btnToggle) dom.btnToggle.disabled = true;
-      if (dom.btnPanic) dom.btnPanic.disabled = true;
-      if (dom.btnConfig) dom.btnConfig.disabled = true;
-      if (dom.btnSystemSetup) dom.btnSystemSetup.disabled = true;
-      if (dom.btnScreenerRefresh) dom.btnScreenerRefresh.disabled = true;
+      setAuthBarState(false);
       setConnectionState("idle");
       resetDashboardState();
       fetchPreAuthHealth();
@@ -456,8 +451,7 @@ function init() {
   window.addEventListener("online", updateOfflineBanner);
   window.addEventListener("offline", updateOfflineBanner);
 
-  if (dom.btnSystemSetup) dom.btnSystemSetup.disabled = !state.token;
-  if (dom.btnScreenerRefresh) dom.btnScreenerRefresh.disabled = !state.token;
+  if (!state.token) setAuthBarState(false);
 
   if (state.token) {
     if (dom.tokenInput) dom.tokenInput.value = state.token;

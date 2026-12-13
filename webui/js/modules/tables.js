@@ -1,5 +1,5 @@
-import { apiFetch } from "./api.js?v=10";
-import { syncTradeMarkers } from "./chart.js?v=10";
+import { apiFetch } from "./api.js?v=12";
+import { syncTradeMarkers } from "./chart.js?v=12";
 import {
   escapeCsvCell,
   formatCompactUsd,
@@ -9,10 +9,10 @@ import {
   formatQty,
   formatSignedUsd,
   formatTimestamp,
-} from "./format.js?v=10";
-import { openStopsModal, showBanner, showToast } from "./modals.js?v=10";
-import { dom, state } from "./state.js?v=10";
-import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=10";
+} from "./format.js?v=12";
+import { openStopsModal, showBanner, showToast } from "./modals.js?v=12";
+import { dom, state } from "./state.js?v=12";
+import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=12";
 
 let lastAssetBalancesSig = null;
 let lastPositionsSig = null;
@@ -20,6 +20,7 @@ let lastOrdersSig = null;
 let lastDiagnosticsSig = null;
 let lastScreenerSig = null;
 let lastCircuitBannerSig = null;
+let lastTapeSig = null;
 let lastMetricsFetchAt = 0;
 
 let renderedLogSeq = 0;
@@ -92,6 +93,7 @@ export function resetTableCaches() {
   lastDiagnosticsSig = null;
   lastScreenerSig = null;
   lastCircuitBannerSig = null;
+  lastTapeSig = null;
   renderedLogSeq = 0;
   renderedLogFilterKey = null;
   posLiveNodes = [];
@@ -293,15 +295,19 @@ export function renderAssetBalances(assetBalances, positions) {
 export function updatePositionsLivePnl(depthBySymbol) {
   const depth = depthBySymbol || (state.lastSnapshot && state.lastSnapshot.depth_by_symbol) || {};
   for (const node of posLiveNodes) {
-    const mid = Number(depth[node.symbol]?.mid_price);
-    if (!Number.isFinite(mid) || mid <= 0 || !Number.isFinite(node.entry) || node.entry <= 0) {
+    const book = depth[node.symbol];
+    const markPx = Number(book?.best_bid) || Number(book?.mid_price);
+    if (!Number.isFinite(markPx) || markPx <= 0 || !Number.isFinite(node.entry) || node.entry <= 0) {
       if (node.pnlEl.textContent !== "--") node.pnlEl.textContent = "--";
       continue;
     }
-    const pnlUsdt = (mid - node.entry) * node.qty;
-    const pnlPct = ((mid - node.entry) / node.entry) * 100;
-    const sign = pnlUsdt > 0 ? "+" : "";
-    const nextText = `${sign}$${formatNumber(pnlUsdt, 2)} (${sign}${pnlPct.toFixed(2)}%)`;
+    const fee = Number.isFinite(node.entryFee) ? node.entryFee : 0;
+    const pnlUsdt = (markPx - node.entry) * node.qty - fee;
+    const costBasis = node.entry * node.qty;
+    const pnlPct = costBasis > 0 ? (pnlUsdt / costBasis) * 100 : ((markPx - node.entry) / node.entry) * 100;
+    const signPct = pnlPct > 0 ? "+" : "";
+    const usdStr = (pnlUsdt > 0 ? "+" : "") + formatSignedUsd(pnlUsdt, 2);
+    const nextText = `${usdStr} (${signPct}${pnlPct.toFixed(2)}%)`;
     if (node.pnlEl.textContent !== nextText) {
       node.pnlEl.textContent = nextText;
       node.pnlEl.classList.remove("positive", "negative");
@@ -309,7 +315,7 @@ export function updatePositionsLivePnl(depthBySymbol) {
       else if (pnlUsdt < 0) node.pnlEl.classList.add("negative");
     }
     if (node.barFillEl && Number.isFinite(node.sl) && Number.isFinite(node.tp) && node.tp > node.sl) {
-      const ratio = Math.max(0, Math.min(1, (mid - node.sl) / (node.tp - node.sl)));
+      const ratio = Math.max(0, Math.min(1, (markPx - node.sl) / (node.tp - node.sl)));
       const widthPct = (ratio * 100).toFixed(1) + "%";
       if (node.barFillEl.style.width !== widthPct) {
         node.barFillEl.style.width = widthPct;
@@ -421,6 +427,7 @@ export function renderPositions(positions, onUnauthorized) {
       symbol: sym,
       entry: Number(pos.entry_price),
       qty: Number(pos.quantity),
+      entryFee: Number(pos.entry_fee_usdt || 0),
       sl: Number(pos.stop_loss_price),
       tp: Number(pos.take_profit_price),
       pnlEl,
@@ -454,7 +461,7 @@ export function renderPositions(positions, onUnauthorized) {
       if (!state.token || posId == null) return;
       if (closeBtn.dataset.armed === "1") {
         closeBtn.disabled = true;
-        requestClosePosition(pos);
+        requestClosePosition(pos, closeBtn);
         return;
       }
       closeBtn.dataset.armed = "1";
@@ -542,8 +549,22 @@ export function renderPositions(positions, onUnauthorized) {
         e.preventDefault();
         if (!state.token || posId == null) return;
         const body = {};
-        if (slIn.value.trim() && Number.isFinite(Number(slIn.value))) body.stop_loss_price = Number(slIn.value);
-        if (tpIn.value.trim() && Number.isFinite(Number(tpIn.value))) body.take_profit_price = Number(tpIn.value);
+        if (slIn.value.trim()) {
+          const slVal = Number(slIn.value);
+          if (!Number.isFinite(slVal) || slVal <= 0) {
+            showBanner("Stop Loss must be a positive number.", "warn");
+            return;
+          }
+          body.stop_loss_price = slVal;
+        }
+        if (tpIn.value.trim()) {
+          const tpVal = Number(tpIn.value);
+          if (!Number.isFinite(tpVal) || tpVal <= 0) {
+            showBanner("Take Profit must be a positive number.", "warn");
+            return;
+          }
+          body.take_profit_price = tpVal;
+        }
         if (!Object.keys(body).length) return;
         saveBtn.disabled = true;
         try {
@@ -554,9 +575,13 @@ export function renderPositions(positions, onUnauthorized) {
           state.posDraftStops.delete(posId);
           showToast(`Updated SL/TP for #${posId}`, "success");
         } catch (err) {
-          showBanner("Failed to update SL/TP: " + err.message, "error");
+          if (err && err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
+            onUnauthorized();
+          } else {
+            showBanner("Failed to update SL/TP: " + err.message, "error");
+          }
         } finally {
-          saveBtn.disabled = false;
+          saveBtn.disabled = !state.token;
         }
       });
 
@@ -661,15 +686,27 @@ export function renderOpenOrders(openOrders, onUnauthorized) {
     cancelBtn.textContent = "Cancel";
     cancelBtn.disabled = !state.token || ordId === undefined || ordId === null || !ordSymbol;
     cancelBtn.addEventListener("click", async () => {
-      if (!state.token || !ordId || !ordSymbol) return;
-      const ok = window.confirm("Cancel order " + ordId + " (" + ordSymbol + ")?");
-      if (!ok) return;
+      if (!state.token || ordId === undefined || ordId === null || !ordSymbol) return;
+      if (cancelBtn.dataset.armed !== "1") {
+        cancelBtn.dataset.armed = "1";
+        cancelBtn.textContent = "Confirm?";
+        setTimeout(() => {
+          if (cancelBtn.isConnected) {
+            cancelBtn.dataset.armed = "0";
+            cancelBtn.textContent = "Cancel";
+          }
+        }, 4000);
+        return;
+      }
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = "Canceling...";
       try {
         await apiFetch(
           state.token,
           "/api/v1/orders/" + encodeURIComponent(ordSymbol) + "/" + encodeURIComponent(ordId),
           { method: "DELETE" }
         );
+        lastOrdersSig = null;
         showBanner("Order " + ordId + " cancellation requested.", "success");
         showToast("Order " + ordId + " canceled", "success");
       } catch (err) {
@@ -677,6 +714,9 @@ export function renderOpenOrders(openOrders, onUnauthorized) {
           onUnauthorized();
         } else {
           showBanner("Failed to cancel order: " + err.message, "error");
+          cancelBtn.dataset.armed = "0";
+          cancelBtn.textContent = "Cancel";
+          cancelBtn.disabled = !state.token;
         }
       }
     });
@@ -1233,15 +1273,27 @@ export function renderLogs(logs, forceFull = false) {
   const filterKey = `${levelFilter}:${searchQuery}:${tapeCat}`;
 
   if (tapeContainer) {
-    const tapeNearBottom =
-      tapeContainer.scrollHeight - tapeContainer.scrollTop - tapeContainer.clientHeight < 36;
     const recent = list.filter((it) => matchesTapeCategory(it, tapeCat)).slice(-35);
-    const tapeFrag = document.createDocumentFragment();
-    for (const item of recent) {
-      tapeFrag.appendChild(buildLogElement(item));
+    const firstItem = recent.length > 0 ? recent[0] : null;
+    const lastItem = recent.length > 0 ? recent[recent.length - 1] : null;
+    const tapeSig = JSON.stringify([
+      tapeCat,
+      recent.length,
+      firstItem && typeof firstItem === "object" ? firstItem.seq : firstItem,
+      lastItem && typeof lastItem === "object" ? lastItem.seq : lastItem,
+      lastItem && typeof lastItem === "object" ? lastItem.message : "",
+    ]);
+    if (tapeSig !== lastTapeSig) {
+      lastTapeSig = tapeSig;
+      const tapeNearBottom =
+        tapeContainer.scrollHeight - tapeContainer.scrollTop - tapeContainer.clientHeight < 36;
+      const tapeFrag = document.createDocumentFragment();
+      for (const item of recent) {
+        tapeFrag.appendChild(buildLogElement(item));
+      }
+      tapeContainer.replaceChildren(tapeFrag);
+      if (tapeNearBottom) tapeContainer.scrollTop = tapeContainer.scrollHeight;
     }
-    tapeContainer.replaceChildren(tapeFrag);
-    if (tapeNearBottom) tapeContainer.scrollTop = tapeContainer.scrollHeight;
   }
 
   if (!container) return;
@@ -1395,16 +1447,26 @@ function renderLiveEquityAndAnalytics(metrics) {
     }
   }
 
-  const lastEq = Number(curve[curve.length - 1].equity || 0);
+  const eqDedup = new Map();
+  for (const pt of curve) {
+    if (!pt || typeof pt !== "object") continue;
+    const rawT = Number(pt.time);
+    const val = Number(pt.equity || 0);
+    if (!Number.isFinite(rawT) || !Number.isFinite(val)) continue;
+    const sec = rawT > 1e12 ? Math.floor(rawT / 1000) : Math.floor(rawT);
+    eqDedup.set(sec, { time: sec, value: val });
+  }
+  const eqData = Array.from(eqDedup.values()).sort((a, b) => a.time - b.time);
+  if (eqData.length === 0) return;
+
+  const lastEq = Number(eqData[eqData.length - 1].value || 0);
   const lineCol = lastEq >= 0 ? palette.up : palette.down;
   state.liveEquitySeries.applyOptions({
     lineColor: lineCol,
     topColor: lastEq >= 0 ? "rgba(47, 163, 124, 0.28)" : "rgba(229, 83, 75, 0.28)",
     bottomColor: lastEq >= 0 ? "rgba(47, 163, 124, 0.02)" : "rgba(229, 83, 75, 0.02)",
   });
-  state.liveEquitySeries.setData(
-    curve.map((pt) => ({ time: Number(pt.time), value: Number(pt.equity || 0) }))
-  );
+  state.liveEquitySeries.setData(eqData);
   state.liveEquityChart.timeScale().fitContent();
 }
 
@@ -1531,8 +1593,7 @@ export async function maybeRefreshMetricsAndTrades(force, onUnauthorized, notify
     if (netPnlEl && metrics) {
       const netPnl = Number(metrics.net_pnl || 0);
       netPnlEl.classList.remove("positive", "negative");
-      const sign = netPnl > 0 ? "+" : "";
-      netPnlEl.textContent = sign + "$" + formatNumber(netPnl, 2);
+      netPnlEl.textContent = (netPnl > 0 ? "+" : "") + formatSignedUsd(netPnl, 2);
       if (netPnl > 0) netPnlEl.classList.add("positive");
       else if (netPnl < 0) netPnlEl.classList.add("negative");
     }
@@ -1543,6 +1604,11 @@ export async function maybeRefreshMetricsAndTrades(force, onUnauthorized, notify
     const tradesBody = document.getElementById("trades-body");
     const tradesCount = document.getElementById("trades-count");
     if (Array.isArray(trades)) {
+      if (state.lastTradesLimit !== null && state.lastTradesLimit !== limit) {
+        state.seenClosedBaseline = false;
+        state.seenClosedTradeIds.clear();
+      }
+      state.lastTradesLimit = limit;
       if (!state.seenClosedBaseline) {
         for (const trItem of trades) {
           const idKey = String(trItem.id ?? `${trItem.symbol}:${trItem.closed_at}`);
@@ -1586,17 +1652,20 @@ export async function maybeRefreshMetricsAndTrades(force, onUnauthorized, notify
         const frag = document.createDocumentFragment();
         for (const t of trades) {
           const tr = document.createElement("tr");
-          const vals = [
-            String(t.symbol || ""),
-            formatQty(t.quantity),
-            formatPrice(t.entry_price),
-            formatSignedUsd(t.realized_pnl || 0, 4),
-            String(t.exit_reason || t.status || ""),
-            formatDateTime(t.closed_at),
+          const rpnl = Number(t.realized_pnl || 0);
+          const pnlCls = rpnl > 0 ? "num positive" : rpnl < 0 ? "num negative" : "num";
+          const cells = [
+            { text: String(t.symbol || "") },
+            { text: formatQty(t.quantity), cls: "num" },
+            { text: formatPrice(t.entry_price), cls: "num" },
+            { text: (rpnl > 0 ? "+" : "") + formatSignedUsd(rpnl, 4), cls: pnlCls },
+            { text: String(t.exit_reason || t.status || "") },
+            { text: formatDateTime(t.closed_at) },
           ];
-          for (const v of vals) {
+          for (const c of cells) {
             const td = document.createElement("td");
-            td.textContent = v;
+            if (c.cls) td.className = c.cls;
+            td.textContent = c.text;
             tr.appendChild(td);
           }
           frag.appendChild(tr);

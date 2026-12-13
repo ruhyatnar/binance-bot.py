@@ -1,5 +1,5 @@
-import { formatNumber, formatPrice, formatQty } from "./format.js?v=10";
-import { dom, state } from "./state.js?v=10";
+import { formatNumber, formatPrice, formatQty } from "./format.js?v=12";
+import { dom, state } from "./state.js?v=12";
 
 const MAX_ORDERBOOK_ROWS = 12;
 

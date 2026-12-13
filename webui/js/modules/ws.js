@@ -1,5 +1,5 @@
-import { apiFetch, clearStoredToken } from "./api.js?v=10";
-import { syncBacktestSymbols } from "./backtest.js?v=10";
+import { apiFetch, clearStoredToken } from "./api.js?v=12";
+import { syncBacktestSymbols } from "./backtest.js?v=12";
 import {
   loadHistoricalCandles,
   syncPositionPriceLines,
@@ -7,15 +7,15 @@ import {
   updateChartIndicatorStrip,
   updateLatestCandle,
   updateLiveMidPriceCandle,
-} from "./chart.js?v=10";
-import { closeConfigDrawer, syncConfigFromWs } from "./config-drawer.js?v=11";
-import { formatNumber, formatTimestamp } from "./format.js?v=10";
-import { closeStopsModal, showBanner, showToast } from "./modals.js?v=10";
-import { renderOrderbook } from "./orderbook.js?v=10";
-import { flushNow, markDirty, registerRenderer } from "./render-scheduler.js?v=10";
-import { closeSetupModal, openSetupModal } from "./setup.js?v=10";
-import { applyWsFrame, dom, state } from "./state.js?v=10";
-import { renderSystemResources } from "./system.js?v=10";
+} from "./chart.js?v=12";
+import { closeConfigDrawer, syncConfigFromWs } from "./config-drawer.js?v=12";
+import { formatNumber, formatSignedUsd, formatTimestamp } from "./format.js?v=12";
+import { closeStopsModal, showBanner, showToast } from "./modals.js?v=12";
+import { renderOrderbook } from "./orderbook.js?v=12";
+import { flushNow, markDirty, registerRenderer } from "./render-scheduler.js?v=12";
+import { closeSetupModal, openSetupModal } from "./setup.js?v=12";
+import { applyWsFrame, dom, state } from "./state.js?v=12";
+import { renderSystemResources } from "./system.js?v=12";
 import {
   getActiveBreakersList,
   loadAuditOrders,
@@ -29,8 +29,8 @@ import {
   renderSignalDiagnostics,
   resetTableCaches,
   updatePositionsLivePnl,
-} from "./tables.js?v=10";
-import { renderBentoWidgets, resetWidgetCaches } from "./widgets.js?v=10";
+} from "./tables.js?v=12";
+import { renderBentoWidgets, resetWidgetCaches } from "./widgets.js?v=12";
 
 const WS_THRESHOLDS_KEY = "bb_ws_thresholds";
 const WS_PRESETS = {
@@ -103,15 +103,45 @@ export function renderWsTelemetryPill() {
   }
 }
 
+const AUTH_ACTION_IDS = [
+  "btn-open-setup",
+  "btn-cb-open-config",
+  "btn-refresh-tca",
+  "btn-export-csv",
+  "btn-refresh-audit-orders",
+  "btn-run-backtest",
+  "btn-validate-backtest",
+  "btn-compare-presets",
+  "btn-refresh-readiness",
+  "btn-refresh-hardening",
+  "btn-create-backup",
+  "btn-manual-reconcile",
+  "btn-add-pair-lock",
+  "btn-run-doctor",
+  "btn-run-preflight",
+  "btn-test-notification",
+];
+
 export function setAuthBarState(isAuthenticated) {
-  if (!dom.operatorAuthBar) return;
-  dom.operatorAuthBar.classList.toggle("is-authenticated", Boolean(isAuthenticated));
+  const allow = Boolean(isAuthenticated);
+  if (dom.operatorAuthBar) {
+    dom.operatorAuthBar.classList.toggle("is-authenticated", allow);
+  }
   if (dom.authActiveStatus) {
-    dom.authActiveStatus.classList.toggle("hidden", !isAuthenticated);
+    dom.authActiveStatus.classList.toggle("hidden", !allow);
   }
   if (dom.btnLogout) {
-    dom.btnLogout.textContent = isAuthenticated ? "Lock Session" : "Clear";
-    dom.btnLogout.title = isAuthenticated ? "Lock operator session & clear token" : "Clear session token";
+    dom.btnLogout.textContent = allow ? "Lock Session" : "Clear";
+    dom.btnLogout.title = allow ? "Lock operator session & clear token" : "Clear session token";
+  }
+  if (dom.btnConfig) dom.btnConfig.disabled = !allow;
+  if (dom.btnSystemSetup) dom.btnSystemSetup.disabled = !allow;
+  if (dom.btnScreenerRefresh) dom.btnScreenerRefresh.disabled = !allow;
+  if (dom.btnPanic) dom.btnPanic.disabled = !allow;
+  if (dom.btnToggle && !allow) dom.btnToggle.disabled = true;
+  for (const btnId of AUTH_ACTION_IDS) {
+    const btn = document.getElementById(btnId);
+    if (btn) btn.disabled = !allow;
   }
 }
 
@@ -349,7 +379,7 @@ function renderMetaAndKpis() {
     dom.kpiPnl.classList.remove("positive", "negative");
     if (Number.isFinite(pnl)) {
       const sign = pnl > 0 ? "+" : "";
-      dom.kpiPnl.textContent = sign + "$" + formatNumber(pnl, 2);
+      dom.kpiPnl.textContent = sign + formatSignedUsd(pnl, 2);
       if (pnl > 0) dom.kpiPnl.classList.add("positive");
       else if (pnl < 0) dom.kpiPnl.classList.add("negative");
     } else {
@@ -371,7 +401,7 @@ function renderMetaAndKpis() {
     dom.ddRailFill.setAttribute("aria-valuenow", String(Math.round(pct)));
     if (Number.isFinite(pnl) && Number.isFinite(maxLoss) && maxLoss > 0) {
       const sign = pnl > 0 ? "+" : "";
-      dom.ddRailLabel.textContent = `${sign}$${formatNumber(pnl, 2)} / -$${formatNumber(maxLoss, 2)} (${Math.round(pct)}%)`;
+      dom.ddRailLabel.textContent = `${sign}${formatSignedUsd(pnl, 2)} / -$${formatNumber(maxLoss, 2)} (${Math.round(pct)}%)`;
     } else {
       dom.ddRailLabel.textContent = "0% DD budget";
     }
@@ -544,6 +574,9 @@ export function resetDashboardState() {
   state.posDraftStops = new Map();
   state.lastMetrics = null;
   state.lastTrades = [];
+  state.seenClosedTradeIds.clear();
+  state.seenClosedBaseline = false;
+  state.lastTradesLimit = null;
   state.expandedPositionId = null;
   state.chartViewInterval = null;
   state.wsLastFrameBytes = 0;
@@ -633,11 +666,6 @@ export function handleUnauthorized() {
   resetDashboardState();
   setConnectionState("error");
   setAuthBarState(false);
-  if (dom.btnToggle) dom.btnToggle.disabled = true;
-  if (dom.btnPanic) dom.btnPanic.disabled = true;
-  if (dom.btnConfig) dom.btnConfig.disabled = true;
-  if (dom.btnSystemSetup) dom.btnSystemSetup.disabled = true;
-  if (dom.btnScreenerRefresh) dom.btnScreenerRefresh.disabled = true;
   if (dom.panicConfirmBar) dom.panicConfirmBar.classList.add("hidden");
   showBanner("Unauthorized: invalid admin token. Please re-enter and connect.", "error");
   if (dom.tokenInput) dom.tokenInput.focus();
@@ -770,11 +798,7 @@ export function connectWebSocket() {
 export async function bootstrapSession() {
   if (!state.token) {
     setConnectionState("idle");
-    if (dom.btnToggle) dom.btnToggle.disabled = true;
-    if (dom.btnPanic) dom.btnPanic.disabled = true;
-    if (dom.btnConfig) dom.btnConfig.disabled = true;
-    if (dom.btnSystemSetup) dom.btnSystemSetup.disabled = true;
-    if (dom.btnScreenerRefresh) dom.btnScreenerRefresh.disabled = true;
+    setAuthBarState(false);
     showBanner("Enter your admin token to connect to the trading bot.", "warn");
     return;
   }

@@ -7,6 +7,7 @@ import logging
 import math
 import re
 import time
+from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
 import httpx
@@ -280,14 +281,18 @@ class TelegramRpcHandler:
 
         if cmd == "/resume":
             if self._config is not None:
-                api_key = str(getattr(self._config, "binance_api_key", "") or "")
-                if _is_placeholder(api_key):
-                    return "Cannot resume: Binance API key is missing or placeholder."
                 paper = bool(getattr(getattr(self._config, "risk", None), "paper_trading", True))
+                is_shadow = bool(
+                    getattr(getattr(self._executor, "ws_client", None), "is_paper_broker", False)
+                )
+                api_key = str(getattr(self._config, "binance_api_key", "") or "")
+                if _is_placeholder(api_key) and not (paper and is_shadow):
+                    return "Cannot resume: Binance API key is missing or placeholder."
                 if not paper:
                     api_secret = str(getattr(self._config, "binance_api_secret", "") or "")
-                    priv_path = getattr(getattr(self._config, "exchange", None), "private_key_path", None)
-                    if _is_placeholder(api_secret) and not str(priv_path or "").strip():
+                    priv_path = getattr(self._config, "binance_private_key_path", None)
+                    has_priv_file = bool(str(priv_path or "").strip()) and Path(str(priv_path)).is_file()
+                    if _is_placeholder(api_secret) and not has_priv_file:
                         return "Cannot resume live mode: Binance API secret or private key is missing."
             self._state.is_running = True
             if hasattr(self._state, "add_log"):

@@ -875,8 +875,11 @@ async def trading_engine_loop(
                     depth_ver = -1
                     bids, asks = await asyncio.to_thread(depth_engine.get_orderbook, sym)
                 has_book = bool(bids and asks)
+                depth_changed = False
+                depth_stale = depth_engine.is_stale(sym, config.exchange.ws_stale_seconds)
                 if has_book:
                     if depth_ver < 0 or last_depth_versions.get(sym) != depth_ver:
+                        depth_changed = True
                         state.update_depth(sym, bids, asks)
                         if depth_ver >= 0:
                             last_depth_versions[sym] = depth_ver
@@ -884,10 +887,18 @@ async def trading_engine_loop(
                     best_ask = float(asks[0][0])
                     mid_price = (best_bid + best_ask) / 2.0
 
-                    if sym.upper() == "BTCUSDT" and hasattr(executor.risk_manager, "update_btc_price"):
+                    if (
+                        sym.upper() == "BTCUSDT"
+                        and not depth_stale
+                        and hasattr(executor.risk_manager, "update_btc_price")
+                    ):
                         executor.risk_manager.update_btc_price(mid_price)
 
-                    if getattr(ws_client, "is_paper_broker", False) is True and ws_client.has_open_orders(sym):
+                    if (
+                        depth_changed
+                        and getattr(ws_client, "is_paper_broker", False) is True
+                        and ws_client.has_open_orders(sym)
+                    ):
                         await asyncio.to_thread(ws_client.on_depth_tick, sym, bids, asks, int(time.time() * 1000))
 
                     # Always monitor open positions for TP/SL/trailing stop using sellable best_bid
@@ -898,7 +909,6 @@ async def trading_engine_loop(
                 if sym.upper() not in entry_set:
                     return
 
-                depth_stale = depth_engine.is_stale(sym, config.exchange.ws_stale_seconds)
                 if depth_stale or not has_book:
                     if isinstance(state, SystemState):
                         state.update_signal_diagnostic_feed_status(
@@ -1455,6 +1465,7 @@ async def run_bot() -> int:
         bot_loop = asyncio.get_running_loop()
 
         _kline_reload_keys = frozenset({
+            "exchange.enable_ws_klines",
             "strategy.kline_interval",
             "strategy.kline_limit",
             "strategy.enable_mtf_regime",
@@ -1479,6 +1490,11 @@ async def run_bot() -> int:
 
         async def run_screener_once() -> dict[str, Any]:
             async with screener_lock:
+                prev_monitored = (
+                    set(system_state.get_monitored_symbols())
+                    if hasattr(system_state, "get_monitored_symbols")
+                    else set()
+                )
                 active_screener_cfg = getattr(config, "screener", ScreenerConfig())
                 if not active_screener_cfg.enabled:
                     entry, pinned, monitored = await asyncio.to_thread(
@@ -1490,6 +1506,8 @@ async def run_bot() -> int:
                         depth_engine,
                         scanner,
                     )
+                    if set(monitored) != prev_monitored:
+                        kline_refresh_event.set()
                     if microstructure_observer is not None:
                         await asyncio.to_thread(
                             microstructure_observer.update_symbols,
@@ -1535,6 +1553,8 @@ async def run_bot() -> int:
                     depth_engine,
                     scanner,
                 )
+                if set(monitored) != prev_monitored:
+                    kline_refresh_event.set()
                 if microstructure_observer is not None:
                     await asyncio.to_thread(
                         microstructure_observer.update_symbols,

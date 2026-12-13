@@ -710,8 +710,10 @@ class SpeedExecutionEngine:
         old_client, old_loop = self.client, self._loop
         try:
             self.start()
-        finally:
-            self._close(old_client, old_loop)
+        except Exception:
+            logger.exception("WebSocket stream rotation failed; retaining previous stream")
+            raise
+        self._close(old_client, old_loop)
 
     @staticmethod
     def _close(client: Any, loop: Optional[LoopThread]) -> None:

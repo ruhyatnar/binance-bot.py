@@ -1,8 +1,8 @@
-import { apiFetch } from "./api.js?v=10";
-import { formatPrice, normalizeCandle, toFiniteOrNull } from "./format.js?v=10";
-import { showBanner, showToast } from "./modals.js?v=10";
-import { dom, state } from "./state.js?v=10";
-import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=10";
+import { apiFetch } from "./api.js?v=12";
+import { formatPrice, normalizeCandle, toFiniteOrNull } from "./format.js?v=12";
+import { showBanner, showToast } from "./modals.js?v=12";
+import { dom, state } from "./state.js?v=12";
+import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=12";
 
 const OVERLAY_STORAGE_KEY = "bb_chart_overlays";
 let activePriceLines = [];
@@ -604,6 +604,9 @@ export async function loadHistoricalCandles(symbol, onUnauthorized, overrideInte
 
 export function updateLatestCandle(latestCandles) {
   if (!state.candleSeries || !latestCandles || typeof latestCandles !== "object") return;
+  if (state.chartViewInterval && state.klineInterval && state.chartViewInterval !== state.klineInterval) {
+    return;
+  }
   const raw = latestCandles[state.selectedSymbol];
   if (!raw) return;
 
@@ -656,6 +659,9 @@ export function updateLatestCandle(latestCandles) {
 
 export function updateLiveMidPriceCandle(depthBySymbol) {
   if (!state.candleSeries || !state.lastCandleBar || !depthBySymbol) return;
+  if (state.chartViewInterval && state.klineInterval && state.chartViewInterval !== state.klineInterval) {
+    return;
+  }
   const book = depthBySymbol[state.selectedSymbol];
   if (!book) return;
   const mid = Number(book.mid_price);

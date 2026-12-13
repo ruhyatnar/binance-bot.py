@@ -188,21 +188,12 @@ if [[ "$OS_NAME" == "Linux" && "$NO_SYSTEMD" -eq 0 && "$NON_INTERACTIVE" -eq 0 ]
 fi
 
 # 10. Print final summary
-local ADMIN_TOKEN=""
-if [[ -f ".env" ]]; then
-    ADMIN_TOKEN="$(grep -E '^BOT_ADMIN_TOKEN=' .env | head -n1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
-fi
-
 echo ""
 echo "============================================================"
 echo "  Installation Complete!"
 echo "============================================================"
 echo "  WebUI URL   : http://127.0.0.1:8000/ui"
-if [[ -n "$ADMIN_TOKEN" ]]; then
-    echo "  Admin Token : ${ADMIN_TOKEN:0:8}... (stored in .env as BOT_ADMIN_TOKEN)"
-else
-    echo "  Admin Token : (see BOT_ADMIN_TOKEN in .env)"
-fi
+echo "  Admin Token : stored in .env as BOT_ADMIN_TOKEN"
 echo ""
 echo "  Start bot manually:"
 echo "    venv/bin/python main.py"

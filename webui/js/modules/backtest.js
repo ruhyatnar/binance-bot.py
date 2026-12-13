@@ -1,8 +1,8 @@
-import { apiFetch } from "./api.js?v=10";
-import { formatDateTime, formatNumber, formatPrice, formatQty, formatSignedUsd } from "./format.js?v=10";
-import { showBanner, showToast } from "./modals.js?v=10";
-import { dom, state } from "./state.js?v=10";
-import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=10";
+import { apiFetch } from "./api.js?v=12";
+import { formatDateTime, formatNumber, formatPrice, formatQty, formatSignedUsd } from "./format.js?v=12";
+import { showBanner, showToast } from "./modals.js?v=12";
+import { dom, state } from "./state.js?v=12";
+import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=12";
 
 let btResizeObserver = null;
 let btThemeUnsub = null;
@@ -200,6 +200,7 @@ function renderBacktestResult(res) {
   renderBacktestEquityCurve((res && res.equity_curve) || summary.equity_curve);
 
   if (tradesBody) {
+    setBacktestTradesVisible(true);
     if (trades.length === 0) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
@@ -213,19 +214,31 @@ function renderBacktestResult(res) {
     const frag = document.createDocumentFragment();
     for (const t of trades) {
       const tr = document.createElement("tr");
+      const pnlRaw = t.pnl ?? t.realized_pnl;
+      const pnlNum = pnlRaw != null ? Number(pnlRaw) : null;
+      const pnlCls = pnlNum != null && Number.isFinite(pnlNum)
+        ? pnlNum > 0
+          ? "num positive"
+          : pnlNum < 0
+            ? "num negative"
+            : "num"
+        : "num";
       const cells = [
         { text: formatDateTime(t.entry_time ?? t.opened_at) },
         { text: formatDateTime(t.exit_time ?? t.closed_at) },
         { text: String(t.side ?? "LONG") },
-        { text: formatPrice(t.entry_price), num: true },
-        { text: formatPrice(t.exit_price), num: true },
-        { text: formatQty(t.quantity ?? t.qty), num: true },
-        { text: formatNumber(t.pnl ?? t.realized_pnl, 4), num: true },
+        { text: formatPrice(t.entry_price), cls: "num" },
+        { text: formatPrice(t.exit_price), cls: "num" },
+        { text: formatQty(t.quantity ?? t.qty), cls: "num" },
+        {
+          text: pnlNum != null && Number.isFinite(pnlNum) ? (pnlNum > 0 ? "+" : "") + formatSignedUsd(pnlNum, 4) : "--",
+          cls: pnlCls,
+        },
         { text: String(t.reason ?? t.exit_reason ?? "--") },
       ];
       for (const c of cells) {
         const td = document.createElement("td");
-        if (c.num) td.className = "num";
+        if (c.cls) td.className = c.cls;
         td.textContent = c.text;
         tr.appendChild(td);
       }
@@ -235,11 +248,26 @@ function renderBacktestResult(res) {
   }
 }
 
+function setBacktestTradesVisible(visible) {
+  const tradesBody = document.getElementById("backtest-trades-body");
+  if (!tradesBody) return;
+  const wrap = tradesBody.closest(".table-wrap");
+  if (wrap) wrap.classList.toggle("hidden", !visible);
+  if (!visible) tradesBody.textContent = "";
+}
+
 function renderCompareResults(data) {
   const panel = document.getElementById("bt-compare-panel");
   const tbody = document.getElementById("bt-compare-body");
   const statusEl = document.getElementById("backtest-status");
   if (!panel || !tbody) return;
+  const metricsEl = document.getElementById("backtest-metrics");
+  if (metricsEl) {
+    metricsEl.textContent = "";
+    metricsEl.classList.add("hidden");
+  }
+  setBacktestTradesVisible(false);
+  renderBacktestEquityCurve([]);
 
   const list = Array.isArray(data && data.comparisons) ? data.comparisons : [];
   if (list.length === 0) {
@@ -256,13 +284,26 @@ function renderCompareResults(data) {
   list.forEach((row, idx) => {
     const m = row.metrics || {};
     const tr = document.createElement("tr");
+    const cmpPnl = m.net_pnl != null ? Number(m.net_pnl) : null;
+    const pfText =
+      m.profit_factor != null
+        ? Number(m.profit_factor).toFixed(2)
+        : Number(m.net_pnl || 0) > 0 && Number(m.total_trades || 0) > 0
+          ? "∞"
+          : "--";
     const cells = [
       { text: `#${idx + 1} ${row.preset || "Preset"}` },
       { text: String(m.total_trades ?? 0), num: true },
       { text: m.win_rate_pct != null ? `${Number(m.win_rate_pct).toFixed(1)}%` : "--", num: true },
-      { text: m.net_pnl != null ? `${Number(m.net_pnl) >= 0 ? "+" : ""}${formatNumber(m.net_pnl, 4)}` : "--", num: true },
+      {
+        text:
+          cmpPnl != null && Number.isFinite(cmpPnl)
+            ? `${cmpPnl > 0 ? "+" : ""}${formatSignedUsd(cmpPnl, 4)}`
+            : "--",
+        num: true,
+      },
       { text: m.return_pct != null ? `${Number(m.return_pct).toFixed(2)}%` : "--", num: true },
-      { text: m.profit_factor != null ? Number(m.profit_factor).toFixed(2) : "--", num: true },
+      { text: pfText, num: true },
       { text: m.max_drawdown != null ? formatNumber(m.max_drawdown, 4) : "--", num: true },
     ];
     for (const c of cells) {
@@ -279,6 +320,7 @@ function renderCompareResults(data) {
 function renderValidationResult(data) {
   const metricsEl = document.getElementById("backtest-metrics");
   const statusEl = document.getElementById("backtest-status");
+  setBacktestTradesVisible(false);
   const s = (data && data.stitched_summary) || {};
   const dsr = (data && data.dsr) || {};
   const mc = (data && data.monte_carlo) || {};
@@ -350,6 +392,8 @@ export function initBacktest(onUnauthorized) {
     }
     const statusEl = document.getElementById("backtest-status");
     const btn = document.getElementById("btn-run-backtest");
+    const comparePanel = document.getElementById("bt-compare-panel");
+    if (comparePanel) comparePanel.classList.add("hidden");
     if (statusEl) statusEl.textContent = "Running...";
     if (btn) btn.disabled = true;
     try {
@@ -379,6 +423,8 @@ export function initBacktest(onUnauthorized) {
         return;
       }
       const statusEl = document.getElementById("backtest-status");
+      const comparePanel = document.getElementById("bt-compare-panel");
+      if (comparePanel) comparePanel.classList.add("hidden");
       if (statusEl) statusEl.textContent = "Validating (WFO + Monte Carlo)...";
       validateBtn.disabled = true;
       try {
@@ -409,16 +455,14 @@ export function initBacktest(onUnauthorized) {
         showBanner("Connect with admin token first.", "warn");
         return;
       }
-      const symbol = document.getElementById("bt-symbol").value;
-      const interval = document.getElementById("bt-interval").value;
-      const limit = Number(document.getElementById("bt-limit").value) || 500;
       const statusEl = document.getElementById("backtest-status");
       if (statusEl) statusEl.textContent = "Comparing 3 presets...";
       compareBtn.disabled = true;
       try {
+        const bodyPayload = readBacktestFormPayload();
         const res = await apiFetch(state.token, "/api/v1/backtest/compare", {
           method: "POST",
-          body: JSON.stringify({ symbol, interval, limit }),
+          body: JSON.stringify(bodyPayload),
         });
         renderCompareResults(res);
         showToast("Preset comparison complete", "success");

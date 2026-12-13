@@ -1,6 +1,6 @@
-import { apiFetch } from "./api.js?v=10";
-import { showBanner, showToast } from "./modals.js?v=10";
-import { state } from "./state.js?v=10";
+import { apiFetch } from "./api.js?v=12";
+import { showBanner, showToast } from "./modals.js?v=12";
+import { state } from "./state.js?v=12";
 
 const GOLIVE_STORAGE_KEY = "bb_golive_checks";
 

@@ -1,4 +1,4 @@
-import { loadStoredToken } from "./api.js?v=10";
+import { loadStoredToken } from "./api.js?v=12";
 
 export const DEFAULT_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"];
 const MAX_LOGS = 200;
@@ -53,6 +53,7 @@ export const state = {
   lastTrades: [],
   seenClosedTradeIds: new Set(),
   seenClosedBaseline: false,
+  lastTradesLimit: null,
   posDraftStops: new Map(),
   prevTradesCount: undefined,
   expandedPositionId: null,

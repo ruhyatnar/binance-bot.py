@@ -49,7 +49,11 @@ def main() -> int:
         else _configured_symbols(args.config)
     )
     if len(symbols) > 10:
-        logger.warning("Limiting collector to the first 10 symbols")
+        logger.warning(
+            "MicrostructureObserver supports at most 10 symbols (got %d); dropping %s",
+            len(symbols),
+            symbols[10:],
+        )
         symbols = symbols[:10]
     observer = MicrostructureObserver(symbols, data_directory=str(args.data_directory))
     stopping = threading.Event()

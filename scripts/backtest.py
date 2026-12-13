@@ -369,6 +369,17 @@ def run_backtest(
             htf_ema_series = ema(htf_closes_series, mtf_ema_p)
             all_mtf_ema = []
         else:
+            mtf_iv = str(getattr(strat, "mtf_kline_interval", "15m") or "15m").strip()
+            try:
+                htf_expected_ms = interval_to_ms(mtf_iv)
+            except ValueError:
+                htf_expected_ms = 0
+            if bar_interval_ms > 0 and htf_expected_ms > bar_interval_ms:
+                logger.warning(
+                    "enable_mtf_regime=True (mtf_kline_interval=%s) without htf_candles; "
+                    "falling back to base-timeframe closes",
+                    mtf_iv,
+                )
             all_mtf_ema = ema(all_closes, mtf_ema_p)
     else:
         all_mtf_ema = []
@@ -1029,6 +1040,29 @@ def main(argv: list[str] | None = None) -> int:
             detail_candles = _load_candles(Path(args.detail_input))
         if args.htf_input:
             htf_candles = _load_candles(Path(args.htf_input))
+        elif need_separate_htf and candles:
+            htf_ms = interval_to_ms(mtf_iv)
+            buckets: dict[int, dict[str, Any]] = {}
+            for c in candles:
+                o_ms = int(c["open_time"])
+                b_start = (o_ms // htf_ms) * htf_ms
+                prev = buckets.get(b_start)
+                if prev is None:
+                    buckets[b_start] = {
+                        "open_time": b_start,
+                        "close_time": b_start + htf_ms - 1,
+                        "open": str(c.get("open", c["close"])),
+                        "high": str(c.get("high", c["close"])),
+                        "low": str(c.get("low", c["close"])),
+                        "close": str(c["close"]),
+                        "volume": str(c.get("volume", "0")),
+                    }
+                else:
+                    prev["high"] = str(max(_to_decimal(prev["high"]), _to_decimal(c.get("high", c["close"]))))
+                    prev["low"] = str(min(_to_decimal(prev["low"]), _to_decimal(c.get("low", c["close"]))))
+                    prev["close"] = str(c["close"])
+                    prev["volume"] = str(_to_decimal(prev["volume"]) + _to_decimal(c.get("volume", "0")))
+            htf_candles = [buckets[k] for k in sorted(buckets)]
     else:
         parser.error("One of --input, --fetch-days, or --use-cache must be provided")
 

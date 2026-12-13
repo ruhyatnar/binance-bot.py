@@ -196,7 +196,11 @@ def _normalize_klines(raw_klines: list[Any]) -> list[dict[str, Any]]:
     candles: list[dict[str, Any]] = []
     for k in raw_klines:
         if isinstance(k, dict):
-            candles.append(dict(k))
+            item = dict(k)
+            if "time" not in item and item.get("open_time") is not None:
+                raw_ts = int(item["open_time"])
+                item["time"] = raw_ts // 1000 if raw_ts > 1_000_000_000_000 else raw_ts
+            candles.append(item)
             continue
         if isinstance(k, (list, tuple)) and len(k) >= 6:
             candles.append(
@@ -587,7 +591,7 @@ def create_app(
 
         bt_rest_client = rest_client or (getattr(executor, "rest_client", None) if executor is not None else None)
         if target_interval == strategy_interval:
-            candles = state.get_candles(norm_symbol)
+            candles = _normalize_klines(state.get_candles(norm_symbol))
             if not candles and bt_rest_client is not None:
                 try:
                     raw_klines = await asyncio.to_thread(
@@ -597,7 +601,6 @@ def create_app(
                         config.strategy.kline_limit,
                     )
                     candles = _normalize_klines(raw_klines or [])
-                    state.set_candles(norm_symbol, candles)
                 except Exception as exc:
                     logger.warning("Failed to fetch klines for %s: %s", norm_symbol, exc)
                     candles = []
@@ -999,12 +1002,15 @@ def create_app(
     @app.get("/api/v1/setup/status")
     async def setup_status_endpoint(_token: str = Depends(require_auth)) -> dict[str, Any]:
         has_creds = _has_valid_credentials(config)
+        is_shadow = _is_shadow_backend()
         key_path = getattr(config, "binance_private_key_path", None)
         auth_method = "ed25519" if key_path else "hmac"
-        if config.exchange.testnet:
-            mode = "testnet_paper"
-        elif config.risk.paper_trading:
-            mode = "mainnet_paper"
+        if config.risk.paper_trading:
+            mode = "testnet_paper" if config.exchange.testnet else "mainnet_paper"
+        elif config.exchange.testnet:
+            mode = "testnet_live"
+        elif config.risk.armed_for_live_orders:
+            mode = "live_armed"
         else:
             mode = "live_disarmed"
         public_key_pem: Optional[str] = None
@@ -1024,7 +1030,7 @@ def create_app(
         )
         has_discord = bool(getattr(notif, "discord_webhook_url", ""))
         return {
-            "setup_required": not has_creds,
+            "setup_required": not (has_creds or is_shadow),
             "has_api_key": not _is_placeholder(config.binance_api_key),
             "api_key_preview": _mask_api_key(config.binance_api_key),
             "auth_method": auth_method,
@@ -1195,6 +1201,11 @@ def create_app(
             env_updates["TELEGRAM_CHAT_ID"] = ""
             env_updates["DISCORD_WEBHOOK_URL"] = ""
         else:
+            if bool(body.get("clear_telegram", False)):
+                env_updates["TELEGRAM_BOT_TOKEN"] = ""
+                env_updates["TELEGRAM_CHAT_ID"] = ""
+            if bool(body.get("clear_discord", False)):
+                env_updates["DISCORD_WEBHOOK_URL"] = ""
             for optional_key, env_name in (
                 ("telegram_bot_token", "TELEGRAM_BOT_TOKEN"),
                 ("telegram_chat_id", "TELEGRAM_CHAT_ID"),
@@ -1325,7 +1336,7 @@ def create_app(
         eff_strat = get_effective_strategy(config.strategy, symbol)
         mtf_enabled = bool(getattr(eff_strat, "enable_mtf_regime", False))
         mtf_iv = str(getattr(eff_strat, "mtf_kline_interval", "15m") or "15m").strip()
-        need_htf = mtf_enabled and mtf_iv != interval
+        need_htf = (mtf_enabled or bool(payload.get("include_htf", False))) and mtf_iv != interval
         htf_candles: list[dict[str, Any]] | None = None
         detail_candles: list[dict[str, Any]] | None = None
 
@@ -1367,7 +1378,7 @@ def create_app(
                     detail=f"No local cached klines found for {symbol} ({interval}); run `main.py download-data` first.",
                 )
         else:
-            bt_rest_client = (getattr(executor, "rest_client", None) if executor is not None else None) or rest_client
+            bt_rest_client = rest_client or (getattr(executor, "rest_client", None) if executor is not None else None)
             if bt_rest_client is None or not hasattr(bt_rest_client, "get_klines"):
                 raise HTTPException(status_code=503, detail="REST client not available for klines")
 
@@ -1428,7 +1439,19 @@ def create_app(
 
             if need_htf and candles and (len(candles) >= 20 or bool(payload.get("include_htf", False))):
                 try:
-                    htf_limit = min(500, max(60, int(getattr(eff_strat, "mtf_ema_period", 50)) + 20))
+                    main_ms_span = interval_to_ms(interval)
+                    htf_ms_span = interval_to_ms(mtf_iv)
+                    span_ms = max(
+                        0,
+                        (int(candles[-1]["open_time"]) + main_ms_span) - int(candles[0]["open_time"]),
+                    )
+                    bars_needed = (span_ms // max(1, htf_ms_span)) + 2
+                    warmup_htf = (
+                        max(2, int(getattr(eff_strat, "mtf_ema_period", 50)))
+                        + max(2, int(getattr(eff_strat, "mtf_slope_bars", 2)))
+                        + 10
+                    )
+                    htf_limit = min(1000, max(60, bars_needed + warmup_htf))
                     raw_htf = await asyncio.to_thread(bt_rest_client.get_klines, symbol, mtf_iv, htf_limit)
                     norm_htf = _normalize_klines(raw_htf or [])
                     for item in norm_htf:
@@ -1462,6 +1485,35 @@ def create_app(
             "simulate_limit_entry": bool(payload.get("simulate_limit_entry", False)),
         }
 
+    def _build_run_backtest_kwargs(
+        loaded: dict[str, Any], cfg_obj: AppConfig, run_backtest_fn: Any
+    ) -> dict[str, Any]:
+        import inspect
+        from decimal import Decimal
+
+        sig = inspect.signature(run_backtest_fn)
+        accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        bt_kwargs: dict[str, Any] = {}
+        if accepts_kw or "symbol" in sig.parameters:
+            bt_kwargs["symbol"] = loaded["symbol"]
+        if accepts_kw or "simulate_grid_tp" in sig.parameters:
+            bt_kwargs["simulate_grid_tp"] = bool(
+                getattr(getattr(cfg_obj, "risk", None), "grid_tp_enabled", False)
+            )
+        if (accepts_kw or "htf_candles" in sig.parameters) and loaded["htf_candles"] is not None:
+            bt_kwargs["htf_candles"] = loaded["htf_candles"]
+        if (accepts_kw or "simulate_limit_entry" in sig.parameters) and loaded["simulate_limit_entry"]:
+            bt_kwargs["simulate_limit_entry"] = True
+        if loaded["raw_fee_rate"] is not None:
+            bt_kwargs["fee_rate"] = Decimal(str(loaded["raw_fee_rate"]))
+        elif loaded["raw_fee_pct"] is not None:
+            bt_kwargs["fee_rate"] = Decimal(str(loaded["raw_fee_pct"])) / Decimal("100")
+        if loaded["raw_slip"] is not None:
+            bt_kwargs["slippage_bps"] = Decimal(str(loaded["raw_slip"]))
+        if loaded["detail_candles"] is not None:
+            bt_kwargs["detail_candles"] = loaded["detail_candles"]
+        return bt_kwargs
+
     async def _run_backtest_impl(payload: dict[str, Any]) -> dict[str, Any]:
         from decimal import Decimal
         from scripts.backtest import run_backtest
@@ -1472,28 +1524,7 @@ def create_app(
         timeframe_detail = loaded["timeframe_detail"]
         candles = loaded["candles"]
         detail_candles = loaded["detail_candles"]
-        htf_candles = loaded["htf_candles"]
-
-        import inspect
-        sig = inspect.signature(run_backtest)
-        accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        bt_kwargs: dict[str, Any] = {}
-        if accepts_kw or "symbol" in sig.parameters:
-            bt_kwargs["symbol"] = symbol
-        if accepts_kw or "simulate_grid_tp" in sig.parameters:
-            bt_kwargs["simulate_grid_tp"] = bool(getattr(getattr(config, "risk", None), "grid_tp_enabled", False))
-        if (accepts_kw or "htf_candles" in sig.parameters) and htf_candles is not None:
-            bt_kwargs["htf_candles"] = htf_candles
-        if (accepts_kw or "simulate_limit_entry" in sig.parameters) and loaded["simulate_limit_entry"]:
-            bt_kwargs["simulate_limit_entry"] = True
-        if loaded["raw_fee_rate"] is not None:
-            bt_kwargs["fee_rate"] = Decimal(str(loaded["raw_fee_rate"]))
-        elif loaded["raw_fee_pct"] is not None:
-            bt_kwargs["fee_rate"] = Decimal(str(loaded["raw_fee_pct"])) / Decimal("100")
-        if loaded["raw_slip"] is not None:
-            bt_kwargs["slippage_bps"] = Decimal(str(loaded["raw_slip"]))
-        if detail_candles is not None:
-            bt_kwargs["detail_candles"] = detail_candles
+        bt_kwargs = _build_run_backtest_kwargs(loaded, config, run_backtest)
 
         raw_res = await asyncio.to_thread(run_backtest, candles, config, **bt_kwargs)
         clean_res = {
@@ -1720,87 +1751,92 @@ def create_app(
     ) -> dict[str, Any]:
         if backtest_lock.locked():
             raise HTTPException(status_code=409, detail="Another backtest is already running")
+        from decimal import Decimal
         from scripts.backtest import run_backtest
 
-        symbol = str(payload.get("symbol", "")).strip().upper()
-        interval = str(payload.get("interval", "5m")).strip()
-        try:
-            limit = int(payload.get("limit", 500))
-        except (TypeError, ValueError):
+        use_cache = bool(payload.get("use_cache", False))
+        raw_limit = payload.get("limit", 500)
+        if isinstance(raw_limit, bool):
             raise HTTPException(status_code=400, detail="limit must be an integer")
-        if not symbol or not _is_allowed_symbol(symbol):
-            raise HTTPException(status_code=400, detail=f"Symbol '{symbol}' is not configured")
-        if interval not in allowed_intervals:
-            raise HTTPException(status_code=400, detail=f"Unsupported interval '{interval}'")
-        if not (50 <= limit <= 1000):
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="limit must be an integer") from exc
+        if not use_cache and not (50 <= limit <= 1000):
             raise HTTPException(status_code=400, detail="limit must be between 50 and 1000")
 
-        bt_rest_client = rest_client or (getattr(executor, "rest_client", None) if executor is not None else None)
-        if bt_rest_client is None or not hasattr(bt_rest_client, "get_klines"):
-            raise HTTPException(status_code=503, detail="REST client not available for klines")
-
         async with backtest_lock:
-            try:
-                raw_klines = await asyncio.to_thread(bt_rest_client.get_klines, symbol, interval, limit)
-            except Exception as exc:
-                logger.warning("Backtest compare kline fetch failed for %s (%s): %s", symbol, interval, exc)
-                raise HTTPException(status_code=502, detail="Failed to fetch historical klines from exchange") from exc
-            candles = _normalize_klines(raw_klines or [])
-            for c in candles:
-                if "open_time" not in c and "time" in c:
-                    c["open_time"] = int(c["time"]) * 1000
+            loaded = await _load_backtest_inputs({**payload, "limit": limit, "include_htf": True})
+            candles = loaded["candles"]
+            symbol = loaded["symbol"]
+            interval = loaded["interval"]
 
             presets = [
                 (
                     "Volatility Breakout",
-                    {"gain_threshold_pct": 0.3, "anti_chase_max_atr_dist": 2.5, "min_volume_multiplier": 1.5, "max_rsi": 75.0},
+                    {
+                        "gain_threshold_pct": 0.3,
+                        "anti_chase_max_atr_dist": 2.5,
+                        "min_volume_multiplier": 1.5,
+                        "enable_mtf_regime": False,
+                        "max_rsi": 75.0,
+                    },
                 ),
                 (
                     "EMA Trend Rider",
-                    {"gain_threshold_pct": 0.15, "anti_chase_max_atr_dist": 3.5, "min_volume_multiplier": 1.1, "enable_mtf_regime": True, "max_rsi": 82.0},
+                    {
+                        "gain_threshold_pct": 0.15,
+                        "anti_chase_max_atr_dist": 3.5,
+                        "min_volume_multiplier": 1.1,
+                        "enable_mtf_regime": True,
+                        "max_rsi": 82.0,
+                    },
                 ),
                 (
                     "Mean Reversion Dip",
-                    {"gain_threshold_pct": 0.5, "anti_chase_max_atr_dist": 1.5, "min_volume_multiplier": 1.2, "max_rsi": 50.0},
+                    {
+                        "gain_threshold_pct": 0.5,
+                        "anti_chase_max_atr_dist": 1.5,
+                        "min_volume_multiplier": 1.2,
+                        "enable_mtf_regime": False,
+                        "max_rsi": 50.0,
+                    },
                 ),
             ]
-            import inspect
-            cmp_sig = inspect.signature(run_backtest)
-            cmp_accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in cmp_sig.parameters.values())
             comparisons: list[dict[str, Any]] = []
             for name, st_patch in presets:
                 cfg_clone = copy.deepcopy(config)
                 for k, v in st_patch.items():
                     if hasattr(cfg_clone.strategy, k):
                         setattr(cfg_clone.strategy, k, v)
-                cmp_kwargs: dict[str, Any] = {}
-                if cmp_accepts_kw or "symbol" in cmp_sig.parameters:
-                    cmp_kwargs["symbol"] = symbol
-                if cmp_accepts_kw or "simulate_grid_tp" in cmp_sig.parameters:
-                    cmp_kwargs["simulate_grid_tp"] = bool(
-                        getattr(getattr(cfg_clone, "risk", None), "grid_tp_enabled", False)
-                    )
+                cmp_kwargs = _build_run_backtest_kwargs(loaded, cfg_clone, run_backtest)
                 raw_res = await asyncio.to_thread(run_backtest, candles, cfg_clone, **cmp_kwargs)
                 clean_res = {
                     k: float(v) if isinstance(v, Decimal) else v
                     for k, v in raw_res.items()
-                    if k not in ("trades", "equity_curve")
+                    if k not in ("trades", "equity_curve", "trade_returns")
                 }
                 comparisons.append({"preset": name, "params": st_patch, "metrics": clean_res})
 
-            comparisons.sort(
-                key=lambda item: (
-                    float(item["metrics"].get("net_pnl", 0.0) or 0.0),
-                    float(item["metrics"].get("profit_factor", 0.0) or 0.0),
-                ),
-                reverse=True,
-            )
-            return {
+            def _cmp_sort_key(item: dict[str, Any]) -> tuple[float, float]:
+                m = item["metrics"]
+                net = float(m.get("net_pnl", 0.0) or 0.0)
+                pf = m.get("profit_factor")
+                pf_val = (float("inf") if net > 0.0 else 0.0) if pf is None else float(pf or 0.0)
+                return (net, pf_val)
+
+            comparisons.sort(key=_cmp_sort_key, reverse=True)
+            out_cmp: dict[str, Any] = {
                 "symbol": symbol,
                 "interval": interval,
                 "candles": len(candles),
+                "use_cache": loaded["use_cache"],
                 "comparisons": comparisons,
             }
+            if loaded["timeframe_detail"] is not None:
+                out_cmp["timeframe_detail"] = loaded["timeframe_detail"]
+                out_cmp["detail_candles"] = len(loaded["detail_candles"] or [])
+            return out_cmp
 
     def _build_delta_base_snapshot() -> tuple[dict[str, Any], dict[str, Any]]:
         if isinstance(state, SystemState):

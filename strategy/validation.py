@@ -485,7 +485,12 @@ def run_walk_forward_optimization(
         for t in oos_trades:
             stitched_trades.append(t)
             stitched_equity += float(t["pnl"])
-            stitched_curve.append({"time": int(t["exit_time"]) // 1000, "equity": round(stitched_equity, 4)})
+            t_sec = int(t["exit_time"]) // 1000
+            eq_val = round(stitched_equity, 4)
+            if t_sec <= stitched_curve[-1]["time"]:
+                stitched_curve[-1]["equity"] = eq_val
+            else:
+                stitched_curve.append({"time": t_sec, "equity": eq_val})
 
         is_scores.append(best_is_score if best_is_trades > 0 else 0.0)
         oos_scores.append(oos_score)
@@ -506,7 +511,7 @@ def run_walk_forward_optimization(
         })
 
     oos_end_time_sec = int(candles[-1]["open_time"]) // 1000
-    if stitched_curve[-1]["time"] != oos_end_time_sec:
+    if oos_end_time_sec > stitched_curve[-1]["time"]:
         stitched_curve.append({"time": oos_end_time_sec, "equity": round(stitched_equity, 4)})
 
     oos_pnls_all = [float(t["pnl"]) for t in stitched_trades]

@@ -41,14 +41,21 @@ def test_p3_candles_interval_query_and_webui_asset_cache_consistency(tmp_path: P
         r_bad = client.get("/api/v1/candles/BTCUSDT?interval=99x", headers=headers)
         assert r_bad.status_code == 400
 
-    # Asset version cache buster parity (?v=10 across all html/js imports, zero ?v=9 leftovers)
+    # Asset version cache buster parity (all html/js internal imports share one single ?v=N)
     root = Path(__file__).resolve().parent.parent / "webui"
+    found_versions: set[str] = set()
     html_text = (root / "index.html").read_text(encoding="utf-8")
-    assert "?v=10" in html_text
-    assert "?v=9" not in html_text
+    html_versions = re.findall(r"\?v=(\d+)\b", html_text)
+    assert html_versions
+    found_versions.update(html_versions)
     for js_file in root.rglob("*.js"):
+        if "vendor" in js_file.parts:
+            continue
         txt = js_file.read_text(encoding="utf-8")
-        assert not re.search(r"\?v=9\b", txt), f"Stale ?v=9 import in {js_file}"
+        js_versions = re.findall(r"\?v=(\d+)\b", txt)
+        if js_versions:
+            found_versions.update(js_versions)
+    assert len(found_versions) == 1, f"Mixed WebUI asset ?v= versions found: {sorted(found_versions)}"
 
 
 def test_shadow_execution_backend_health_toggle_and_backtest_validate_api(tmp_path: Path, monkeypatch) -> None:
