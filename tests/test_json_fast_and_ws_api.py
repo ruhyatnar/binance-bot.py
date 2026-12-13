@@ -1,4 +1,4 @@
-"""Tests for core/json_fast.py (orjson), extended WS API order methods, rate-limit sync, and backtest detail API."""
+"""Tests for JSON helpers, extended WS API order methods, rate-limit sync, and backtest detail API."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from server.app import create_app
 
 
 def test_json_fast_roundtrip_decimal_and_type_error() -> None:
-    assert USING_ORJSON is True
+    assert USING_ORJSON is False
     payload = {"symbol": "BTCUSDT", "price": Decimal("50123.45"), "nested": [1, True, None]}
     raw_bytes = dumps_bytes(payload)
     raw_str = dumps_str(payload)
@@ -33,9 +33,21 @@ def test_json_fast_roundtrip_decimal_and_type_error() -> None:
     assert isinstance(raw_str, str)
     assert loads(raw_bytes) == {"symbol": "BTCUSDT", "price": "50123.45", "nested": [1, True, None]}
     assert loads(raw_str) == {"symbol": "BTCUSDT", "price": "50123.45", "nested": [1, True, None]}
+    assert loads(memoryview(raw_bytes)) == loads(raw_bytes)
+    assert dumps_str({"nested": [float("nan"), float("inf"), -float("inf")]}) == (
+        '{"nested":[null,null,null]}'
+    )
 
     with pytest.raises(TypeError):
         dumps_bytes({"bad": {1, 2, 3}})
+    with pytest.raises(ValueError, match="Invalid JSON constant"):
+        loads('{"price": NaN}')
+    with pytest.raises(ValueError, match="outside the finite range"):
+        loads('{"price": 1e999}')
+    circular: dict[str, object] = {}
+    circular["self"] = circular
+    with pytest.raises(ValueError, match="Circular reference detected"):
+        dumps_str(circular)
 
 
 def _make_started_ws_engine():
@@ -75,7 +87,7 @@ def test_ws_engine_limit_buy_syncs_rate_limits_and_tracks_metrics() -> None:
     assert metrics["ws_orders_ok"] == 1
     assert metrics["rest_failovers"] == 0
     assert metrics["last_order_latency_ms"] is not None
-    assert metrics["using_orjson"] is True
+    assert metrics["using_orjson"] is False
 
 
 def test_ws_engine_cancel_replace_success_and_ambiguous_probe() -> None:
@@ -186,7 +198,7 @@ def test_api_backtest_timeframe_detail_and_status_ws_metrics(tmp_path: Path) -> 
         "rest_failovers": 0,
         "last_order_latency_ms": 12.4,
         "avg_order_latency_ms": 14.1,
-        "using_orjson": True,
+        "using_orjson": False,
     }
     executor.risk_manager = None
 
@@ -196,7 +208,7 @@ def test_api_backtest_timeframe_detail_and_status_ws_metrics(tmp_path: Path) -> 
     with TestClient(app) as client:
         st = client.get("/api/v1/status", headers=headers)
         assert st.status_code == 200
-        assert st.json()["ws_execution"]["using_orjson"] is True
+        assert st.json()["ws_execution"]["using_orjson"] is False
         assert st.json()["ws_execution"]["ws_orders_ok"] == 5
 
         # Valid detail backtest resolves TP before SL

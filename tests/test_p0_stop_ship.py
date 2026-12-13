@@ -4,6 +4,7 @@ import asyncio
 from decimal import Decimal
 import logging
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -30,6 +31,32 @@ from core.state import SystemState
 from core.ws_client import SpeedExecutionEngine
 import main as main_module
 from scripts.setup_wizard import validate_env_value, write_env_atomic
+
+
+def test_loop_thread_stop_waits_for_pending_task_cancellation() -> None:
+    loop = LoopThread("test-loop-shutdown")
+    task_started = threading.Event()
+    task_finalized = threading.Event()
+
+    async def _pending() -> None:
+        task_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            task_finalized.set()
+
+    future = asyncio.run_coroutine_threadsafe(_pending(), loop.loop)
+    try:
+        assert task_started.wait(timeout=1)
+        loop.stop()
+        loop.stop()
+
+        assert task_finalized.is_set()
+        assert future.cancelled()
+        assert not loop._t.is_alive()
+        assert loop.loop.is_closed()
+    finally:
+        loop.stop()
 
 
 def test_p0_trading_engine_loop_triggered_entry_does_not_raise_nameerror(

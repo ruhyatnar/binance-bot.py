@@ -124,7 +124,7 @@ test.describe("WebUI Modular SPA, Smoothness & Live Config E2E", () => {
 
     await page.locator('.tab-btn[data-tab="system"]').click();
     await expect(page.locator("#sys-rss")).toContainText(/MB/);
-    await expect(page.locator("#sys-loop")).toContainText(/orjson/);
+    await expect(page.locator("#sys-loop")).toContainText(/stdjson/);
     await expect(page.locator("#sys-ws")).toContainText(/delta/);
   });
 

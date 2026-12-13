@@ -165,13 +165,8 @@ def test_p2_database_backup_0600_metrics_deepcopy_and_open_group_exclusion(tmp_p
         db.close()
 
 
-def test_p2_backtest_grid_tp_and_json_nan_and_instance_db_lock_and_readiness(tmp_path: Path, monkeypatch) -> None:
-    import core.json_fast as json_fast
-    serialized = dumps_str({"x": float("nan")})
-    assert "NaN" not in serialized
-    monkeypatch.setattr(json_fast, "_orjson", None)
-    with pytest.raises(ValueError):
-        json_fast.dumps_str({"x": float("nan")})
+def test_p2_backtest_grid_tp_and_json_nan_and_instance_db_lock_and_readiness(tmp_path: Path) -> None:
+    assert dumps_str({"x": float("nan")}) == '{"x":null}'
 
     db_file = tmp_path / "shared.db"
     l1 = ModeScopedInstanceLock(tmp_path, testnet=True, db_path=db_file)

@@ -7,5 +7,3 @@ httpx==0.29.0
 pyyaml==6.0.3
 python-dotenv==1.2.4
 cryptography==50.0.2
-# orjson 3.13.0 has open advisories PYSEC-2026-4403..4406 (no fix at audit time); bump when fixed.
-orjson==3.13.0
