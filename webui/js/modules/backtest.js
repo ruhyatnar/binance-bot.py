@@ -132,6 +132,45 @@ function renderBacktestEquityCurve(equityCurve) {
   }
 }
 
+function clearBacktestOutput() {
+  const metricsEl = document.getElementById("backtest-metrics");
+  if (metricsEl) {
+    metricsEl.textContent = "";
+    metricsEl.classList.add("hidden");
+  }
+  const comparePanel = document.getElementById("bt-compare-panel");
+  const compareBody = document.getElementById("bt-compare-body");
+  if (comparePanel) comparePanel.classList.add("hidden");
+  if (compareBody) compareBody.textContent = "";
+  setBacktestTradesVisible(false);
+  renderBacktestEquityCurve([]);
+}
+
+export function resetBacktestUi() {
+  clearBacktestOutput();
+  const statusEl = document.getElementById("backtest-status");
+  if (statusEl) statusEl.textContent = "Ready";
+}
+
+function formatProfitFactor(summary, tradesFallbackCount = 0) {
+  if (!summary || typeof summary !== "object") return "--";
+  if (summary.profit_factor != null && Number.isFinite(Number(summary.profit_factor))) {
+    return formatNumber(summary.profit_factor, 2);
+  }
+  const total = Number(summary.total_trades ?? tradesFallbackCount ?? 0);
+  const winRate =
+    summary.win_rate_pct != null
+      ? Number(summary.win_rate_pct)
+      : summary.win_rate != null
+        ? Number(summary.win_rate) * 100
+        : null;
+  const netPnl = summary.net_pnl != null ? Number(summary.net_pnl) : 0;
+  if (total > 0 && ((winRate !== null && winRate >= 99.99) || netPnl > 0)) {
+    return "∞";
+  }
+  return "--";
+}
+
 function renderBacktestResult(res) {
   const metricsEl = document.getElementById("backtest-metrics");
   const tradesBody = document.getElementById("backtest-trades-body");
@@ -175,7 +214,7 @@ function renderBacktestResult(res) {
       ["Total Trades", summary.total_trades ?? trades.length],
       ["Win Rate", winRateVal],
       ["Net PnL", summary.net_pnl != null ? formatSignedUsd(summary.net_pnl, 4) : "--"],
-      ["Profit Factor", summary.profit_factor != null ? formatNumber(summary.profit_factor, 2) : "--"],
+      ["Profit Factor", formatProfitFactor(summary, trades.length)],
       ["Max Drawdown", summary.max_drawdown != null ? "$" + formatNumber(summary.max_drawdown, 4) : "--"],
       [grossOrReturnLabel, grossOrReturnVal],
       ["Sharpe", summary.sharpe_ratio != null ? formatNumber(summary.sharpe_ratio, 2) : "--"],
@@ -285,12 +324,7 @@ function renderCompareResults(data) {
     const m = row.metrics || {};
     const tr = document.createElement("tr");
     const cmpPnl = m.net_pnl != null ? Number(m.net_pnl) : null;
-    const pfText =
-      m.profit_factor != null
-        ? Number(m.profit_factor).toFixed(2)
-        : Number(m.net_pnl || 0) > 0 && Number(m.total_trades || 0) > 0
-          ? "∞"
-          : "--";
+    const pfText = formatProfitFactor(m);
     const cells = [
       { text: `#${idx + 1} ${row.preset || "Preset"}` },
       { text: String(m.total_trades ?? 0), num: true },
@@ -339,7 +373,7 @@ function renderValidationResult(data) {
       ["OOS Trades", s.total_trades ?? 0],
       ["OOS Win Rate", s.win_rate_pct != null ? formatNumber(s.win_rate_pct, 1) + "%" : "--"],
       ["OOS Net PnL", s.net_pnl != null ? formatSignedUsd(s.net_pnl, 4) : "--"],
-      ["Profit Factor", s.profit_factor != null ? formatNumber(s.profit_factor, 2) : "--"],
+      ["Profit Factor", formatProfitFactor(s)],
       ["WFE", data && data.wfe != null ? formatNumber(data.wfe, 2) : "--"],
       ["DSR Prob", dsr.dsr_probability != null ? formatNumber(dsr.dsr_probability * 100, 1) + "%" : "--"],
       ["MC 95% DD", mcDd.p95 != null ? formatNumber(mcDd.p95, 2) + "%" : "--"],
@@ -367,11 +401,13 @@ function readBacktestFormPayload() {
   const detailEl = document.getElementById("bt-detail-interval");
   const timeframeDetail = detailEl ? detailEl.value : "";
   const rawLimit = Number(document.getElementById("bt-limit").value);
-  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.trunc(rawLimit) : 500;
+  const cacheEl = document.getElementById("bt-use-cache");
+  const useCache = Boolean(cacheEl && cacheEl.checked);
+  const maxLimit = useCache ? 20000 : 1000;
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(maxLimit, Math.trunc(rawLimit)) : 500;
   const feeEl = document.getElementById("bt-fee-pct");
   const slipEl = document.getElementById("bt-slippage-bps");
   const simLimitEl = document.getElementById("bt-simulate-limit");
-  const cacheEl = document.getElementById("bt-use-cache");
 
   const payload = { symbol, interval, limit };
   if (timeframeDetail) payload.timeframe_detail = timeframeDetail;
@@ -384,7 +420,7 @@ function readBacktestFormPayload() {
     if (Number.isFinite(slipVal)) payload.slippage_bps = slipVal;
   }
   if (simLimitEl && simLimitEl.checked) payload.simulate_limit_entry = true;
-  if (cacheEl && cacheEl.checked) payload.use_cache = true;
+  if (useCache) payload.use_cache = true;
   return payload;
 }
 
@@ -398,6 +434,19 @@ function setBacktestButtonsDisabled(disabled) {
 export function initBacktest(onUnauthorized) {
   const form = document.getElementById("backtest-form");
   if (!form) return;
+  const limitInput = document.getElementById("bt-limit");
+  const cacheCheckbox = document.getElementById("bt-use-cache");
+  const syncLimitBounds = () => {
+    if (!limitInput) return;
+    const maxVal = cacheCheckbox && cacheCheckbox.checked ? 20000 : 1000;
+    limitInput.max = String(maxVal);
+    if (Number(limitInput.value) > maxVal) limitInput.value = String(maxVal);
+  };
+  if (cacheCheckbox) {
+    cacheCheckbox.addEventListener("change", syncLimitBounds);
+  }
+  syncLimitBounds();
+
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!state.token) {
@@ -417,6 +466,7 @@ export function initBacktest(onUnauthorized) {
       });
       renderBacktestResult(res);
     } catch (err) {
+      clearBacktestOutput();
       if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
         onUnauthorized();
       } else {
@@ -449,6 +499,7 @@ export function initBacktest(onUnauthorized) {
         renderValidationResult(res);
         showToast("Quant validation complete", "success");
       } catch (err) {
+        clearBacktestOutput();
         if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
           onUnauthorized();
         } else {
@@ -480,6 +531,7 @@ export function initBacktest(onUnauthorized) {
         renderCompareResults(res);
         showToast("Preset comparison complete", "success");
       } catch (err) {
+        clearBacktestOutput();
         if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
           onUnauthorized();
         } else {

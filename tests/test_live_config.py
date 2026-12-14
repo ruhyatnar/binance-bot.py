@@ -220,7 +220,7 @@ def test_load_config_reads_all_strategy_and_risk_fields(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    cfg = load_config(str(yaml_path))
+    cfg = load_config(str(yaml_path), env_path=None)
 
     assert cfg.strategy.enable_mtf_regime is False
     assert cfg.strategy.chase_guard_pct == 1.25
@@ -251,7 +251,7 @@ def test_ws_stale_seconds_and_safety_arming_load_and_patch(tmp_path):
         encoding="utf-8",
     )
 
-    cfg = load_config(str(yaml_path))
+    cfg = load_config(str(yaml_path), env_path=None)
     assert cfg.exchange.ws_stale_seconds == 12.5
     assert cfg.risk.paper_trading is False
     assert cfg.risk.armed_for_live_orders is True
@@ -292,7 +292,7 @@ def test_negative_btc_crash_and_pair_daily_loss_rejected_startup_and_patch(
     )
 
     with pytest.raises(ValueError, match=field_name):
-        load_config(str(yaml_path))
+        load_config(str(yaml_path), env_path=None)
 
     cfg = _make_config()
     with pytest.raises(ValueError, match=field_name):
@@ -324,7 +324,7 @@ def test_load_config_rejects_stop_loss_gte_take_profit(
     )
 
     with pytest.raises(ValueError, match="stop_loss_pct"):
-        load_config(str(yaml_path))
+        load_config(str(yaml_path), env_path=None)
 
 
 def test_trailing_stop_zero_and_request_timeout_sec_validation(tmp_path: Path) -> None:
@@ -339,7 +339,7 @@ def test_trailing_stop_zero_and_request_timeout_sec_validation(tmp_path: Path) -
         encoding="utf-8",
     )
 
-    cfg = load_config(str(yaml_path))
+    cfg = load_config(str(yaml_path), env_path=None)
     assert cfg.exchange.request_timeout_sec == 5.5
     assert cfg.risk.trailing_stop_pct == 0.0
 
@@ -349,7 +349,7 @@ def test_trailing_stop_zero_and_request_timeout_sec_validation(tmp_path: Path) -
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="request_timeout_sec"):
-        load_config(str(bad_timeout))
+        load_config(str(bad_timeout), env_path=None)
 
 
 def test_get_config_includes_symbol_overrides_and_arming_for_patch_roundtrip(tmp_path: Path) -> None:
@@ -359,7 +359,7 @@ def test_get_config_includes_symbol_overrides_and_arming_for_patch_roundtrip(tmp
 
     yaml_path = tmp_path / "config.yaml"
     yaml_path.write_text(yaml.safe_dump({"exchange": {"symbols": ["BTCUSDT"]}}), encoding="utf-8")
-    cfg = load_config(str(yaml_path))
+    cfg = load_config(str(yaml_path), env_path=None)
     cfg.bot_admin_token = "test-token"
 
     app = create_app(

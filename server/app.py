@@ -10,8 +10,9 @@ import re
 import threading
 import time
 import urllib.parse
+import uuid
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -232,12 +233,23 @@ def create_app(
     on_config_updated: Callable[[set[str]], None] | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""
+    boot_id = uuid.uuid4().hex[:12]
     enable_openapi = os.getenv("BOT_ENABLE_OPENAPI") == "1"
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            if isinstance(state, SystemState):
+                state.unregister_change_listener(_signal_ws)
+
     app = FastAPI(
         title="Binance Spot Trading Bot",
         openapi_url="/openapi.json" if enable_openapi else None,
         docs_url="/docs" if enable_openapi else None,
         redoc_url="/redoc" if enable_openapi else None,
+        lifespan=lifespan,
     )
     auth_limiter = AuthFailureLimiter()
     require_auth = make_auth_dependency(config.bot_admin_token, limiter=auth_limiter)
@@ -495,7 +507,15 @@ def create_app(
         if meta["risk_guards"] is not None:
             payload["risk_guards"] = meta["risk_guards"]
         if include_screener and "screener" not in payload and hasattr(state, "get_screener_snapshot"):
-            payload["screener"] = state.get_screener_snapshot()
+            screener_snap = dict(state.get_screener_snapshot() or {})
+            screener_cfg = getattr(config, "screener", None)
+            if screener_cfg is not None:
+                screener_snap.setdefault("enabled", bool(getattr(screener_cfg, "enabled", False)))
+                screener_snap.setdefault(
+                    "scan_interval_minutes",
+                    int(getattr(screener_cfg, "scan_interval_minutes", 15) or 15),
+                )
+            payload["screener"] = screener_snap
         return payload
 
     def _build_status_payload(*, readonly: bool = False) -> dict[str, Any]:
@@ -552,6 +572,7 @@ def create_app(
         is_running = bool(state.is_running)
         return {
             "status": "ok",
+            "boot_id": boot_id,
             "running": is_running,
             "is_running": is_running,
             "setup_required": not (_has_valid_credentials(config) or _is_shadow_backend()),
@@ -854,6 +875,10 @@ def create_app(
                     in {
                         "risk.shadow_db_path",
                         "risk.local_paper_broker_on_testnet",
+                        "risk.shadow_initial_usdt",
+                        "risk.shadow_maker_fee_pct",
+                        "risk.shadow_taker_fee_pct",
+                        "risk.shadow_latency_ms",
                     }
                 )
                 return {
@@ -1094,6 +1119,7 @@ def create_app(
         return {
             "setup_required": not (has_creds or is_shadow),
             "has_api_key": not _is_placeholder(config.binance_api_key),
+            "has_api_secret": not _is_placeholder(config.binance_api_secret),
             "api_key_preview": _mask_api_key(config.binance_api_key),
             "auth_method": auth_method,
             "mode": mode,
@@ -1132,10 +1158,18 @@ def create_app(
                 "message": "Invalid auth_method",
             }
         api_key = str(body.get("api_key") or "").strip()
+        if not api_key and not _is_placeholder(config.binance_api_key):
+            api_key = str(config.binance_api_key).strip()
         api_secret = str(body.get("api_secret") or "").strip()
-        private_key_path = body.get("private_key_path")
+        if not api_secret and not _is_placeholder(config.binance_api_secret):
+            api_secret = str(config.binance_api_secret).strip()
+        private_key_path = str(body.get("private_key_path") or "").strip() or None
         if auth_method == "ed25519" and not private_key_path:
-            private_key_path = "keys/binance_ed25519.pem"
+            saved_key_path = getattr(config, "binance_private_key_path", None)
+            if saved_key_path and not _is_placeholder(str(saved_key_path)):
+                private_key_path = str(saved_key_path).strip()
+            else:
+                private_key_path = "keys/binance_ed25519.pem"
 
         if not api_key:
             return {
@@ -1244,7 +1278,7 @@ def create_app(
         _token: str = Depends(require_auth),
     ) -> dict[str, Any]:
         mode = str(body.get("mode") or "").strip()
-        if mode not in {"testnet_paper", "mainnet_paper", "live_disarmed"}:
+        if mode not in {"testnet_paper", "testnet_live", "mainnet_paper", "live_disarmed"}:
             raise HTTPException(status_code=400, detail="Invalid mode")
 
         auth_method = str(body.get("auth_method") or "hmac").strip().lower()
@@ -1255,10 +1289,12 @@ def create_app(
         api_secret = str(body.get("api_secret") or "").strip()
         private_key_path = str(body.get("private_key_path") or "").strip()
 
-        if not api_key:
+        env_updates: dict[str, str] = {}
+        if api_key:
+            env_updates["BINANCE_API_KEY"] = api_key
+        elif _is_placeholder(config.binance_api_key):
             raise HTTPException(status_code=400, detail="api_key is required")
 
-        env_updates: dict[str, str] = {"BINANCE_API_KEY": api_key}
         if auth_method == "ed25519":
             try:
                 private_key_path = _resolve_safe_key_path(private_key_path, must_exist=True)
@@ -1267,9 +1303,10 @@ def create_app(
             env_updates["BINANCE_PRIVATE_KEY_PATH"] = private_key_path
             env_updates["BINANCE_API_SECRET"] = ""
         else:
-            if not api_secret:
+            if api_secret:
+                env_updates["BINANCE_API_SECRET"] = api_secret
+            elif _is_placeholder(config.binance_api_secret):
                 raise HTTPException(status_code=400, detail="api_secret is required")
-            env_updates["BINANCE_API_SECRET"] = api_secret
             env_updates["BINANCE_PRIVATE_KEY_PATH"] = ""
 
         if bool(body.get("clear_notifications", False)):
@@ -1304,7 +1341,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        testnet = mode == "testnet_paper"
+        testnet = mode in {"testnet_paper", "testnet_live"}
         paper_trading = mode in {"testnet_paper", "mainnet_paper"}
 
         async with config_lock:
@@ -1325,6 +1362,7 @@ def create_app(
 
         return {
             "status": "saved",
+            "boot_id": boot_id,
             "restarting": bool(on_restart_requested),
             "mode": mode,
         }
@@ -2001,7 +2039,7 @@ def create_app(
                 return
         limited, _ = auth_limiter.is_limited(client_ip)
         if limited:
-            await websocket.close(code=1008)
+            await websocket.close(code=1013, reason="Rate limited")
             return
         if active_ws_clients >= max_ws_clients:
             await websocket.close(code=1013)

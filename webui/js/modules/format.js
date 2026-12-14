@@ -111,7 +111,7 @@ export function normalizeCandle(raw) {
 export function escapeCsvCell(value) {
   let str = value === null || value === undefined ? "" : String(value);
   const isNumeric = /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(str);
-  if (!isNumeric && /^[=+\-@\t\r]/.test(str)) {
+  if (!isNumeric && (/^\s*[=+\-@]/.test(str) || /^[\t\r]/.test(str))) {
     str = "'" + str;
   }
   if (/[",\n\r]/.test(str)) {

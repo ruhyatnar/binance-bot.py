@@ -9,9 +9,52 @@ import os
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover - optional fallback
+    load_dotenv = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
+
+
+def _parse_timestamp(value: Any) -> float | None:
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        return ts if ts > 0 else None
+    if isinstance(value, str) and value.strip():
+        raw = value.strip()
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+        try:
+            iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _latest_diagnostic_timestamp(status: dict[str, Any]) -> float | None:
+    diags = status.get("signal_diagnostics")
+    if not isinstance(diags, dict) or not diags:
+        return None
+    latest: float | None = None
+    for entry in diags.values():
+        if not isinstance(entry, dict):
+            continue
+        for key in ("updated_at", "market_data_updated_at"):
+            ts = _parse_timestamp(entry.get(key))
+            if ts is not None and (latest is None or ts > latest):
+                latest = ts
+    return latest
 
 
 def _fetch_json(url: str, token: str, timeout: float = 5.0) -> dict[str, Any]:
@@ -28,17 +71,22 @@ def run_watchdog(
     duration_hours: float = 24.0,
     interval_seconds: float = 30.0,
     stall_threshold: int = 3,
+    env_path: str | Path = ".env",
 ) -> dict[str, Any]:
     """Poll /api/v1/health and /api/v1/status, detect crashes/stalls, and return summary."""
+    if load_dotenv is not None and Path(env_path).is_file():
+        load_dotenv(env_path, override=False)
     token = os.environ.get("BOT_ADMIN_TOKEN", "")
     base = base_url.rstrip("/")
     deadline = time.monotonic() + duration_hours * 3600.0
+    max_diag_age_seconds = max(120.0, float(interval_seconds) * max(1, int(stall_threshold)))
 
     checks = 0
     errors = 0
     stalls = 0
     last_uptime: Any = None
     unchanged_count = 0
+    diag_stale_count = 0
 
     while True:
         checks += 1
@@ -57,6 +105,24 @@ def run_watchdog(
             else:
                 unchanged_count = 0
             last_uptime = uptime
+
+            is_running = bool(status.get("is_running", health.get("is_running", health.get("running", False))))
+            latest_diag_ts = _latest_diagnostic_timestamp(status)
+            if is_running and latest_diag_ts is not None:
+                diag_age = time.time() - latest_diag_ts
+                if diag_age > max_diag_age_seconds:
+                    diag_stale_count += 1
+                    if diag_stale_count >= stall_threshold:
+                        stalls += 1
+                        logger.warning(
+                            "Trading engine diagnostics/market-data stale (age=%.1fs > %.1fs)",
+                            diag_age,
+                            max_diag_age_seconds,
+                        )
+                else:
+                    diag_stale_count = 0
+            else:
+                diag_stale_count = 0
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
             errors += 1
             logger.error("Watchdog poll failed: %s", exc)

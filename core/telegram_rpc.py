@@ -73,6 +73,18 @@ class TelegramRpcHandler:
         self._clock = clock
         self._wall_clock = wall_clock
         self._panic_challenge_until: float = 0.0
+        if self._allowed_chat_id and not self._allowed_user_ids:
+            try:
+                if int(self._allowed_chat_id) <= 0:
+                    logger.warning(
+                        "Telegram group/channel chat_id=%s has no TELEGRAM_ALLOWED_USER_IDS; RPC commands will be denied",
+                        self._allowed_chat_id,
+                    )
+            except ValueError:
+                logger.warning(
+                    "Telegram non-numeric chat_id=%s has no TELEGRAM_ALLOWED_USER_IDS; RPC commands will be denied",
+                    self._allowed_chat_id,
+                )
 
     def is_authorized_chat(self, chat_id: str | int | None) -> bool:
         clean = str(chat_id or "").strip()
@@ -88,12 +100,23 @@ class TelegramRpcHandler:
         if self._allowed_user_ids:
             uid = str(user_id).strip() if user_id is not None else ""
             return bool(uid) and uid in self._allowed_user_ids
-        if user_id is not None:
-            try:
-                if int(str(chat_id).strip()) > 0 and str(user_id).strip() != str(chat_id).strip():
-                    return False
-            except ValueError:
-                pass
+        clean_chat = str(chat_id).strip()
+        try:
+            chat_num = int(clean_chat)
+        except ValueError:
+            logger.warning(
+                "Denied Telegram RPC command for non-numeric chat_id=%s without TELEGRAM_ALLOWED_USER_IDS",
+                clean_chat,
+            )
+            return False
+        if chat_num <= 0:
+            logger.warning(
+                "Denied Telegram RPC command in group/channel chat_id=%s without TELEGRAM_ALLOWED_USER_IDS",
+                clean_chat,
+            )
+            return False
+        if user_id is not None and str(user_id).strip() != clean_chat:
+            return False
         return True
 
     def dispatch_command(

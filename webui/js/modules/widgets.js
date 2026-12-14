@@ -161,7 +161,8 @@ function renderPerfCard() {
 
   const subline = document.createElement("div");
   subline.className = "bento-stat-sub num";
-  subline.textContent = `PF ${pf.toFixed(2)} · Exp ${exp > 0 ? "+" : ""}${formatSignedUsd(exp, 2)}`;
+  const pfLabel = pf >= 999.99 ? "∞" : pf.toFixed(2);
+  subline.textContent = `PF ${pfLabel} · Exp ${exp > 0 ? "+" : ""}${formatSignedUsd(exp, 2)}`;
 
   const spark = svgEl("svg", { viewBox: "0 0 140 28", width: 140, height: 28, class: "bento-spark" });
   const eqValues = curve.map((p) => Number(p.equity || 0)).slice(-20);
@@ -235,6 +236,18 @@ function renderPortfolioCard(snap, onSelectSymbol) {
     if (sym && px > 0) posPriceMap.set(sym, px);
   }
 
+  const knownQuotes = ["USDT", "FDUSD", "USDC", "BUSD", "TUSD"];
+  const findAssetPair = (asset) => {
+    for (const q of knownQuotes) {
+      const candidate = asset + q;
+      if (selectableSet.has(candidate)) return candidate;
+    }
+    for (const sym of selectableSet) {
+      if (sym.startsWith(asset) && sym.length > asset.length) return sym;
+    }
+    return asset + "USDT";
+  };
+
   const slicesRaw = [];
   for (const item of balances) {
     const asset = String(item.asset || "").trim().toUpperCase();
@@ -244,15 +257,14 @@ function renderPortfolioCard(snap, onSelectSymbol) {
     if (!asset || !Number.isFinite(totalQty) || totalQty <= 0) continue;
 
     let usdtVal = 0;
+    const targetPair = stableAssets.has(asset) ? "" : findAssetPair(asset);
     if (stableAssets.has(asset)) {
       usdtVal = totalQty;
     } else {
-      const pair = asset + "USDT";
-      const px = Number(depth[pair]?.mid_price || posPriceMap.get(pair) || 0);
+      const px = Number(depth[targetPair]?.mid_price || posPriceMap.get(targetPair) || 0);
       if (px > 0) usdtVal = totalQty * px;
     }
     if (usdtVal >= 0.01) {
-      const targetPair = asset + "USDT";
       const clickable = !stableAssets.has(asset) && selectableSet.has(targetPair);
       slicesRaw.push({ asset, usdtVal, clickable, targetPair });
     }
@@ -405,10 +417,12 @@ function renderHeatmapCard(snap, onSelectSymbol) {
   const grid = document.getElementById("widget-heatmap-grid");
   if (!grid) return;
 
-  const symbols = (Array.isArray(snap && snap.symbols) && snap.symbols.length
-    ? snap.symbols
-    : state.knownSymbols
-  ).slice(0, 6);
+  const allSymbols =
+    Array.isArray(snap && snap.symbols) && snap.symbols.length
+      ? snap.symbols
+      : state.knownSymbols;
+  const symbols = allSymbols.slice(0, 6);
+  const extraCount = Math.max(0, allSymbols.length - symbols.length);
   const depth = (snap && snap.depth_by_symbol) || {};
   const latest = (snap && snap.latest_candles) || {};
   const diags = (snap && snap.signal_diagnostics) || {};
@@ -430,19 +444,23 @@ function renderHeatmapCard(snap, onSelectSymbol) {
             : 0;
 
     let volRangePct = 0;
+    let volSource = "none";
     if (trail.length >= 2) {
       const minP = Math.min(...trail);
       const maxP = Math.max(...trail);
       if (minP > 0) volRangePct = ((maxP - minP) / minP) * 100;
+      volSource = `${trail.length}-tick trail`;
     } else if (candle && Number(candle.low) > 0) {
       volRangePct = ((Number(candle.high) - Number(candle.low)) / Number(candle.low)) * 100;
+      volSource = "latest bar";
     }
 
-    return { sym, mid, chgPct, volRangePct, trail };
+    return { sym, mid, chgPct, volRangePct, volSource, trail };
   });
 
   const sig = JSON.stringify([
     state.selectedSymbol,
+    extraCount,
     tilesData.map((t) => [t.sym, t.mid, t.chgPct.toFixed(2), t.volRangePct.toFixed(2), t.trail.length]),
   ]);
   if (sig === lastHeatmapSig) return;
@@ -457,6 +475,7 @@ function renderHeatmapCard(snap, onSelectSymbol) {
       "heatmap-tile" +
       (t.sym === state.selectedSymbol ? " is-selected" : "") +
       (t.chgPct > 0.02 ? " hm-pos" : t.chgPct < -0.02 ? " hm-neg" : " hm-flat");
+    btn.title = `${t.sym} · Range ${t.volRangePct.toFixed(2)}% (${t.volSource})`;
     const alpha = Math.min(0.32, Math.max(0.06, Math.abs(t.chgPct) * 0.08));
     if (t.chgPct > 0.02) {
       btn.style.backgroundColor = `rgba(47, 163, 124, ${alpha.toFixed(2)})`;
@@ -468,7 +487,7 @@ function renderHeatmapCard(snap, onSelectSymbol) {
     head.className = "hm-tile-head";
     const symSpan = document.createElement("span");
     symSpan.className = "hm-sym";
-    symSpan.textContent = t.sym.replace("USDT", "");
+    symSpan.textContent = t.sym.replace(/(USDT|FDUSD|USDC|BUSD|TUSD)$/, "");
     const chgSpan = document.createElement("span");
     chgSpan.className = "hm-chg num " + (t.chgPct > 0 ? "positive" : t.chgPct < 0 ? "negative" : "muted");
     chgSpan.textContent = `${t.chgPct > 0 ? "+" : ""}${t.chgPct.toFixed(2)}%`;
@@ -478,7 +497,7 @@ function renderHeatmapCard(snap, onSelectSymbol) {
     const ptsArr = t.trail.length >= 2 ? t.trail : t.mid > 0 ? [t.mid, t.mid] : [];
     const isHighVol = t.volRangePct >= 1.0;
     const strokeColor = isHighVol
-      ? "#f0b90b"
+      ? "var(--semantic-gold, #f0b90b)"
       : t.chgPct >= 0
         ? "var(--semantic-up)"
         : "var(--semantic-down)";
@@ -511,11 +530,17 @@ function renderHeatmapCard(snap, onSelectSymbol) {
     pxRow.textContent = t.mid > 0 ? formatPrice(t.mid) : "--";
 
     btn.append(head, spark, pxRow);
-    btn.title = `${t.sym} · Volatility range ${t.volRangePct.toFixed(2)}%`;
+    btn.title = `${t.sym} · Volatility range ${t.volRangePct.toFixed(2)}% (${t.volSource})`;
     btn.addEventListener("click", () => {
       if (typeof onSelectSymbol === "function") onSelectSymbol(t.sym);
     });
     frag.appendChild(btn);
+  }
+  if (extraCount > 0) {
+    const moreEl = document.createElement("div");
+    moreEl.className = "heatmap-more muted";
+    moreEl.textContent = `+${extraCount} more symbols in Screener / Diagnostics`;
+    frag.appendChild(moreEl);
   }
   grid.appendChild(frag);
 }

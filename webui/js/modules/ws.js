@@ -1,9 +1,10 @@
 import { apiFetch, clearStoredToken } from "./api.js?v=13";
+import * as backtestMod from "./backtest.js?v=13";
 import { syncBacktestSymbols } from "./backtest.js?v=13";
 import {
+  clearChartSeries,
   loadHistoricalCandles,
   syncPositionPriceLines,
-  syncTradeMarkers,
   updateChartIndicatorStrip,
   updateLatestCandle,
   updateLiveMidPriceCandle,
@@ -203,14 +204,10 @@ export function selectSymbol(sym) {
     dom.symbolSelect.value = clean;
   }
   state.selectedSymbol = clean;
-  state.lastCandleTime = null;
-  state.lastCandleBar = null;
-  state.candleHistory = [];
   state.lastMidPrice = null;
   state.chartFittedKey = "";
   if (dom.chartTitle) dom.chartTitle.textContent = clean + " Candlestick Chart";
-  syncPositionPriceLines([], clean);
-  syncTradeMarkers([], clean);
+  clearChartSeries();
   updateChartIndicatorStrip();
   flushNow("orderbook", "screener", "diagnostics", "bento");
   loadHistoricalCandles(clean, handleUnauthorized);
@@ -569,34 +566,33 @@ export function disconnectWebSocket(manual) {
 export function resetDashboardState() {
   state.lastSnapshot = null;
   state.isRunning = false;
-  state.lastCandleTime = null;
-  state.lastCandleBar = null;
-  state.candleHistory = [];
   state.chartFittedKey = "";
   state.lastMidPrice = null;
   state.lastLogSeq = 0;
-  state.prevTradesCount = undefined;
   state.seenClosedTradeIds = new Set();
   state.seenClosedBaseline = false;
   state.posDraftStops = new Map();
   state.lastMetrics = null;
   state.lastTrades = [];
-  state.seenClosedTradeIds.clear();
-  state.seenClosedBaseline = false;
   state.lastTradesLimit = null;
   state.expandedPositionId = null;
   state.chartViewInterval = null;
   state.klineInterval = null;
+  state.configVersion = null;
   state.lastPatchedConfigVersion = 0;
   state.setupRequired = false;
   state.wsLastFrameBytes = 0;
   state.activeBreakerCodes = new Set();
   state.breakerBaselineLoaded = false;
+  hasCompletedInitialWsAuth = false;
   resetTableCaches();
   resetWidgetCaches();
   resetConfigDrawerState();
   resetAnalyticsAndAuditViews();
   resetSystemViews();
+  if (typeof backtestMod.resetBacktestUi === "function") {
+    backtestMod.resetBacktestUi();
+  }
 
   const setupBanner = document.getElementById("setup-required-banner");
   if (setupBanner) setupBanner.classList.add("hidden");
@@ -634,18 +630,7 @@ export function resetDashboardState() {
     }
   });
   if (dom.chartMeta) dom.chartMeta.textContent = "Enter Admin Token to load live market data";
-  if (state.candleSeries) {
-    try {
-      state.candleSeries.setData([]);
-      if (state.volumeSeries) state.volumeSeries.setData([]);
-      if (state.emaFastSeries) state.emaFastSeries.setData([]);
-      if (state.emaSlowSeries) state.emaSlowSeries.setData([]);
-    } catch {
-      // ignore
-    }
-    syncPositionPriceLines([], state.selectedSymbol);
-    syncTradeMarkers([], state.selectedSymbol);
-  }
+  clearChartSeries();
   updateChartIndicatorStrip();
   renderOrderbook(null);
   renderAssetBalances(null, []);
@@ -678,7 +663,7 @@ export function handleUnauthorized() {
   clearStoredToken();
   if (dom.tokenInput) dom.tokenInput.value = "";
   closeConfigDrawer();
-  closeSetupModal();
+  closeSetupModal(true);
   closeStopsModal();
   resetDashboardState();
   setConnectionState("error");
@@ -687,6 +672,8 @@ export function handleUnauthorized() {
   showBanner("Unauthorized: invalid admin token. Please re-enter and connect.", "error");
   if (dom.tokenInput) dom.tokenInput.focus();
 }
+
+let hasCompletedInitialWsAuth = false;
 
 export function connectWebSocket() {
   if (!state.token) {
@@ -740,9 +727,26 @@ export function connectWebSocket() {
       if (!authed && payload && typeof payload === "object") {
         authed = true;
         state.reconnectDelayMs = 1000;
+        setAuthBarState(true);
         setConnectionState("connected");
-        showBanner("", "");
+        if (
+          !dom.statusBanner ||
+          (!dom.statusBanner.classList.contains("banner-info") &&
+            !dom.statusBanner.classList.contains("banner-success"))
+        ) {
+          showBanner("", "");
+        }
         startPingLoop();
+        const needsCandles =
+          state.candleLoadedSymbol !== state.selectedSymbol &&
+          state.candleLoadingSymbol !== state.selectedSymbol;
+        if (hasCompletedInitialWsAuth || needsCandles) {
+          loadHistoricalCandles(state.selectedSymbol, handleUnauthorized);
+        }
+        if (hasCompletedInitialWsAuth) {
+          maybeRefreshMetricsAndTrades(true, handleUnauthorized, sendAlertNotification);
+        }
+        hasCompletedInitialWsAuth = true;
       }
       if (payload && payload.type === "pong") {
         const sentAt = Number(payload.client_sent_at);
@@ -786,10 +790,13 @@ export function connectWebSocket() {
     }
 
     setConnectionState("error");
+    const isRateLimited = event.code === 1013;
+    if (isRateLimited) {
+      state.reconnectDelayMs = Math.max(state.reconnectDelayMs, 3000);
+    }
     showBanner(
-      "WebSocket disconnected (code " +
-        event.code +
-        "). Reconnecting in " +
+      (isRateLimited ? "WebSocket rate limited (code 1013)" : "WebSocket disconnected (code " + event.code + ")") +
+        ". Reconnecting in " +
         Math.round(state.reconnectDelayMs / 1000) +
         "s...",
       "warn"
@@ -851,6 +858,10 @@ export async function bootstrapSession() {
     if (reqSeq !== bootstrapSeq || state.token !== sessionToken) return;
     if (err.message === "UNAUTHORIZED") {
       handleUnauthorized();
+    } else if (err.status === 429 || err.code === "RATE_LIMITED") {
+      const retryHint = err.retryAfter ? ` Retry in ${err.retryAfter}s.` : "";
+      setConnectionState("error");
+      showBanner(`Rate limited (HTTP 429).${retryHint} Please wait before reconnecting.`, "warn");
     } else {
       showBanner("Initial status fetch failed: " + err.message, "error");
       connectWebSocket();

@@ -7,6 +7,9 @@ const BASE_URL = process.env.BOT_E2E_URL || "http://127.0.0.1:8000";
 function readAdminToken(): string {
   if (process.env.BOT_ADMIN_TOKEN) return process.env.BOT_ADMIN_TOKEN;
   const envPath = path.resolve(process.cwd(), ".env");
+  if (!fs.existsSync(envPath)) {
+    throw new Error("Set BOT_ADMIN_TOKEN in environment or .env to run WebUI E2E tests");
+  }
   const raw = fs.readFileSync(envPath, "utf-8");
   const line = raw.split(/\r?\n/).find((l) => l.startsWith("BOT_ADMIN_TOKEN="));
   if (!line) throw new Error("BOT_ADMIN_TOKEN not found in .env");
@@ -55,7 +58,7 @@ test.describe("WebUI Modular SPA, Smoothness & Live Config E2E", () => {
     await page.locator('#ws-latency-popover [data-ws-preset="strict"]').click();
     await expect(page.locator("#ws-latency-popover")).toBeHidden();
 
-    // Fase 2 Bento situational cards, Chart overlays, 5-cell indicator strip, Signal Gate cards & Execution Tape
+    // Phase 2 Bento situational cards, Chart overlays, 5-cell indicator strip, Signal Gate cards & Execution Tape
     await expect(page.locator("#bento-situational-row")).toBeVisible();
     await expect(page.locator("#widget-perf-card")).toBeVisible();
     await expect(page.locator("#widget-portfolio-card")).toBeVisible();
@@ -124,7 +127,7 @@ test.describe("WebUI Modular SPA, Smoothness & Live Config E2E", () => {
 
     await page.locator('.tab-btn[data-tab="system"]').click();
     await expect(page.locator("#sys-rss")).toContainText(/MB/);
-    await expect(page.locator("#sys-loop")).toContainText(/stdjson/);
+    await expect(page.locator("#sys-loop")).toContainText(/orjson|stdjson/);
     await expect(page.locator("#sys-ws")).toContainText(/delta/);
   });
 
@@ -345,7 +348,7 @@ test.describe("WebUI Modular SPA, Smoothness & Live Config E2E", () => {
     await expect(page.locator("#rg-daily-loss")).toHaveClass(/rg-ok/);
   });
 
-  test("System tab Fase 4 panels: Readiness Scorecard, Hardening, Backups & Pair Locks", async ({ page }) => {
+  test("System tab Phase 4 panels: Readiness Scorecard, Hardening, Backups & Pair Locks", async ({ page }) => {
     await page.goto(BASE_URL);
     await page.locator("#token-input").fill(ADMIN_TOKEN);
     await page.locator("#btn-connect").click();

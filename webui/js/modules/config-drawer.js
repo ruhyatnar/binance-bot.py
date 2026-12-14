@@ -2,6 +2,34 @@ import { apiFetch } from "./api.js?v=13";
 import { showBanner, showToast } from "./modals.js?v=13";
 import { dom, state } from "./state.js?v=13";
 
+const CONFIG_SCHEMA_HINTS = {
+  "strategy.symbol_overrides": 'JSON object by symbol, e.g. {"BTCUSDT": {"gain_threshold_pct": 1.5}}',
+  "risk.grid_tp_steps": 'JSON array of TP legs, e.g. [{"trigger_pct": 1.2, "sell_pct": 50}]',
+};
+
+const RESTART_REQUIRED_KEYS = new Set([
+  "exchange.testnet",
+  "exchange.symbols",
+  "risk.paper_trading",
+  "risk.local_paper_broker_on_testnet",
+  "risk.shadow_db_path",
+  "risk.shadow_initial_usdt",
+  "risk.shadow_maker_fee_pct",
+  "risk.shadow_taker_fee_pct",
+  "risk.shadow_latency_ms",
+  "risk.paper_starting_balance_usdt",
+  "risk.paper_maker_fee_pct",
+  "risk.paper_taker_fee_pct",
+  "risk.paper_slippage_bps",
+  "risk.paper_latency_ms",
+  "database.path",
+  "server.host",
+  "server.port",
+  "server.enable_webui",
+  "server.ws_push_interval_seconds",
+  "notifications.cooldown_seconds",
+]);
+
 const CONFIG_ENUMS = {
   sizing_mode: [
     "fixed",
@@ -254,7 +282,10 @@ function readFieldValue(field) {
   }
   if (typ === "json") {
     const raw = field.value.trim();
-    return raw ? JSON.parse(raw) : {};
+    if (!raw) {
+      return field.dataset.jsonKind === "array" || field.dataset.key === "grid_tp_steps" ? [] : {};
+    }
+    return JSON.parse(raw);
   }
   return field.value;
 }
@@ -365,6 +396,13 @@ export function renderConfigFields(cfg) {
       title.className = "config-field-label";
       title.textContent = labelText;
       title.title = it.section + "." + it.key;
+      if (RESTART_REQUIRED_KEYS.has(it.section + "." + it.key) || it.key.startsWith("paper_")) {
+        const tag = document.createElement("span");
+        tag.className = "cfg-restart-tag";
+        tag.textContent = "Restart";
+        tag.title = "Changing this setting requires a bot restart";
+        title.appendChild(tag);
+      }
       wrap.appendChild(title);
 
       const enumOptions = CONFIG_ENUMS[it.key];
@@ -411,7 +449,10 @@ export function renderConfigFields(cfg) {
           area.dataset.section = it.section;
           area.dataset.key = it.key;
           area.dataset.type = "json";
+          area.dataset.jsonKind = Array.isArray(it.val) ? "array" : "object";
           area.rows = 3;
+          const hint = CONFIG_SCHEMA_HINTS[it.section + "." + it.key];
+          if (hint) area.placeholder = hint;
           area.value = JSON.stringify(it.val, null, 2);
           control = area;
         } else if (typeof it.val === "number") {
@@ -428,6 +469,13 @@ export function renderConfigFields(cfg) {
       control.addEventListener("input", updateDirtyState);
       control.addEventListener("change", updateDirtyState);
       wrap.appendChild(control);
+      const schemaHint = CONFIG_SCHEMA_HINTS[it.section + "." + it.key];
+      if (schemaHint) {
+        const hintEl = document.createElement("span");
+        hintEl.className = "cfg-field-hint";
+        hintEl.textContent = schemaHint;
+        wrap.appendChild(hintEl);
+      }
       dom.configFields.appendChild(wrap);
     }
   }
@@ -455,9 +503,20 @@ export function renderConfigFields(cfg) {
   applyFieldFilters();
 }
 
+function resetLiveSaveConfirm() {
+  const saveBtn = document.getElementById("btn-config-save");
+  if (!saveBtn) return;
+  clearTimeout(Number(saveBtn.dataset.liveTimer || 0));
+  delete saveBtn.dataset.liveTimer;
+  saveBtn.dataset.liveArmed = "0";
+  saveBtn.textContent = "Save Configuration";
+  saveBtn.classList.remove("is-confirming");
+}
+
 export function resetConfigDrawerState() {
   configLoadSeq += 1;
   lastLoadedConfig = null;
+  resetLiveSaveConfirm();
   if (dom.configFields) dom.configFields.textContent = "";
   if (dom.configStatus) dom.configStatus.textContent = "";
   if (dom.configSearch) dom.configSearch.value = "";
@@ -473,6 +532,7 @@ export function isConfigDrawerOpen() {
 
 export function closeConfigDrawer() {
   configLoadSeq += 1;
+  resetLiveSaveConfirm();
   if (dom.configModal) {
     dom.configModal.classList.add("hidden");
     dom.configModal.classList.remove("is-open");
@@ -530,7 +590,10 @@ export function syncConfigFromWs(serverConfig) {
     const typ = field.dataset.type;
     if (typ === "boolean") field.checked = Boolean(val);
     else if (typ === "csv_list") field.value = Array.isArray(val) ? val.join(", ") : String(val || "");
-    else if (typ === "json") field.value = JSON.stringify(val ?? {}, null, 2);
+    else if (typ === "json") {
+      const fallback = field.dataset.jsonKind === "array" || key === "grid_tp_steps" ? [] : {};
+      field.value = JSON.stringify(val ?? fallback, null, 2);
+    }
     else field.value = String(val ?? "");
   }
   updateDirtyState();
@@ -631,6 +694,7 @@ export function initConfigDrawer(onUnauthorized, closeSetupFn) {
         }
       }
 
+      const saveBtn = document.getElementById("btn-config-save");
       const enablesLiveTrading =
         effRisk.paper_trading === false && effRisk.armed_for_live_orders === true;
       const changesLiveSwitch =
@@ -640,17 +704,26 @@ export function initConfigDrawer(onUnauthorized, closeSetupFn) {
         (patch.exchange && patch.exchange.testnet === false) ||
         (patch.risk && patch.risk.enforce_readiness_arming_gate === false);
       const needsLiveConfirm = (enablesLiveTrading && changesLiveSwitch) || loosensLiveGuard;
-      if (
-        needsLiveConfirm &&
-        !window.confirm("This enables live orders or disables live safety guards. Continue only if this is intentional.")
-      ) {
+      if (needsLiveConfirm && saveBtn && saveBtn.dataset.liveArmed !== "1") {
+        saveBtn.dataset.liveArmed = "1";
+        saveBtn.textContent = "Confirm Live Save?";
+        saveBtn.classList.add("is-confirming");
+        if (dom.configStatus) {
+          dom.configStatus.textContent =
+            "Click Save again within 6s to confirm live orders / safety guard changes.";
+        }
+        clearTimeout(Number(saveBtn.dataset.liveTimer || 0));
+        const tId = setTimeout(() => {
+          resetLiveSaveConfirm();
+        }, 6000);
+        saveBtn.dataset.liveTimer = String(tId);
         return;
       }
+      resetLiveSaveConfirm();
       if (needsLiveConfirm) {
         patch.confirm_live_trading = true;
       }
 
-      const saveBtn = document.getElementById("btn-config-save");
       if (saveBtn) saveBtn.disabled = true;
       if (dom.configStatus) dom.configStatus.textContent = "Saving...";
 

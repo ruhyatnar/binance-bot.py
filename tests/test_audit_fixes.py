@@ -64,7 +64,7 @@ def test_ws_origin_requires_host_and_1009_releases_slot(tmp_path):
     from core.state import SystemState
     from server.app import create_app
 
-    cfg = load_config("config/config.yaml")
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.bot_admin_token = "test-secret-token"
     cfg.server.max_ws_clients = 1
     cfg.server.ws_push_interval_seconds = 5.0
@@ -156,7 +156,7 @@ def test_executor_ws_multifill_commissions_and_sync_audit_preserved(tmp_path):
     from core.risk_manager import RiskManager
     from core.state import SystemState
 
-    cfg = load_config("config/config.yaml")
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.risk = RiskConfig(**{**cfg.risk.__dict__, "entry_order_type": "MARKET"})
     db = DatabaseManager(str(tmp_path / "exec.db"))
     try:
@@ -280,7 +280,7 @@ def test_risk_cusum_zero_ws_closed_failover_htf_cow_and_telegram_panic():
     assert engine.get_order("BTCUSDT", order_id=1)["status"] == "FILLED"
     engine._loop.run.assert_not_called()
 
-    cfg = load_config("config/config.yaml")
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.strategy.kline_interval = "1m"
     cfg.strategy.mtf_kline_interval = "15m"
     htf_cache: dict[str, list[Decimal]] = {}

@@ -15,10 +15,10 @@ from server.app import create_app
 
 
 def _make_test_app(tmp_path: Path):
-    cfg = load_config("config/config.yaml")
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.bot_admin_token = "test-secret-token"
     cfg.database.path = str(tmp_path / "test.db")
-    cfg.strategy.symbols = ["BTCUSDT"]
+    cfg.exchange.symbols = ["BTCUSDT"]
 
     db = Database(cfg.database.path)
 
@@ -195,7 +195,7 @@ def test_webui_control_endpoints(tmp_path: Path, monkeypatch):
 
 
 def test_runtime_patch_session_windows_and_symbol_overrides():
-    cfg = load_config("config/config.yaml")
+    cfg = load_config("config/config.example.yaml", env_path=None)
     updated = validate_and_apply_runtime_patch(
         cfg,
         {
@@ -249,7 +249,7 @@ def test_test_notification_with_real_notifier_manager(tmp_path: Path):
 
 
 def test_audit_orders_when_db_is_none(tmp_path: Path):
-    cfg = load_config("config/config.yaml")
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.bot_admin_token = "test-secret-token"
     app = create_app(config=cfg, state=BotState(), db=None, executor=None)
     headers = {"Authorization": "Bearer test-secret-token"}
@@ -261,9 +261,9 @@ def test_audit_orders_when_db_is_none(tmp_path: Path):
 
 
 def test_backtest_run_rest_client_fallback_and_trades(tmp_path: Path):
-    cfg = load_config("config/config.yaml")
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.bot_admin_token = "test-secret-token"
-    cfg.strategy.symbols = ["BTCUSDT"]
+    cfg.exchange.symbols = ["BTCUSDT"]
 
     fallback_rest = MagicMock()
     fallback_rest.get_klines = MagicMock(
@@ -289,7 +289,7 @@ def test_backtest_run_rest_client_fallback_and_trades(tmp_path: Path):
 
 
 def test_favicon_and_logs_endpoints(tmp_path: Path):
-    cfg = load_config("config/config.yaml")
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.bot_admin_token = "test-secret-token"
     state = BotState()
     state.add_log("INFO", "hello info")
@@ -319,7 +319,7 @@ def test_favicon_and_logs_endpoints(tmp_path: Path):
 def test_system_doctor_passes_skip_port_and_config(tmp_path: Path, monkeypatch):
     import subprocess
 
-    cfg = load_config("config/config.yaml")
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.bot_admin_token = "test-secret-token"
     cfg_file = tmp_path / "config.yaml"
     cfg_file.write_text("exchange:\n  testnet: true\n", encoding="utf-8")
@@ -344,7 +344,7 @@ def test_system_doctor_passes_skip_port_and_config(tmp_path: Path, monkeypatch):
 
 
 def test_screener_refresh_cooldown_and_status_config_payload(tmp_path: Path):
-    cfg = load_config("config/config.yaml")
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.bot_admin_token = "test-secret-token"
     state = BotState()
     state.set_screener_snapshot({"enabled": True, "mode": "DYNAMIC", "active_symbols": ["ETHUSDT"]})
@@ -389,7 +389,7 @@ def test_screener_refresh_cooldown_and_status_config_payload(tmp_path: Path):
 def test_status_endpoint_exposes_active_circuit_breakers(tmp_path: Path):
     from core.risk_manager import RiskManager
 
-    cfg = load_config("config/config.yaml")
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.bot_admin_token = "test-secret-token"
     cfg.risk.daily_max_loss_usdt = 1.0
     state = BotState()

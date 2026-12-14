@@ -64,6 +64,9 @@ export function openStopsModal(pos) {
     tpInput.value = pos.take_profit_price != null ? String(pos.take_profit_price) : "";
   }
   if (errEl) errEl.textContent = "";
+  if (!modal.contains(document.activeElement) && document.activeElement instanceof HTMLElement) {
+    modal._returnFocusEl = document.activeElement;
+  }
   if (backdrop) backdrop.classList.remove("hidden");
   modal.classList.remove("hidden");
   if (slInput) slInput.focus();
@@ -121,16 +124,24 @@ export function initStopsModal(onUnauthorized) {
           }
         );
         const stopsEl = document.getElementById("stops-modal");
-        if (!stopsEl || stopsEl.classList.contains("hidden")) return;
-        closeStopsModal();
+        if (stopsEl && !stopsEl.classList.contains("hidden")) {
+          closeStopsModal();
+        }
         showBanner("Updated SL/TP for position #" + posId + ".", "success");
         showToast("Updated SL/TP for #" + posId, "success");
       } catch (err) {
         if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
           closeStopsModal();
           onUnauthorized();
-        } else if (errEl) {
-          errEl.textContent = err.message;
+        } else {
+          const stopsEl = document.getElementById("stops-modal");
+          const isOpen = stopsEl && !stopsEl.classList.contains("hidden");
+          if (isOpen && errEl) {
+            errEl.textContent = err.message;
+          } else {
+            showBanner("Failed to update SL/TP for #" + posId + ": " + err.message, "error");
+            showToast("Failed to update SL/TP for #" + posId + ": " + err.message, "error");
+          }
         }
       } finally {
         if (saveBtn) saveBtn.disabled = false;

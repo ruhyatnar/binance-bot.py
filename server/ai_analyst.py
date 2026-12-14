@@ -10,7 +10,22 @@ from typing import Any
 
 MAX_OUTPUT_CHARS = 8000
 TIMEOUT_SECONDS = 120.0
-_TRADE_FIELDS = ("symbol", "entry_price", "exit_price", "pnl", "net_pnl", "exit_reason", "closed_at")
+_TRADE_FIELDS = (
+    "symbol",
+    "entry_price",
+    "exit_price",
+    "quantity",
+    "realized_pnl",
+    "fee_usdt",
+    "pnl",
+    "net_pnl",
+    "status",
+    "exit_reason",
+    "opened_at",
+    "closed_at",
+    "strategy_id",
+    "regime_tag",
+)
 
 
 def agy_available() -> bool:

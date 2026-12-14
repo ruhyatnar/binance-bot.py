@@ -381,7 +381,7 @@ def run_walk_forward_optimization(
     trial_sharpes: list[float] = []
     is_scores: list[float] = []
     oos_scores: list[float] = []
-    last_grid_positive_count = 0
+    fold_plateau_scores: list[float] = []
 
     for k in range(folds):
         is_start = k * step
@@ -438,7 +438,7 @@ def run_walk_forward_optimization(
                 best_is_pnl = float(res_is["net_pnl"])
                 best_is_trades = int(res_is["total_trades"])
 
-        last_grid_positive_count = positive_in_fold
+        fold_plateau_scores.append((positive_in_fold / len(combos)) * 100.0)
 
         warm_start = max(0, oos_start - max(0, int(warmup_bars)))
         oos_slice = candles[warm_start:oos_end]
@@ -569,5 +569,5 @@ def run_walk_forward_optimization(
         "stitched_equity_curve": stitched_curve,
         "dsr": dsr,
         "monte_carlo": mc,
-        "plateau_score_pct": round((last_grid_positive_count / len(combos)) * 100.0, 2),
+        "plateau_score_pct": round(sum(fold_plateau_scores) / len(fold_plateau_scores), 2) if fold_plateau_scores else 0.0,
     }

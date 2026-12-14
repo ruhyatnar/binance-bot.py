@@ -66,6 +66,22 @@ def _normalize_candle_row(item: Any, iv_ms: int) -> tuple[int, int, str, str, st
     return None
 
 
+def _parse_retry_after(resp_or_exc: Any) -> Optional[float]:
+    headers = getattr(resp_or_exc, "headers", None)
+    if headers is None:
+        resp = getattr(resp_or_exc, "response", None)
+        headers = getattr(resp, "headers", None) if resp is not None else None
+    if headers is None:
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return None
+
+
 def _default_kline_batch_fetcher(
     symbol: str,
     interval: str,
@@ -74,22 +90,54 @@ def _default_kline_batch_fetcher(
     *,
     testnet: bool = False,
     client: httpx.Client | None = None,
+    max_retries: int = 3,
 ) -> list[Any]:
     base = "https://testnet.binance.vision" if testnet else "https://api.binance.com"
     url = (
         f"{base}/api/v3/klines?symbol={symbol.upper()}"
         f"&interval={interval}&startTime={int(start_ms)}&endTime={int(end_ms)}&limit=1000"
     )
+    attempts = max(1, int(max_retries))
+
+    def _run_with(active_client: httpx.Client) -> list[Any]:
+        for attempt in range(attempts):
+            try:
+                resp = active_client.get(url)
+                status_code = getattr(resp, "status_code", None)
+                if isinstance(status_code, int) and (status_code == 429 or 500 <= status_code < 600):
+                    if attempt < attempts - 1:
+                        retry_after = _parse_retry_after(resp) if status_code == 429 else None
+                        delay = min(
+                            60.0,
+                            retry_after if retry_after is not None else (0.5 * (2 ** attempt)),
+                        )
+                        time.sleep(delay)
+                        continue
+                resp.raise_for_status()
+                payload = _json_loads(resp.content)
+                return list(payload) if isinstance(payload, list) else []
+            except httpx.HTTPStatusError as exc:
+                sc = getattr(exc.response, "status_code", None)
+                if attempt < attempts - 1 and (sc == 429 or (isinstance(sc, int) and 500 <= sc < 600)):
+                    retry_after = _parse_retry_after(exc) if sc == 429 else None
+                    delay = min(
+                        60.0,
+                        retry_after if retry_after is not None else (0.5 * (2 ** attempt)),
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+            except (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError):
+                if attempt < attempts - 1:
+                    time.sleep(0.5 * (2 ** attempt))
+                    continue
+                raise
+        return []
+
     if client is not None:
-        resp = client.get(url)
-        resp.raise_for_status()
-        payload = _json_loads(resp.content)
-    else:
-        with httpx.Client(timeout=15.0) as owned_client:
-            resp = owned_client.get(url)
-            resp.raise_for_status()
-            payload = _json_loads(resp.content)
-    return list(payload) if isinstance(payload, list) else []
+        return _run_with(client)
+    with httpx.Client(timeout=15.0) as owned_client:
+        return _run_with(owned_client)
 
 
 def fetch_public_klines(
@@ -332,17 +380,33 @@ class HistoricalKlineStore:
             else (resolved_end - max(1, int(days)) * 86_400_000)
         )
 
-        cov = self.get_coverage(sym, iv)
+        with self._lock:
+            ot_rows = self._conn.execute(
+                """
+                SELECT open_time FROM klines
+                WHERE symbol = ? AND interval = ? AND open_time >= ? AND open_time <= ?
+                ORDER BY open_time ASC
+                """,
+                (sym, iv, resolved_start, resolved_end),
+            ).fetchall()
+
+        existing_ots = [int(r["open_time"]) for r in ot_rows]
         ranges: list[tuple[int, int]] = []
-        if cov["count"] == 0 or cov["min_open_time"] is None or cov["max_open_time"] is None:
+        if not existing_ots:
             ranges.append((resolved_start, resolved_end))
         else:
-            min_ot = int(cov["min_open_time"])
-            max_ot = int(cov["max_open_time"])
-            if resolved_start + iv_ms < min_ot:
-                ranges.append((resolved_start, min_ot - 1))
-            if max_ot + iv_ms < resolved_end:
-                ranges.append((max_ot + 1, resolved_end))
+            first_ot = existing_ots[0]
+            if resolved_start + iv_ms <= first_ot:
+                ranges.append((resolved_start, first_ot - 1))
+            for prev_ot, cur_ot in zip(existing_ots, existing_ots[1:]):
+                if cur_ot - prev_ot > iv_ms:
+                    gap_start = prev_ot + iv_ms
+                    gap_end = cur_ot - 1
+                    if gap_start < gap_end:
+                        ranges.append((gap_start, gap_end))
+            last_ot = existing_ots[-1]
+            if last_ot + iv_ms <= resolved_end:
+                ranges.append((last_ot + 1, resolved_end))
 
         fetched = 0
         stored = 0

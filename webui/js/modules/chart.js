@@ -46,20 +46,78 @@ function computeEmaSeries(candles, period) {
 }
 
 function computeLocalRsi14(candles) {
-  if (!Array.isArray(candles) || candles.length < 15) return null;
-  let gains = 0;
-  let losses = 0;
-  const start = candles.length - 14;
-  for (let i = start; i < candles.length; i++) {
+  const period = 14;
+  if (!Array.isArray(candles) || candles.length < period + 1) return null;
+  let gainSum = 0;
+  let lossSum = 0;
+  for (let i = 1; i <= period; i++) {
     const diff = candles[i].close - candles[i - 1].close;
-    if (diff >= 0) gains += diff;
-    else losses += Math.abs(diff);
+    if (diff >= 0) gainSum += diff;
+    else lossSum += -diff;
   }
-  const avgGain = gains / 14;
-  const avgLoss = losses / 14;
+  let avgGain = gainSum / period;
+  let avgLoss = lossSum / period;
+  for (let i = period + 1; i < candles.length; i++) {
+    const diff = candles[i].close - candles[i - 1].close;
+    const gain = diff > 0 ? diff : 0;
+    const loss = diff < 0 ? -diff : 0;
+    avgGain = (avgGain * (period - 1) + gain) / period;
+    avgLoss = (avgLoss * (period - 1) + loss) / period;
+  }
   if (avgLoss === 0) return avgGain > 0 ? 100 : 50;
   const rs = avgGain / avgLoss;
   return 100 - 100 / (1 + rs);
+}
+
+function computeLocalAdx14(candles) {
+  const period = 14;
+  if (!Array.isArray(candles) || candles.length < period * 2 + 1) return null;
+  const trs = [];
+  const plusDms = [];
+  const minusDms = [];
+  for (let i = 1; i < candles.length; i++) {
+    const cur = candles[i];
+    const prev = candles[i - 1];
+    const upMove = cur.high - prev.high;
+    const downMove = prev.low - cur.low;
+    plusDms.push(upMove > downMove && upMove > 0 ? upMove : 0);
+    minusDms.push(downMove > upMove && downMove > 0 ? downMove : 0);
+    trs.push(Math.max(cur.high - cur.low, Math.abs(cur.high - prev.close), Math.abs(cur.low - prev.close)));
+  }
+  let smTr = 0;
+  let smPlus = 0;
+  let smMinus = 0;
+  for (let i = 0; i < period; i++) {
+    smTr += trs[i];
+    smPlus += plusDms[i];
+    smMinus += minusDms[i];
+  }
+  const dxList = [];
+  const pushDx = () => {
+    if (smTr <= 0) {
+      dxList.push(0);
+      return;
+    }
+    const pdi = (100 * smPlus) / smTr;
+    const mdi = (100 * smMinus) / smTr;
+    const denom = pdi + mdi;
+    dxList.push(denom > 0 ? (100 * Math.abs(pdi - mdi)) / denom : 0);
+  };
+  pushDx();
+  for (let i = period; i < trs.length; i++) {
+    smTr = smTr - smTr / period + trs[i];
+    smPlus = smPlus - smPlus / period + plusDms[i];
+    smMinus = smMinus - smMinus / period + minusDms[i];
+    pushDx();
+  }
+  if (dxList.length < period) return null;
+  let adx = 0;
+  for (let i = 0; i < period; i++) adx += dxList[i];
+  adx /= period;
+  for (let i = period; i < dxList.length; i++) {
+    adx = (adx * (period - 1) + dxList[i]) / period;
+  }
+  return Number.isFinite(adx) ? adx : null;
 }
 
 function computeLocalAtrPct(candles) {
@@ -131,6 +189,26 @@ function renderSeriesDataFromHistory(candles) {
   if (state.emaSlowSeries) {
     state.emaSlowSeries.setData(computeEmaSeries(candles, 21));
   }
+}
+
+export function clearChartSeries() {
+  state.lastCandleTime = null;
+  state.lastCandleBar = null;
+  state.candleHistory = [];
+  state.candleLoadedSymbol = "";
+  state.candleLoadingSymbol = "";
+  if (state.candleSeries) {
+    try {
+      state.candleSeries.setData([]);
+      if (state.volumeSeries) state.volumeSeries.setData([]);
+      if (state.emaFastSeries) state.emaFastSeries.setData([]);
+      if (state.emaSlowSeries) state.emaSlowSeries.setData([]);
+    } catch {
+      // ignore transient clear errors
+    }
+  }
+  syncPositionPriceLines([], state.selectedSymbol);
+  syncTradeMarkers([], state.selectedSymbol);
 }
 
 export function syncPositionPriceLines(positions, symbol) {
@@ -280,8 +358,22 @@ export function updateChartIndicatorStrip() {
   const volEl = document.getElementById("ind-vol-ratio");
   const spdEl = document.getElementById("ind-spread-bps");
 
-  const adx = scRow && toFiniteOrNull(scRow.adx) !== null ? toFiniteOrNull(scRow.adx) : toFiniteOrNull(diag && diag.adx);
-  if (adxEl) adxEl.textContent = adx !== null ? adx.toFixed(1) : "--";
+  let adx = scRow && toFiniteOrNull(scRow.adx) !== null ? toFiniteOrNull(scRow.adx) : toFiniteOrNull(diag && diag.adx);
+  if (adx === null) {
+    adx = computeLocalAdx14(candles);
+  }
+  if (adxEl) {
+    if (adx !== null) {
+      adxEl.textContent = adx.toFixed(1);
+      adxEl.title = "";
+    } else if (snap && snap.screener && snap.screener.enabled === false) {
+      adxEl.textContent = "Screener off";
+      adxEl.title = "Pair screener is disabled; waiting for 29+ candles for local ADX";
+    } else {
+      adxEl.textContent = "--";
+      adxEl.title = "";
+    }
+  }
 
   let rsi = scRow && toFiniteOrNull(scRow.rsi) !== null ? toFiniteOrNull(scRow.rsi) : toFiniteOrNull(diag && diag.rsi);
   if (rsi === null) {
@@ -341,15 +433,20 @@ function bindChartToolbarControls(onUnauthorized = null) {
         return;
       }
       if ((state.chartViewInterval || state.klineInterval) === tf) return;
+      const prevTf = state.chartViewInterval;
+      const prevFitKey = state.chartFittedKey;
       btn.disabled = true;
       try {
-        state.chartViewInterval = tf;
-        state.chartFittedKey = "";
-        updateChartIndicatorStrip();
-        showToast(`Viewing ${tf} chart`, "info");
-        await loadHistoricalCandles(state.selectedSymbol, onUnauthorized, tf);
-      } catch (err) {
-        showBanner("Timeframe view change failed: " + err.message, "error");
+        const ok = await loadHistoricalCandles(state.selectedSymbol, onUnauthorized, tf);
+        if (ok) {
+          state.chartViewInterval = tf;
+          updateChartIndicatorStrip();
+          showToast(`Viewing ${tf} chart`, "info");
+        } else {
+          state.chartViewInterval = prevTf;
+          state.chartFittedKey = prevFitKey;
+          updateChartIndicatorStrip();
+        }
       } finally {
         btn.disabled = false;
       }
@@ -533,10 +630,12 @@ export function initChart(onUnauthorized = null) {
 export async function loadHistoricalCandles(symbol, onUnauthorized, overrideInterval = null) {
   const effectiveTf = overrideInterval || state.chartViewInterval || state.klineInterval || "";
   const tfTag = effectiveTf ? ` (${effectiveTf})` : "";
-  if (dom.chartTitle) dom.chartTitle.textContent = symbol + " Candlestick Chart" + tfTag;
+  if (!overrideInterval && dom.chartTitle) {
+    dom.chartTitle.textContent = symbol + " Candlestick Chart" + tfTag;
+  }
   if (!state.token) {
     if (dom.chartMeta) dom.chartMeta.textContent = "Connect to load candles";
-    return;
+    return false;
   }
 
   if (state.candleAbortController) {
@@ -550,6 +649,7 @@ export async function loadHistoricalCandles(symbol, onUnauthorized, overrideInte
   state.candleAbortController = ac;
 
   const reqId = ++state.candleRequestSeq;
+  state.candleLoadingSymbol = symbol;
   if (dom.chartMeta) dom.chartMeta.textContent = "Loading candles...";
 
   try {
@@ -559,8 +659,9 @@ export async function loadHistoricalCandles(symbol, onUnauthorized, overrideInte
       "/api/v1/candles/" + encodeURIComponent(symbol) + querySuffix,
       ac ? { signal: ac.signal } : undefined
     );
-    if (reqId !== state.candleRequestSeq) return;
+    if (reqId !== state.candleRequestSeq) return false;
 
+    if (dom.chartTitle) dom.chartTitle.textContent = symbol + " Candlestick Chart" + tfTag;
     const rawList = Array.isArray(payload && payload.candles) ? payload.candles : [];
     const dedupMap = new Map();
     for (let i = 0; i < rawList.length; i++) {
@@ -573,6 +674,7 @@ export async function loadHistoricalCandles(symbol, onUnauthorized, overrideInte
     state.candleHistory = candles;
     state.lastCandleTime = latest ? latest.time : null;
     state.lastCandleBar = latest ? Object.assign({}, latest) : null;
+    state.candleLoadedSymbol = symbol;
 
     if (state.candleSeries) {
       renderSeriesDataFromHistory(candles);
@@ -596,19 +698,26 @@ export async function loadHistoricalCandles(symbol, onUnauthorized, overrideInte
     } else if (dom.chartMeta) {
       dom.chartMeta.textContent = candles.length + " bars (chart offline)";
     }
+    return true;
   } catch (err) {
-    if (err && err.name === "AbortError") return;
-    if (reqId !== state.candleRequestSeq) return;
+    if (err && err.name === "AbortError") return false;
+    if (reqId !== state.candleRequestSeq) return false;
     if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
       onUnauthorized();
     } else if (dom.chartMeta) {
       dom.chartMeta.textContent = "Candle load failed: " + err.message;
+    }
+    return false;
+  } finally {
+    if (reqId === state.candleRequestSeq) {
+      state.candleLoadingSymbol = "";
     }
   }
 }
 
 export function updateLatestCandle(latestCandles) {
   if (!state.candleSeries || !latestCandles || typeof latestCandles !== "object") return;
+  if (state.candleLoadedSymbol !== state.selectedSymbol) return;
   if (state.chartViewInterval && state.klineInterval && state.chartViewInterval !== state.klineInterval) {
     return;
   }
@@ -664,6 +773,7 @@ export function updateLatestCandle(latestCandles) {
 
 export function updateLiveMidPriceCandle(depthBySymbol) {
   if (!state.candleSeries || !state.lastCandleBar || !depthBySymbol) return;
+  if (state.candleLoadedSymbol !== state.selectedSymbol) return;
   if (state.chartViewInterval && state.klineInterval && state.chartViewInterval !== state.klineInterval) {
     return;
   }

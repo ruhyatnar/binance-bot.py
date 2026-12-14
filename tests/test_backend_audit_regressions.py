@@ -492,7 +492,7 @@ def test_server_candles_setup_and_compare_audit_fixes(tmp_path: Path, monkeypatc
     from core.config import load_config
     from server.app import create_app
 
-    cfg = load_config("config/config.yaml")
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.bot_admin_token = "tok-" + ("x" * 32)
     cfg.binance_api_key = "your_binance_api_key_here"
     cfg.binance_api_secret = "your_binance_api_secret_here"

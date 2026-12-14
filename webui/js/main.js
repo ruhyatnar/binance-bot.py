@@ -15,9 +15,10 @@ import {
 } from "./modules/modals.js?v=13";
 import { initOrderbook } from "./modules/orderbook.js?v=13";
 import { flushNow, initVisibilityResume } from "./modules/render-scheduler.js?v=13";
-import { closeSetupModal, initSetupWizard } from "./modules/setup.js?v=13";
+import { closeSetupModal, initSetupWizard, isSetupRestarting } from "./modules/setup.js?v=13";
 import { dom, state } from "./modules/state.js?v=13";
 import { initSystemDiagnostics, refreshSystemOps } from "./modules/system.js?v=13";
+import * as tablesMod from "./modules/tables.js?v=13";
 import {
   exportTradesCsv,
   loadAuditOrders,
@@ -76,9 +77,30 @@ function initAlertsButton() {
   });
 }
 
+const mobileNavMql =
+  typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 1024px)") : null;
+
+function syncMobileNavA11y() {
+  if (!dom.navRail) return;
+  const isMobile = mobileNavMql ? mobileNavMql.matches : window.innerWidth <= 1024;
+  const isOpen = dom.navRail.classList.contains("is-open");
+  const hideFromA11y = isMobile && !isOpen;
+  dom.navRail.inert = hideFromA11y;
+  dom.navRail.setAttribute("aria-hidden", hideFromA11y ? "true" : "false");
+  if (dom.btnMobileNav) {
+    dom.btnMobileNav.setAttribute("aria-expanded", String(isMobile && isOpen));
+  }
+}
+
 function closeMobileNav() {
+  const hadFocusInside =
+    dom.navRail && document.activeElement && dom.navRail.contains(document.activeElement);
   if (dom.navRail) dom.navRail.classList.remove("is-open");
   if (dom.navRailBackdrop) dom.navRailBackdrop.classList.add("hidden");
+  syncMobileNavA11y();
+  if (hadFocusInside && dom.btnMobileNav && typeof dom.btnMobileNav.focus === "function") {
+    dom.btnMobileNav.focus();
+  }
 }
 
 function activateTab(tabName) {
@@ -93,6 +115,9 @@ function activateTab(tabName) {
 
   if (tabName === "terminal") {
     flushNow("meta", "balances", "orderbook", "chart", "positions", "orders", "diagnostics", "screener", "riskGuards", "bento", "logs");
+    if (typeof tablesMod.scrollLogsToBottomIfPinned === "function") {
+      tablesMod.scrollLogsToBottomIfPinned();
+    }
     if (typeof state.scheduleChartResize === "function") {
       state.scheduleChartResize();
     }
@@ -111,6 +136,9 @@ function activateTab(tabName) {
     syncBacktestSymbols();
   } else if (tabName === "system") {
     flushNow("logs", "resources");
+    if (typeof tablesMod.scrollLogsToBottomIfPinned === "function") {
+      tablesMod.scrollLogsToBottomIfPinned();
+    }
     refreshSystemOps(handleUnauthorized);
   }
 }
@@ -130,10 +158,21 @@ function initTabs() {
       const opening = !dom.navRail.classList.contains("is-open");
       dom.navRail.classList.toggle("is-open", opening);
       if (dom.navRailBackdrop) dom.navRailBackdrop.classList.toggle("hidden", !opening);
+      syncMobileNavA11y();
+      if (opening) {
+        const firstBtn = dom.navRail.querySelector(".tab-btn:not([disabled])");
+        if (firstBtn && typeof firstBtn.focus === "function") firstBtn.focus();
+      }
     });
   }
   if (dom.navRailBackdrop) {
     dom.navRailBackdrop.addEventListener("click", closeMobileNav);
+  }
+  syncMobileNavA11y();
+  if (mobileNavMql && typeof mobileNavMql.addEventListener === "function") {
+    mobileNavMql.addEventListener("change", syncMobileNavA11y);
+  } else {
+    window.addEventListener("resize", syncMobileNavA11y);
   }
 }
 
@@ -409,6 +448,10 @@ function bindTopbarAndActions() {
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
+      if (isSetupRestarting()) return;
+      if (dom.tokenHelpHint && !dom.tokenHelpHint.classList.contains("hidden")) {
+        dom.tokenHelpHint.classList.add("hidden");
+      }
       closeConfigDrawer();
       closeSetupModal();
       closeStopsModal();
@@ -432,8 +475,92 @@ function bindTopbarAndActions() {
   });
 }
 
+function getFocusableElements(container) {
+  if (!container) return [];
+  const selector =
+    'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.from(container.querySelectorAll(selector)).filter((el) => {
+    if (el.closest(".hidden")) return false;
+    return el.offsetParent !== null || el === document.activeElement;
+  });
+}
+
+function initModalFocusManagement() {
+  const modalIds = ["config-modal", "setup-modal", "stops-modal"];
+  const lastTriggerByModal = new Map();
+  const wasOpenByModal = new Map();
+
+  const syncModalState = (modal) => {
+    const isOpen = !modal.classList.contains("hidden");
+    const wasOpen = Boolean(wasOpenByModal.get(modal));
+    if (isOpen === wasOpen) return;
+    wasOpenByModal.set(modal, isOpen);
+
+    if (isOpen) {
+      const active = document.activeElement;
+      if (active && active instanceof HTMLElement && !modal.contains(active)) {
+        lastTriggerByModal.set(modal, active);
+      }
+      if (!modal.contains(document.activeElement)) {
+        const focusables = getFocusableElements(modal);
+        if (focusables.length > 0 && typeof focusables[0].focus === "function") {
+          focusables[0].focus();
+        }
+      }
+    } else {
+      const prev = lastTriggerByModal.get(modal) || modal._returnFocusEl;
+      lastTriggerByModal.delete(modal);
+      delete modal._returnFocusEl;
+      if (prev && prev.isConnected && typeof prev.focus === "function") {
+        prev.focus();
+      }
+    }
+  };
+
+  for (const id of modalIds) {
+    const modal = document.getElementById(id);
+    if (!modal) continue;
+    wasOpenByModal.set(modal, !modal.classList.contains("hidden"));
+    if (typeof MutationObserver === "function") {
+      const obs = new MutationObserver(() => syncModalState(modal));
+      obs.observe(modal, { attributes: true, attributeFilter: ["class"] });
+    }
+  }
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab") return;
+    const openModals = modalIds
+      .map((id) => document.getElementById(id))
+      .filter((el) => el && !el.classList.contains("hidden"));
+    if (openModals.length === 0) return;
+    const activeModal = openModals[openModals.length - 1];
+    const focusables = getFocusableElements(activeModal);
+    if (focusables.length === 0) return;
+
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (!activeModal.contains(document.activeElement)) {
+      event.preventDefault();
+      first.focus();
+      return;
+    }
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+}
+
 function init() {
   initVisibilityResume(() => {
+    if (state.activeTab === "terminal" || state.activeTab === "system") {
+      if (typeof tablesMod.scrollLogsToBottomIfPinned === "function") {
+        tablesMod.scrollLogsToBottomIfPinned();
+      }
+    }
     if (state.token) {
       loadHistoricalCandles(state.selectedSymbol, handleUnauthorized, state.chartViewInterval || undefined);
       maybeRefreshMetricsAndTrades(true, handleUnauthorized);
@@ -449,6 +576,7 @@ function init() {
   initBacktest(handleUnauthorized);
   initSystemDiagnostics(handleUnauthorized);
   initSetupWizard(bootstrapSession, handleUnauthorized);
+  initModalFocusManagement();
   initAlertsButton();
   bindTopbarAndActions();
 

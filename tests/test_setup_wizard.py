@@ -87,7 +87,7 @@ def test_ensure_admin_token_generates_when_missing_or_placeholder(tmp_path):
 
 def test_save_setup_config_atomic_updates_testnet_and_never_arms_live(tmp_path):
     cfg_path = tmp_path / "config.yaml"
-    cfg_path.write_text(Path("config/config.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    cfg_path.write_text(Path("config/config.example.yaml").read_text(encoding="utf-8"), encoding="utf-8")
     save_setup_config_atomic(
         cfg_path,
         testnet=False,

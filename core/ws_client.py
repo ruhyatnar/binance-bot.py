@@ -128,7 +128,7 @@ class SpeedExecutionEngine:
         self._user_stream_started_at: Optional[float] = None
         self._last_user_event_ts: Optional[float] = None
         self._last_heartbeat_ts: Optional[float] = None
-        self._lifecycle_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._metrics_lock = threading.Lock()
         self._latencies_ms: deque[float] = deque(maxlen=50)
         self._ws_orders_ok: int = 0
@@ -674,7 +674,14 @@ class SpeedExecutionEngine:
         if not callable(ping_fn):
             return False
         try:
-            loop.run(ping_fn(), 5)
+            self._acquire_ws_budget(weight=1, is_order=False, priority="normal")
+            resp = loop.run(ping_fn(), 5)
+            data = resp.data() if hasattr(resp, "data") and callable(resp.data) else resp
+            if hasattr(data, "model_dump") and callable(data.model_dump):
+                data = data.model_dump(by_alias=True, exclude_none=True)
+            self._observe_ws_rate_limits(data, resp)
+            if isinstance(data, dict) and "error" in data:
+                return False
             self._last_heartbeat_ts = time.monotonic()
             return True
         except Exception as exc:
@@ -710,12 +717,13 @@ class SpeedExecutionEngine:
 
     def rotate(self) -> None:
         logger.info("Proactively rotating BinanceWsClient stream (23h lifecycle)")
-        old_client, old_loop = self.client, self._loop
-        try:
-            self.start()
-        except Exception:
-            logger.exception("WebSocket stream rotation failed; retaining previous stream")
-            raise
+        with self._lifecycle_lock:
+            old_client, old_loop = self.client, self._loop
+            try:
+                self.start()
+            except Exception:
+                logger.exception("WebSocket stream rotation failed; retaining previous stream")
+                raise
         self._close(old_client, old_loop)
 
     @staticmethod

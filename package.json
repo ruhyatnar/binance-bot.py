@@ -8,7 +8,8 @@
     "test": "tests"
   },
   "scripts": {
-    "test": "./venv/bin/python -m pytest -q"
+    "test": "./venv/bin/python -m pytest -q",
+    "check:js": "node --check webui/js/theme-init.js && for f in webui/js/main.js webui/js/modules/*.js; do node --input-type=module --check < \"$f\" || exit 1; done"
   },
   "repository": {
     "type": "git",

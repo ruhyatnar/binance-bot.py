@@ -30,6 +30,7 @@ _POSITION_UPDATABLE_COLUMNS: frozenset[str] = frozenset(
         "quantity",
         "high_water_mark",
         "stop_loss_price",
+        "initial_stop_loss_price",
         "take_profit_price",
         "status",
         "realized_pnl",
@@ -224,6 +225,7 @@ class DatabaseManager:
                     "ALTER TABLE positions ADD COLUMN is_partial_leg INTEGER DEFAULT 0"
                 )
             for col_name, col_def in (
+                ("initial_stop_loss_price", "REAL"),
                 ("strategy_id", "TEXT DEFAULT 'volatility_v1'"),
                 ("regime_tag", "TEXT DEFAULT ''"),
                 ("entry_slippage_bps", "REAL"),
@@ -405,6 +407,21 @@ class DatabaseManager:
         """Return recent trade_audit rows ordered newest first."""
         return self.get_recent_trades(limit=limit)
 
+    def get_open_entry_audit_orders(self) -> list[dict[str, Any]]:
+        """Return active BUY LIMIT/LIMIT_MAKER audit orders ordered oldest first."""
+        with self._lock:
+            conn = self._require_conn()
+            cursor = conn.execute(
+                """
+                SELECT * FROM trade_audit
+                WHERE status IN ('NEW', 'PARTIALLY_FILLED')
+                  AND side = 'BUY'
+                  AND order_type IN ('LIMIT', 'LIMIT_MAKER')
+                ORDER BY id ASC
+                """
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
     def get_recent_bot_buys(self, symbol: str, since_iso: str) -> list[dict[str, Any]]:
         with self._lock:
             conn = self._require_conn()
@@ -474,21 +491,23 @@ class DatabaseManager:
         regime_tag: Optional[str] = None,
         entry_slippage_bps: Optional[float] = None,
         signal_to_fill_ms: Optional[float] = None,
+        initial_stop_loss_price: Optional[float] = None,
     ) -> int:
         opened_at = _utc_now_iso()
         init_qty = float(quantity) if initial_quantity is None else float(initial_quantity)
+        init_sl = float(stop_loss_price) if initial_stop_loss_price is None else float(initial_stop_loss_price)
         with self._lock:
             with self._write_tx() as conn:
                 cursor = conn.execute(
                     """
                     INSERT INTO positions (
                         symbol, entry_price, quantity, high_water_mark,
-                        stop_loss_price, take_profit_price, status,
+                        stop_loss_price, initial_stop_loss_price, take_profit_price, status,
                         realized_pnl, opened_at, closed_at, entry_fee_usdt,
                         trade_group_id, initial_quantity, executed_grid_steps_json, is_partial_leg,
                         strategy_id, regime_tag, entry_slippage_bps, signal_to_fill_ms
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         symbol.strip().upper(),
@@ -496,6 +515,7 @@ class DatabaseManager:
                         float(quantity),
                         float(high_water_mark),
                         float(stop_loss_price),
+                        init_sl,
                         float(take_profit_price),
                         status.strip().upper(),
                         0.0,
@@ -535,18 +555,22 @@ class DatabaseManager:
         take_profit_price: float,
         exit_slippage_bps: Optional[float] = None,
         strategy_id: Optional[str] = None,
+        clear_protective_order_id: bool = False,
     ) -> int:
         """Atomically reduce open position qty and append a closed partial leg row."""
         now_iso = _utc_now_iso()
         with self._lock:
             with self._write_tx() as conn:
-                conn.execute(
-                    """
+                update_sql = """
                     UPDATE positions
                     SET quantity = ?, entry_fee_usdt = ?, executed_grid_steps_json = ?,
                         trade_group_id = ?, high_water_mark = ?, stop_loss_price = ?
-                    WHERE id = ?
-                    """,
+                """
+                if clear_protective_order_id:
+                    update_sql += ", protective_order_id = NULL"
+                update_sql += " WHERE id = ?"
+                conn.execute(
+                    update_sql,
                     (
                         float(remaining_qty),
                         float(remaining_entry_fee_usdt),
@@ -679,19 +703,26 @@ class DatabaseManager:
         return self.get_recent_closed_positions(limit=limit)
 
     @staticmethod
-    def _parse_iso_ts(raw: Any, fallback: int) -> int:
-        if isinstance(raw, (int, float)):
-            val = float(raw)
-            return int(val / 1000) if val > 1e12 else int(val)
+    def _parse_iso_dt(raw: Any) -> Optional[datetime]:
         if isinstance(raw, str) and raw.strip():
             s = raw.strip().replace("Z", "+00:00")
             try:
                 dt = datetime.fromisoformat(s)
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc)
-                return int(dt.timestamp())
+                return dt.astimezone(timezone.utc)
             except ValueError:
-                pass
+                return None
+        return None
+
+    @staticmethod
+    def _parse_iso_ts(raw: Any, fallback: int) -> int:
+        if isinstance(raw, (int, float)):
+            val = float(raw)
+            return int(val / 1000) if val > 1e12 else int(val)
+        dt = DatabaseManager._parse_iso_dt(raw)
+        if dt is not None:
+            return int(dt.timestamp())
         return fallback
 
     def get_performance_metrics(self) -> dict[str, Any]:
@@ -874,7 +905,7 @@ class DatabaseManager:
             order_rows = conn.execute(
                 """
                 SELECT symbol, side, order_type, realized_slippage_bps, spread_bps,
-                       is_maker, fee_usdt, decision_ts_ms, submit_ts_ms, fill_ts_ms, strategy_id
+                       is_maker, fee_usdt, decision_ts_ms, submit_ts_ms, fill_ts_ms, strategy_id, timestamp
                 FROM trade_audit
                 WHERE status IN ('FILLED', 'PARTIALLY_FILLED') AND executed_qty > 0
                 ORDER BY id DESC
@@ -882,16 +913,51 @@ class DatabaseManager:
                 """,
                 (norm_limit,),
             ).fetchall()
-            pos_rows = conn.execute(
-                """
-                SELECT realized_pnl, fee_usdt
-                FROM positions
-                WHERE status != 'OPEN'
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (norm_limit,),
-            ).fetchall()
+            pos_rows: list[sqlite3.Row] = []
+            if order_rows:
+                parsed_order_dts = [
+                    dt for r in order_rows if (dt := self._parse_iso_dt(r["timestamp"])) is not None
+                ]
+                if parsed_order_dts:
+                    cutoff_dt = min(parsed_order_dts)
+                    sql_floor = (cutoff_dt - timedelta(days=1)).isoformat()
+                    raw_pos = conn.execute(
+                        """
+                        SELECT realized_pnl, fee_usdt, closed_at, opened_at
+                        FROM positions
+                        WHERE status != 'OPEN' AND (closed_at IS NULL OR closed_at >= ?)
+                        ORDER BY id DESC
+                        """,
+                        (sql_floor,),
+                    ).fetchall()
+                    for pr in raw_pos:
+                        eff_dt = self._parse_iso_dt(pr["closed_at"]) or self._parse_iso_dt(pr["opened_at"])
+                        if eff_dt is not None and eff_dt >= cutoff_dt:
+                            pos_rows.append(pr)
+                else:
+                    raw_timestamps = [str(r["timestamp"]) for r in order_rows if r["timestamp"]]
+                    if raw_timestamps:
+                        cutoff_str = min(raw_timestamps)
+                        pos_rows = conn.execute(
+                            """
+                            SELECT realized_pnl, fee_usdt, closed_at, opened_at
+                            FROM positions
+                            WHERE status != 'OPEN' AND COALESCE(closed_at, opened_at) >= ?
+                            ORDER BY id DESC
+                            """,
+                            (cutoff_str,),
+                        ).fetchall()
+                    else:
+                        pos_rows = conn.execute(
+                            """
+                            SELECT realized_pnl, fee_usdt
+                            FROM positions
+                            WHERE status != 'OPEN'
+                            ORDER BY id DESC
+                            LIMIT ?
+                            """,
+                            (norm_limit,),
+                        ).fetchall()
 
             slips = sorted(float(r["realized_slippage_bps"]) for r in order_rows if r["realized_slippage_bps"] is not None)
             spreads = [float(r["spread_bps"]) for r in order_rows if r["spread_bps"] is not None]
@@ -1086,14 +1152,21 @@ class DatabaseManager:
             "alerts": alerts,
         }
 
+    def _resolve_backup_dir(self, backup_dir: Optional[str | Path] = None) -> Path:
+        if backup_dir is not None:
+            return Path(backup_dir).resolve()
+        if self.db_path != ":memory:" and "shadow" in Path(self.db_path).stem.lower():
+            return Path("data/backups/shadow").resolve()
+        return Path("data/backups").resolve()
+
     def create_backup(
         self,
-        backup_dir: str | Path = "data/backups",
+        backup_dir: Optional[str | Path] = None,
         max_keep: int = 7,
         label: str = "",
     ) -> dict[str, Any]:
         """Create an atomic WAL-safe online SQLite backup via native sqlite3 backup()."""
-        root = Path(backup_dir).resolve()
+        root = self._resolve_backup_dir(backup_dir)
         root.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         safe_label = re.sub(r"[^a-zA-Z0-9_-]", "", str(label or ""))[:24]
@@ -1163,9 +1236,9 @@ class DatabaseManager:
             "pruned": pruned,
         }
 
-    def list_backups(self, backup_dir: str | Path = "data/backups") -> list[dict[str, Any]]:
+    def list_backups(self, backup_dir: Optional[str | Path] = None) -> list[dict[str, Any]]:
         """Return backup snapshots ordered newest first."""
-        root = Path(backup_dir).resolve()
+        root = self._resolve_backup_dir(backup_dir)
         if not root.is_dir():
             return []
         items = []

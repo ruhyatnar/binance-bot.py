@@ -61,6 +61,7 @@ class DepthCacheEngine:
         self.symbols = [s.upper() for s in symbols]
         self.testnet = testnet
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.RLock()
         self._client = None
         self._conn = None
         self._loop: Optional[LoopThread] = None
@@ -282,35 +283,36 @@ class DepthCacheEngine:
             logger.warning("Bad depth message for %s: %s", sym, exc)
 
     def start(self) -> None:
-        now = time.monotonic()
-        with self._lock:
-            self._ever_started = True
-            self._last_start_attempt_at = now
-        url = SPOT_WS_STREAMS_TESTNET_URL if self.testnet else SPOT_WS_STREAMS_PROD_URL
-        client = Spot(config_ws_streams=ConfigurationWebSocketStreams(stream_url=url))
-        # shortcut: SDK subscribes with stream_url="" but connects with url_path=None unless url_paths=[""] ("" alone is falsy at websocket.py:372); drop when fixed upstream
-        client.websocket_streams.url_paths = [""]
-        loop = LoopThread("depth")
-        try:
-            conn = loop.run(client.websocket_streams.create_connection(), 15)
-        except Exception:
-            loop.stop()
-            raise
-        with self._lock:
-            self._client = client
-            self._loop = loop
-            self._conn = conn
-            syms = list(self.symbols)
-        for sym in syms:
+        with self._lifecycle_lock:
+            now = time.monotonic()
+            with self._lock:
+                self._ever_started = True
+                self._last_start_attempt_at = now
+            url = SPOT_WS_STREAMS_TESTNET_URL if self.testnet else SPOT_WS_STREAMS_PROD_URL
+            client = Spot(config_ws_streams=ConfigurationWebSocketStreams(stream_url=url))
+            # shortcut: SDK subscribes with stream_url="" but connects with url_path=None unless url_paths=[""] ("" alone is falsy at websocket.py:372); drop when fixed upstream
+            client.websocket_streams.url_paths = [""]
+            loop = LoopThread("depth")
             try:
-                self._subscribe(sym)
-            except Exception as exc:
-                logger.warning("Failed to subscribe depth for %s: %s", sym, exc)
-        now = time.monotonic()
-        with self._lock:
-            self._started_at = now
-            self._symbol_started_at = {m: now for m in syms}
-        logger.info("Started DepthCacheEngine (%s) for %s", "testnet" if self.testnet else "prod", syms)
+                conn = loop.run(client.websocket_streams.create_connection(), 15)
+            except Exception:
+                loop.stop()
+                raise
+            with self._lock:
+                self._client = client
+                self._loop = loop
+                self._conn = conn
+                syms = list(self.symbols)
+            for sym in syms:
+                try:
+                    self._subscribe(sym)
+                except Exception as exc:
+                    logger.warning("Failed to subscribe depth for %s: %s", sym, exc)
+            now = time.monotonic()
+            with self._lock:
+                self._started_at = now
+                self._symbol_started_at = {m: now for m in syms}
+            logger.info("Started DepthCacheEngine (%s) for %s", "testnet" if self.testnet else "prod", syms)
 
     def update_symbols(self, desired_symbols: list[str]) -> tuple[list[str], list[str]]:
         desired: list[str] = []
@@ -321,104 +323,106 @@ class DepthCacheEngine:
                 seen.add(sym)
                 desired.append(sym)
 
-        with self._lock:
-            current_set = set(self.symbols)
-            desired_set = set(desired)
-            added = [s for s in desired if s not in current_set]
-            removed = [s for s in self.symbols if s not in desired_set]
-            conn = self._conn
-            loop = self._loop
+        with self._lifecycle_lock:
+            with self._lock:
+                current_set = set(self.symbols)
+                desired_set = set(desired)
+                added = [s for s in desired if s not in current_set]
+                removed = [s for s in self.symbols if s not in desired_set]
+                conn = self._conn
+                loop = self._loop
 
-        if not added and not removed:
-            return [], []
+            if not added and not removed:
+                return [], []
 
-        now = time.monotonic()
-        if conn is not None and loop is not None:
-            for sym in added:
-                try:
-                    self._subscribe(sym)
-                except Exception as exc:
-                    logger.warning("Failed to add market-data streams for %s: %s", sym, exc)
-            for sym in removed:
-                with self._lock:
-                    handle = self._handles.pop(sym, None)
-                    k_handles = [
-                        self._kline_handles.pop(k)
-                        for k in list(self._kline_handles.keys())
-                        if k[0] == sym
-                    ]
-                    agg_trade_handle = self._agg_trade_handles.pop(sym, None)
-                for stream_handle in [handle, *k_handles, agg_trade_handle]:
-                    if stream_handle is None:
-                        continue
+            now = time.monotonic()
+            if conn is not None and loop is not None:
+                for sym in added:
                     try:
-                        loop.run(stream_handle.unsubscribe(), 10)
+                        self._subscribe(sym)
                     except Exception as exc:
-                        logger.warning("Failed to unsubscribe a stream for %s: %s", sym, exc)
+                        logger.warning("Failed to add market-data streams for %s: %s", sym, exc)
+                for sym in removed:
+                    with self._lock:
+                        handle = self._handles.pop(sym, None)
+                        k_handles = [
+                            self._kline_handles.pop(k)
+                            for k in list(self._kline_handles.keys())
+                            if k[0] == sym
+                        ]
+                        agg_trade_handle = self._agg_trade_handles.pop(sym, None)
+                    for stream_handle in [handle, *k_handles, agg_trade_handle]:
+                        if stream_handle is None:
+                            continue
+                        try:
+                            loop.run(stream_handle.unsubscribe(), 10)
+                        except Exception as exc:
+                            logger.warning("Failed to unsubscribe a stream for %s: %s", sym, exc)
 
-        with self._lock:
-            for sym in added:
-                self._symbol_started_at[sym] = now
-            for sym in removed:
-                self._symbol_started_at.pop(sym, None)
-                self._last_update_ts.pop(sym, None)
-                self._last_exchange_time_ms.pop(sym, None)
-                self._last_received_time_ms.pop(sym, None)
-                self._last_update_id.pop(sym, None)
-                self._books.pop(sym, None)
-                self._versions.pop(sym, None)
-                self._symbol_recovery_attempts.pop(sym, None)
-                for k in [k for k in self._kline_handles if k[0] == sym]:
-                    self._kline_handles.pop(k, None)
-                for k in [k for k in self._last_kline_ts if k[0] == sym]:
-                    self._last_kline_ts.pop(k, None)
-            self.symbols = desired
+            with self._lock:
+                for sym in added:
+                    self._symbol_started_at[sym] = now
+                for sym in removed:
+                    self._symbol_started_at.pop(sym, None)
+                    self._last_update_ts.pop(sym, None)
+                    self._last_exchange_time_ms.pop(sym, None)
+                    self._last_received_time_ms.pop(sym, None)
+                    self._last_update_id.pop(sym, None)
+                    self._books.pop(sym, None)
+                    self._versions.pop(sym, None)
+                    self._symbol_recovery_attempts.pop(sym, None)
+                    for k in [k for k in self._kline_handles if k[0] == sym]:
+                        self._kline_handles.pop(k, None)
+                    for k in [k for k in self._last_kline_ts if k[0] == sym]:
+                        self._last_kline_ts.pop(k, None)
+                self.symbols = desired
 
-        logger.info(
-            "Updated DepthCacheEngine symbols: added=%s removed=%s total=%d",
-            added,
-            removed,
-            len(desired),
-        )
-        return added, removed
+            logger.info(
+                "Updated DepthCacheEngine symbols: added=%s removed=%s total=%d",
+                added,
+                removed,
+                len(desired),
+            )
+            return added, removed
 
     def update_kline_intervals(self, intervals: Optional[list[str]]) -> tuple[list[str], list[str]]:
         """Update multiplexed WS kline intervals cleanly at runtime."""
         desired = _normalize_kline_intervals(intervals)
-        with self._lock:
-            cur_set = set(self._kline_intervals)
-            des_set = set(desired)
-            added = [iv for iv in desired if iv not in cur_set]
-            removed = [iv for iv in self._kline_intervals if iv not in des_set]
-            conn = self._conn
-            loop = self._loop
-            syms = list(self.symbols)
+        with self._lifecycle_lock:
+            with self._lock:
+                cur_set = set(self._kline_intervals)
+                des_set = set(desired)
+                added = [iv for iv in desired if iv not in cur_set]
+                removed = [iv for iv in self._kline_intervals if iv not in des_set]
+                conn = self._conn
+                loop = self._loop
+                syms = list(self.symbols)
 
-        if not added and not removed:
-            return [], []
+            if not added and not removed:
+                return [], []
 
-        if conn is not None and loop is not None:
-            for sym in syms:
-                for iv in removed:
-                    with self._lock:
-                        kh = self._kline_handles.pop((sym, iv), None)
-                    if kh is not None:
+            if conn is not None and loop is not None:
+                for sym in syms:
+                    for iv in removed:
+                        with self._lock:
+                            kh = self._kline_handles.pop((sym, iv), None)
+                        if kh is not None:
+                            try:
+                                loop.run(kh.unsubscribe(), 10)
+                            except Exception as exc:
+                                logger.warning("Failed to unsubscribe kline %s@%s: %s", sym, iv, exc)
+                    for iv in added:
                         try:
-                            loop.run(kh.unsubscribe(), 10)
+                            self._subscribe_kline(sym, iv)
                         except Exception as exc:
-                            logger.warning("Failed to unsubscribe kline %s@%s: %s", sym, iv, exc)
-                for iv in added:
-                    try:
-                        self._subscribe_kline(sym, iv)
-                    except Exception as exc:
-                        logger.warning("Failed to subscribe kline %s@%s: %s", sym, iv, exc)
+                            logger.warning("Failed to subscribe kline %s@%s: %s", sym, iv, exc)
 
-        with self._lock:
-            self._kline_intervals = desired
-            for iv in removed:
-                for k in [k for k in self._last_kline_ts if k[1] == iv]:
-                    self._last_kline_ts.pop(k, None)
-        return added, removed
+            with self._lock:
+                self._kline_intervals = desired
+                for iv in removed:
+                    for k in [k for k in self._last_kline_ts if k[1] == iv]:
+                        self._last_kline_ts.pop(k, None)
+            return added, removed
 
     def is_kline_stream_healthy(
         self,
@@ -444,59 +448,60 @@ class DepthCacheEngine:
     def resubscribe_symbol(self, symbol: str) -> bool:
         """Attempt per-symbol WS stream recovery without restarting the full multiplexed socket."""
         sym = symbol.strip().upper()
-        with self._lock:
-            conn = self._conn
-            loop = self._loop
-            if conn is None or loop is None or sym not in self.symbols:
-                return False
-            old_handle = self._handles.pop(sym, None)
-            old_k_handles = [
-                self._kline_handles.pop(k)
-                for k in list(self._kline_handles.keys())
-                if k[0] == sym
-            ]
-            old_agg_trade_handle = self._agg_trade_handles.pop(sym, None)
-            intervals = list(self._kline_intervals)
-            self._symbol_recovery_attempts[sym] = self._symbol_recovery_attempts.get(sym, 0) + 1
+        with self._lifecycle_lock:
+            with self._lock:
+                conn = self._conn
+                loop = self._loop
+                if conn is None or loop is None or sym not in self.symbols:
+                    return False
+                old_handle = self._handles.pop(sym, None)
+                old_k_handles = [
+                    self._kline_handles.pop(k)
+                    for k in list(self._kline_handles.keys())
+                    if k[0] == sym
+                ]
+                old_agg_trade_handle = self._agg_trade_handles.pop(sym, None)
+                intervals = list(self._kline_intervals)
+                self._symbol_recovery_attempts[sym] = self._symbol_recovery_attempts.get(sym, 0) + 1
 
-        try:
-            if old_handle is not None:
-                try:
-                    loop.run(old_handle.unsubscribe(), 10)
-                except Exception as exc:
-                    logger.debug("Ignoring depth unsubscribe error during recovery for %s: %s", sym, exc)
-            for kh in old_k_handles:
-                try:
-                    loop.run(kh.unsubscribe(), 10)
-                except Exception:
-                    pass
-            if old_agg_trade_handle is not None:
-                try:
-                    loop.run(old_agg_trade_handle.unsubscribe(), 10)
-                except Exception:
-                    pass
-            with self._lock:
-                self._last_update_id.pop(sym, None)
-                self._last_exchange_time_ms.pop(sym, None)
-                self._last_received_time_ms.pop(sym, None)
-                self._symbol_started_at[sym] = time.monotonic()
-                for k in [k for k in self._last_kline_ts if k[0] == sym]:
-                    self._last_kline_ts.pop(k, None)
-            self._subscribe_depth(sym)
-            if self._on_agg_trade_cb is not None:
-                self._subscribe_agg_trade(sym)
-            for iv in intervals:
-                try:
-                    self._subscribe_kline(sym, iv)
-                except Exception as exc:
-                    logger.warning("Failed to resubscribe kline %s@%s: %s", sym, iv, exc)
-            with self._lock:
-                self._symbol_started_at[sym] = time.monotonic()
-            logger.info("Recovered WS depth subscription for %s without global restart", sym)
-            return True
-        except Exception as exc:
-            logger.warning("Per-symbol WS resubscribe failed for %s: %s", sym, exc)
-            return False
+            try:
+                if old_handle is not None:
+                    try:
+                        loop.run(old_handle.unsubscribe(), 10)
+                    except Exception as exc:
+                        logger.debug("Ignoring depth unsubscribe error during recovery for %s: %s", sym, exc)
+                for kh in old_k_handles:
+                    try:
+                        loop.run(kh.unsubscribe(), 10)
+                    except Exception:
+                        pass
+                if old_agg_trade_handle is not None:
+                    try:
+                        loop.run(old_agg_trade_handle.unsubscribe(), 10)
+                    except Exception:
+                        pass
+                with self._lock:
+                    self._last_update_id.pop(sym, None)
+                    self._last_exchange_time_ms.pop(sym, None)
+                    self._last_received_time_ms.pop(sym, None)
+                    self._symbol_started_at[sym] = time.monotonic()
+                    for k in [k for k in self._last_kline_ts if k[0] == sym]:
+                        self._last_kline_ts.pop(k, None)
+                self._subscribe_depth(sym)
+                if self._on_agg_trade_cb is not None:
+                    self._subscribe_agg_trade(sym)
+                for iv in intervals:
+                    try:
+                        self._subscribe_kline(sym, iv)
+                    except Exception as exc:
+                        logger.warning("Failed to resubscribe kline %s@%s: %s", sym, iv, exc)
+                with self._lock:
+                    self._symbol_started_at[sym] = time.monotonic()
+                logger.info("Recovered WS depth subscription for %s without global restart", sym)
+                return True
+            except Exception as exc:
+                logger.warning("Per-symbol WS resubscribe failed for %s: %s", sym, exc)
+                return False
 
     def get_orderbook_with_version(
         self,
@@ -594,39 +599,41 @@ class DepthCacheEngine:
 
     def force_restart(self) -> None:
         logger.warning("Forcing DepthCacheEngine restart due to stale stream")
-        with self._lock:
-            self._ever_started = True
-            self._last_start_attempt_at = time.monotonic()
-        self.stop()
-        try:
-            self.start()
-        except Exception as exc:
-            logger.warning("DepthCacheEngine restart failed: %s", exc)
+        with self._lifecycle_lock:
+            with self._lock:
+                self._ever_started = True
+                self._last_start_attempt_at = time.monotonic()
+            self.stop()
+            try:
+                self.start()
+            except Exception as exc:
+                logger.warning("DepthCacheEngine restart failed: %s", exc)
 
     def stop(self) -> None:
-        with self._lock:
-            loop, client, conn = self._loop, self._client, self._conn
-            self._client = self._conn = self._loop = None
-            self._handles.clear()
-            self._kline_handles.clear()
-            self._agg_trade_handles.clear()
-            self._last_kline_ts.clear()
-            self._symbol_recovery_attempts.clear()
-            self._books.clear()
-            self._versions.clear()
-            self._last_update_id.clear()
-            self._last_update_ts.clear()
-            self._last_exchange_time_ms.clear()
-            self._last_received_time_ms.clear()
-            self._symbol_started_at.clear()
-            self._started_at = None
-        try:
-            if loop is not None and client is not None and conn is not None:
-                loop.run(client.websocket_streams.close_connection(), 10)
-        except Exception as exc:
-            logger.warning("Error stopping DepthCacheEngine: %s", exc)
-        try:
-            if loop is not None:
-                loop.stop()
-        except Exception as exc:
-            logger.warning("Error stopping depth loop: %s", exc)
+        with self._lifecycle_lock:
+            with self._lock:
+                loop, client, conn = self._loop, self._client, self._conn
+                self._client = self._conn = self._loop = None
+                self._handles.clear()
+                self._kline_handles.clear()
+                self._agg_trade_handles.clear()
+                self._last_kline_ts.clear()
+                self._symbol_recovery_attempts.clear()
+                self._books.clear()
+                self._versions.clear()
+                self._last_update_id.clear()
+                self._last_update_ts.clear()
+                self._last_exchange_time_ms.clear()
+                self._last_received_time_ms.clear()
+                self._symbol_started_at.clear()
+                self._started_at = None
+            try:
+                if loop is not None and client is not None and conn is not None:
+                    loop.run(client.websocket_streams.close_connection(), 10)
+            except Exception as exc:
+                logger.warning("Error stopping DepthCacheEngine: %s", exc)
+            try:
+                if loop is not None:
+                    loop.stop()
+            except Exception as exc:
+                logger.warning("Error stopping depth loop: %s", exc)

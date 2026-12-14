@@ -69,7 +69,7 @@ def test_preflight_probe_success_with_mocked_rest(monkeypatch):
         patch.object(preflight_probe, "load_config", return_value=cfg),
         patch.object(preflight_probe, "BinanceRestClient", return_value=mock_client) as cls_mock,
     ):
-        rc = preflight_probe.run_preflight_probe(config_path="config/config.yaml", max_clock_offset_ms=5000)
+        rc = preflight_probe.run_preflight_probe(config_path="config/config.example.yaml", max_clock_offset_ms=5000)
 
     assert rc == 0
     cls_mock.assert_called_once_with(
@@ -166,7 +166,7 @@ def test_doctor_checks_and_run(tmp_path, monkeypatch):
         patch.object(doctor, "BinanceRestClient", return_value=mock_client) as cls_mock,
     ):
         rc = doctor.run_doctor(
-            config_path="config/config.yaml",
+            config_path="config/config.example.yaml",
             env_path=str(env_file),
             example_path=str(example_file),
         )
@@ -238,14 +238,14 @@ def test_doctor_uses_custom_env_and_cfg_credentials(tmp_path):
         patch("scripts.doctor.check_bind_safety", return_value=(True, "ok")),
     ):
         rc = doctor.run_doctor(
-            config_path="config/config.yaml",
+            config_path="config/config.example.yaml",
             env_path=str(custom_env),
             example_path=".env.example",
             skip_rest=True,
         )
 
     assert rc == 0
-    mock_load.assert_called_once_with("config/config.yaml", env_path=str(custom_env))
+    mock_load.assert_called_once_with("config/config.example.yaml", env_path=str(custom_env))
 
 
 def test_run_bot_validates_bind_safety_before_resource_init():

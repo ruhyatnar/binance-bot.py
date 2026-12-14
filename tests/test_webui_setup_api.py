@@ -15,7 +15,7 @@ from server.app import create_app
 
 @pytest.fixture
 def setup_env(tmp_path: Path):
-    cfg = load_config("config/config.yaml")
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.exchange.testnet = True
     cfg.risk.paper_trading = True
     cfg.risk.armed_for_live_orders = False
@@ -24,7 +24,7 @@ def setup_env(tmp_path: Path):
     cfg.binance_api_secret = "your_binance_api_secret_here"
     cfg.binance_private_key_path = None
     cfg.database.path = str(tmp_path / "test.db")
-    cfg.strategy.symbols = ["BTCUSDT"]
+    cfg.exchange.symbols = ["BTCUSDT"]
 
     tmp_env = tmp_path / ".env"
     tmp_cfg = tmp_path / "config.yaml"

@@ -1,7 +1,7 @@
 import { formatNumber, formatPrice, formatQty } from "./format.js?v=13";
 import { dom, state } from "./state.js?v=13";
 
-const MAX_ORDERBOOK_ROWS = 12;
+const MAX_ORDERBOOK_ROWS = 10;
 
 let asksPool = null;
 let bidsPool = null;

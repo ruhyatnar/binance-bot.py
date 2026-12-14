@@ -17,8 +17,27 @@ function syncSetupAuthFields() {
 }
 
 let setupOpenSeq = 0;
+let hasSavedApiKey = false;
+let hasSavedApiSecret = false;
 
-export function closeSetupModal() {
+export function isSetupRestarting() {
+  const overlay = document.getElementById("setup-restart-overlay");
+  return Boolean(overlay && !overlay.classList.contains("hidden"));
+}
+
+async function fetchHealthBootId() {
+  try {
+    const res = await fetch("/api/v1/health", { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data && data.boot_id ? String(data.boot_id) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function closeSetupModal(force = false) {
+  if (!force && isSetupRestarting()) return;
   setupOpenSeq += 1;
   const modal = document.getElementById("setup-modal");
   const backdrop = document.getElementById("setup-backdrop");
@@ -45,6 +64,12 @@ export async function openSetupModal(onUnauthorized = null) {
   if (defaultModeRadio) defaultModeRadio.checked = true;
   const defaultAuthRadio = document.querySelector('input[name="setup-auth-method"][value="hmac"]');
   if (defaultAuthRadio) defaultAuthRadio.checked = true;
+  hasSavedApiKey = false;
+  hasSavedApiSecret = false;
+  const apiKeyInput = document.getElementById("setup-api-key");
+  if (apiKeyInput) apiKeyInput.placeholder = "Your Binance API Key";
+  const apiSecretInput = document.getElementById("setup-api-secret");
+  if (apiSecretInput) apiSecretInput.placeholder = "Your Binance API Secret";
   for (const fieldId of [
     "setup-api-key",
     "setup-api-secret",
@@ -70,20 +95,33 @@ export async function openSetupModal(onUnauthorized = null) {
     const info = await apiFetch(state.token, "/api/v1/setup/status");
     if (reqSeq !== setupOpenSeq || modal.classList.contains("hidden")) return;
     if (info && info.mode) {
-      const radioMode =
-        info.mode === "live_armed"
-          ? "live_disarmed"
-          : info.mode === "testnet_live"
-            ? "testnet_paper"
-            : info.mode;
+      const radioMode = info.mode === "live_armed" ? "live_disarmed" : info.mode;
       const modeRadio = document.querySelector(`input[name="setup-mode"][value="${radioMode}"]`);
       if (modeRadio) modeRadio.checked = true;
+      if (info.mode === "live_armed" && saveStatus) {
+        saveStatus.textContent =
+          "Note: Bot is currently LIVE ARMED. Saving setup will disarm live orders unless re-armed.";
+      }
     }
     if (info && info.auth_method) {
       const authRadio = document.querySelector(`input[name="setup-auth-method"][value="${info.auth_method}"]`);
       if (authRadio) authRadio.checked = true;
     }
     state.setupPrivateKeyPath = info && info.private_key_path ? String(info.private_key_path) : "";
+    hasSavedApiKey = Boolean(info && (info.has_api_key || info.api_key_preview));
+    hasSavedApiSecret = Boolean(info && (info.has_api_secret || info.has_credentials));
+    if (apiKeyInput) {
+      apiKeyInput.placeholder = info && info.api_key_preview
+        ? String(info.api_key_preview)
+        : hasSavedApiKey
+          ? "Configured (leave blank to keep)"
+          : "Your Binance API Key";
+    }
+    if (apiSecretInput) {
+      apiSecretInput.placeholder = hasSavedApiSecret
+        ? "Configured (leave blank to keep)"
+        : "Your Binance API Secret";
+    }
     const tgTokenInput = document.getElementById("setup-tg-token");
     if (tgTokenInput) {
       tgTokenInput.placeholder = info && info.has_telegram
@@ -119,24 +157,37 @@ export async function openSetupModal(onUnauthorized = null) {
   syncSetupAuthFields();
 }
 
-async function pollHealthAndRebootstrap(onBootstrap) {
+async function pollHealthAndRebootstrap(onBootstrap, prevBootId = null) {
   const deadline = Date.now() + 30000;
   const overlay = document.getElementById("setup-restart-overlay");
   const saveStatus = document.getElementById("setup-save-status");
+  let sawRestartBoundary = false;
+  let pollCount = 0;
 
   while (Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    pollCount += 1;
     try {
       const res = await fetch("/api/v1/health", { cache: "no-store" });
-      if (res.ok) {
+      if (!res.ok) {
+        sawRestartBoundary = true;
+        continue;
+      }
+      const health = await res.json().catch(() => null);
+      const nextBootId = health && health.boot_id ? String(health.boot_id) : null;
+      const readyByBootId = Boolean(prevBootId && nextBootId && nextBootId !== prevBootId);
+      const readyByLegacy = !prevBootId || !nextBootId ? (sawRestartBoundary || pollCount >= 2) : false;
+      if (readyByBootId || sawRestartBoundary || readyByLegacy) {
         if (overlay) overlay.classList.add("hidden");
-        closeSetupModal();
+        closeSetupModal(true);
         if (typeof onBootstrap === "function") await onBootstrap();
-        showBanner("Setup saved and bot restarted.", "info");
+        if (state.token) {
+          showBanner("Setup saved and bot restarted.", "info");
+        }
         return;
       }
     } catch {
-      // Server still restarting
+      sawRestartBoundary = true;
     }
   }
 
@@ -157,8 +208,8 @@ export function initSetupWizard(onBootstrap, onUnauthorized = null) {
 
   if (btnOpen) btnOpen.addEventListener("click", () => openSetupModal(onUnauthorized));
   if (btnSystem) btnSystem.addEventListener("click", () => openSetupModal(onUnauthorized));
-  if (btnCancel) btnCancel.addEventListener("click", closeSetupModal);
-  if (setupBackdrop) setupBackdrop.addEventListener("click", closeSetupModal);
+  if (btnCancel) btnCancel.addEventListener("click", () => closeSetupModal());
+  if (setupBackdrop) setupBackdrop.addEventListener("click", () => closeSetupModal());
 
   document.querySelectorAll('input[name="setup-mode"]').forEach((radio) => {
     radio.addEventListener("change", () => {
@@ -206,12 +257,14 @@ export function initSetupWizard(onBootstrap, onUnauthorized = null) {
       btnTest.disabled = true;
       try {
         const authMethod = getSelectedRadioValue("setup-auth-method", "hmac");
+        const apiKeyVal = (document.getElementById("setup-api-key")?.value || "").trim();
+        const apiSecretVal = (document.getElementById("setup-api-secret")?.value || "").trim();
         const payload = {
           mode: getSelectedRadioValue("setup-mode", "testnet_paper"),
           auth_method: authMethod,
-          api_key: (document.getElementById("setup-api-key")?.value || "").trim(),
-          api_secret: (document.getElementById("setup-api-secret")?.value || "").trim(),
         };
+        if (apiKeyVal || !hasSavedApiKey) payload.api_key = apiKeyVal;
+        if (apiSecretVal || !hasSavedApiSecret) payload.api_secret = apiSecretVal;
         if (authMethod === "ed25519") {
           payload.private_key_path = state.setupPrivateKeyPath || "keys/binance_ed25519.pem";
         }
@@ -250,12 +303,14 @@ export function initSetupWizard(onBootstrap, onUnauthorized = null) {
 
       try {
         const authMethod = getSelectedRadioValue("setup-auth-method", "hmac");
+        const apiKeyVal = (document.getElementById("setup-api-key")?.value || "").trim();
+        const apiSecretVal = (document.getElementById("setup-api-secret")?.value || "").trim();
         const payload = {
           mode: getSelectedRadioValue("setup-mode", "testnet_paper"),
           auth_method: authMethod,
-          api_key: (document.getElementById("setup-api-key")?.value || "").trim(),
-          api_secret: (document.getElementById("setup-api-secret")?.value || "").trim(),
         };
+        if (apiKeyVal || !hasSavedApiKey) payload.api_key = apiKeyVal;
+        if (apiSecretVal || !hasSavedApiSecret) payload.api_secret = apiSecretVal;
         const clearNotifs = Boolean(document.getElementById("setup-clear-notifs")?.checked);
         if (clearNotifs) {
           payload.clear_notifications = true;
@@ -270,15 +325,17 @@ export function initSetupWizard(onBootstrap, onUnauthorized = null) {
         if (authMethod === "ed25519") {
           payload.private_key_path = state.setupPrivateKeyPath || "keys/binance_ed25519.pem";
         }
+        const preSaveBootId = await fetchHealthBootId();
         const res = await apiFetch(state.token, "/api/v1/setup/complete", {
           method: "POST",
           body: JSON.stringify(payload),
         });
         if (res && res.restarting) {
           if (overlay) overlay.classList.remove("hidden");
-          await pollHealthAndRebootstrap(onBootstrap);
+          const prevBootId = (res && res.boot_id) ? String(res.boot_id) : preSaveBootId;
+          await pollHealthAndRebootstrap(onBootstrap, prevBootId);
         } else {
-          closeSetupModal();
+          closeSetupModal(true);
           if (typeof onBootstrap === "function") await onBootstrap();
           showBanner("Setup saved.", "info");
         }

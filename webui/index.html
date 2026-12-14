@@ -152,7 +152,7 @@
       <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
       <div id="offline-banner" class="offline-banner hidden" role="alert">Offline — network connection lost. Waiting to reconnect...</div>
       <div id="setup-required-banner" class="setup-required-banner hidden" role="alert">
-        <span>Bot belum dikonfigurasi. Jalankan Setup Wizard untuk mengatur mode &amp; API credentials.</span>
+        <span>Bot is not configured yet. Run the Setup Wizard to set trading mode &amp; API credentials.</span>
         <button type="button" class="btn btn-primary btn-sm" id="btn-open-setup">Open Setup Wizard</button>
       </div>
       <div id="circuit-breaker-banner" class="circuit-breaker-banner hidden" role="alert" aria-live="assertive">
@@ -317,9 +317,12 @@
             <div class="chart-toolbar" id="chart-toolbar">
               <div class="segmented-group" role="group" aria-label="Timeframe">
                 <button type="button" class="seg-btn" data-chart-tf="1m">1m</button>
+                <button type="button" class="seg-btn" data-chart-tf="3m">3m</button>
                 <button type="button" class="seg-btn" data-chart-tf="5m">5m</button>
                 <button type="button" class="seg-btn" data-chart-tf="15m">15m</button>
+                <button type="button" class="seg-btn" data-chart-tf="30m">30m</button>
                 <button type="button" class="seg-btn" data-chart-tf="1h">1h</button>
+                <button type="button" class="seg-btn" data-chart-tf="4h">4h</button>
               </div>
               <div class="segmented-group" role="group" aria-label="Chart overlays">
                 <button type="button" class="seg-btn active" data-chart-overlay="vol" aria-pressed="true">Vol</button>
@@ -538,7 +541,7 @@
         <div class="analytics-cell"><span class="kpi-label">Fee Drag %</span><strong class="num" id="tca-fee-drag">--</strong></div>
         <div class="analytics-cell"><span class="kpi-label">Total Fees</span><strong class="num" id="tca-total-fees">--</strong></div>
       </div>
-      <div class="tca-breakdown-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin-top:12px;">
+      <div class="tca-breakdown-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:12px;margin-top:12px;">
         <div class="table-wrap">
           <table class="data-table">
             <thead>
@@ -661,9 +664,12 @@
             <span>Interval</span>
             <select id="bt-interval" aria-label="Backtest interval">
               <option value="1m">1m</option>
+              <option value="3m">3m</option>
               <option value="5m" selected>5m</option>
               <option value="15m">15m</option>
+              <option value="30m">30m</option>
               <option value="1h">1h</option>
+              <option value="4h">4h</option>
             </select>
           </label>
           <label class="bt-field">
@@ -678,7 +684,7 @@
           </label>
           <label class="bt-field">
             <span>Candles Limit</span>
-            <input type="number" id="bt-limit" value="500" min="50" max="20000" step="50" aria-label="Backtest limit">
+            <input type="number" id="bt-limit" value="500" min="50" max="1000" step="50" aria-label="Backtest limit">
           </label>
           <label class="bt-field">
             <span>Fee %</span>
@@ -752,11 +758,11 @@
           <h2>AI Analyst (agy, read-only)</h2>
           <span class="panel-meta">Analysis only; cannot place orders or change config</span>
         </div>
-        <div class="ai-analyst-controls">
+        <form id="ai-form" class="ai-analyst-controls">
           <label for="ai-focus">Focus (optional)</label>
           <input type="text" id="ai-focus" aria-label="Focus (optional)" maxlength="300" placeholder="e.g. why is drawdown rising?" />
-          <button type="button" class="btn btn-primary btn-sm" id="btn-ai-analyze" disabled>Analyze</button>
-        </div>
+          <button type="submit" class="btn btn-primary btn-sm" id="btn-ai-analyze" disabled>Analyze</button>
+        </form>
         <pre id="ai-output" class="system-diag-output" aria-live="polite">No analysis yet.</pre>
       </section>
       <section class="panel system-resources-panel" aria-label="Backend system resources">
@@ -994,6 +1000,11 @@
             <input type="radio" name="setup-mode" value="testnet_paper" checked>
             <span class="setup-mode-title">Testnet Paper (Default)</span>
             <span class="setup-mode-desc">Simulate via Binance Testnet without real funds.</span>
+          </label>
+          <label class="setup-mode-card">
+            <input type="radio" name="setup-mode" value="testnet_live">
+            <span class="setup-mode-title">Testnet Live</span>
+            <span class="setup-mode-desc">Execute real Testnet orders on Binance Spot Testnet.</span>
           </label>
           <label class="setup-mode-card">
             <input type="radio" name="setup-mode" value="mainnet_paper">

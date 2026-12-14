@@ -32,6 +32,53 @@ def _parse_bool(raw_val: Any, default: bool, field_name: str = "") -> bool:
     raise ValueError(f"{prefix} must be a boolean, got {raw_val!r}")
 
 
+def _parse_int(raw_val: Any, default: int, field_name: str = "") -> int:
+    """Strictly parse integer config values without accepting booleans or fractional floats."""
+    if raw_val is None:
+        return default
+    prefix = f"Config '{field_name}'" if field_name else "Integer config value"
+    if isinstance(raw_val, bool):
+        raise ValueError(f"{prefix} must be an integer, got boolean {raw_val!r}")
+    if isinstance(raw_val, int):
+        return raw_val
+    if isinstance(raw_val, float):
+        if not math.isfinite(raw_val) or not raw_val.is_integer():
+            raise ValueError(f"{prefix} must be an integer, got {raw_val!r}")
+        return int(raw_val)
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip()
+        if cleaned:
+            try:
+                return int(cleaned)
+            except ValueError:
+                pass
+    raise ValueError(f"{prefix} must be an integer, got {raw_val!r}")
+
+
+def _parse_float(raw_val: Any, default: float, field_name: str = "") -> float:
+    """Strictly parse finite numeric config values without accepting booleans."""
+    if raw_val is None:
+        return default
+    prefix = f"Config '{field_name}'" if field_name else "Float config value"
+    if isinstance(raw_val, bool):
+        raise ValueError(f"{prefix} must be a number, got boolean {raw_val!r}")
+    if isinstance(raw_val, (int, float)):
+        val = float(raw_val)
+        if not math.isfinite(val):
+            raise ValueError(f"{prefix} must be a finite number, got {raw_val!r}")
+        return val
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip()
+        if cleaned:
+            try:
+                val = float(cleaned)
+                if math.isfinite(val):
+                    return val
+            except ValueError:
+                pass
+    raise ValueError(f"{prefix} must be a number, got {raw_val!r}")
+
+
 def _normalize_utc_session_windows(raw_windows: Any) -> list[str]:
     """Validate list of 'HH:MM-HH:MM' UTC windows (00<=HH<=23, 00<=MM<=59, non-zero length)."""
     if not isinstance(raw_windows, list):
@@ -321,46 +368,80 @@ def load_config(
     exchange = ExchangeConfig(
         testnet=_parse_bool(ex_raw.get("testnet"), True, "exchange.testnet"),
         symbols=_normalize_symbols(ex_raw.get("symbols", [])),
-        recv_window_ms=int(ex_raw.get("recv_window_ms", 5000)),
-        ws_stale_seconds=float(ex_raw.get("ws_stale_seconds", 20.0)),
-        request_timeout_sec=float(ex_raw.get("request_timeout_sec", 3.0)),
-        engine_poll_interval_seconds=float(ex_raw.get("engine_poll_interval_seconds", 0.5)),
-        kline_refresh_interval_seconds=float(ex_raw.get("kline_refresh_interval_seconds", 30.0)),
-        htf_refresh_interval_seconds=float(ex_raw.get("htf_refresh_interval_seconds", 60.0)),
-        reconcile_interval_seconds=float(ex_raw.get("reconcile_interval_seconds", 30.0)),
+        recv_window_ms=_parse_int(ex_raw.get("recv_window_ms"), 5000, "exchange.recv_window_ms"),
+        ws_stale_seconds=_parse_float(ex_raw.get("ws_stale_seconds"), 20.0, "exchange.ws_stale_seconds"),
+        request_timeout_sec=_parse_float(ex_raw.get("request_timeout_sec"), 3.0, "exchange.request_timeout_sec"),
+        engine_poll_interval_seconds=_parse_float(
+            ex_raw.get("engine_poll_interval_seconds"), 0.5, "exchange.engine_poll_interval_seconds"
+        ),
+        kline_refresh_interval_seconds=_parse_float(
+            ex_raw.get("kline_refresh_interval_seconds"), 30.0, "exchange.kline_refresh_interval_seconds"
+        ),
+        htf_refresh_interval_seconds=_parse_float(
+            ex_raw.get("htf_refresh_interval_seconds"), 60.0, "exchange.htf_refresh_interval_seconds"
+        ),
+        reconcile_interval_seconds=_parse_float(
+            ex_raw.get("reconcile_interval_seconds"), 30.0, "exchange.reconcile_interval_seconds"
+        ),
         enable_ws_klines=_parse_bool(ex_raw.get("enable_ws_klines"), True, "exchange.enable_ws_klines"),
     )
 
     strategy = StrategyConfig(
-        gain_threshold_pct=float(st_raw.get("gain_threshold_pct", 2.5)),
-        window_seconds=int(st_raw.get("window_seconds", 300)),
-        min_volume_multiplier=float(st_raw.get("min_volume_multiplier", 1.5)),
-        max_spread_pct=float(st_raw.get("max_spread_pct", 0.25)),
+        gain_threshold_pct=_parse_float(st_raw.get("gain_threshold_pct"), 2.5, "strategy.gain_threshold_pct"),
+        window_seconds=_parse_int(st_raw.get("window_seconds"), 300, "strategy.window_seconds"),
+        min_volume_multiplier=_parse_float(
+            st_raw.get("min_volume_multiplier"), 1.5, "strategy.min_volume_multiplier"
+        ),
+        max_spread_pct=_parse_float(st_raw.get("max_spread_pct"), 0.25, "strategy.max_spread_pct"),
         kline_interval=str(st_raw.get("kline_interval", "1m")).strip(),
-        kline_limit=int(st_raw.get("kline_limit", 100)),
+        kline_limit=_parse_int(st_raw.get("kline_limit"), 100, "strategy.kline_limit"),
         enable_mtf_regime=_parse_bool(st_raw.get("enable_mtf_regime"), False, "strategy.enable_mtf_regime"),
-        mtf_ema_period=int(st_raw.get("mtf_ema_period", 50)),
+        mtf_ema_period=_parse_int(st_raw.get("mtf_ema_period"), 50, "strategy.mtf_ema_period"),
         mtf_kline_interval=str(st_raw.get("mtf_kline_interval", "15m")).strip(),
-        mtf_slope_bars=int(st_raw.get("mtf_slope_bars", 2)),
-        chase_guard_pct=float(st_raw.get("chase_guard_pct", 0.0)),
-        knife_guard_pct=float(st_raw.get("knife_guard_pct", 0.0)),
-        knife_guard_lookback_bars=int(st_raw.get("knife_guard_lookback_bars", 20)),
-        anti_chase_max_atr_dist=float(st_raw.get("anti_chase_max_atr_dist", 0.0)),
-        anti_chase_ema_period=int(st_raw.get("anti_chase_ema_period", 20)),
-        candle_min_close_strength=float(st_raw.get("candle_min_close_strength", 0.0)),
-        candle_min_body_ratio=float(st_raw.get("candle_min_body_ratio", 0.0)),
-        atr_expansion_min_ratio=float(st_raw.get("atr_expansion_min_ratio", 0.0)),
-        atr_expansion_sma_period=int(st_raw.get("atr_expansion_sma_period", 50)),
-        max_bar_gap_multiplier=float(st_raw.get("max_bar_gap_multiplier", 0.0)),
-        max_fee_to_target_pct=float(st_raw.get("max_fee_to_target_pct", 0.0)),
-        max_rsi=float(st_raw.get("max_rsi", 0.0)),
-        rsi_period=int(st_raw.get("rsi_period", 14)),
-        atr_period=int(st_raw.get("atr_period", 14)),
-        volume_lookback_bars=int(st_raw.get("volume_lookback_bars", 20)),
+        mtf_slope_bars=_parse_int(st_raw.get("mtf_slope_bars"), 2, "strategy.mtf_slope_bars"),
+        chase_guard_pct=_parse_float(st_raw.get("chase_guard_pct"), 0.0, "strategy.chase_guard_pct"),
+        knife_guard_pct=_parse_float(st_raw.get("knife_guard_pct"), 0.0, "strategy.knife_guard_pct"),
+        knife_guard_lookback_bars=_parse_int(
+            st_raw.get("knife_guard_lookback_bars"), 20, "strategy.knife_guard_lookback_bars"
+        ),
+        anti_chase_max_atr_dist=_parse_float(
+            st_raw.get("anti_chase_max_atr_dist"), 0.0, "strategy.anti_chase_max_atr_dist"
+        ),
+        anti_chase_ema_period=_parse_int(
+            st_raw.get("anti_chase_ema_period"), 20, "strategy.anti_chase_ema_period"
+        ),
+        candle_min_close_strength=_parse_float(
+            st_raw.get("candle_min_close_strength"), 0.0, "strategy.candle_min_close_strength"
+        ),
+        candle_min_body_ratio=_parse_float(
+            st_raw.get("candle_min_body_ratio"), 0.0, "strategy.candle_min_body_ratio"
+        ),
+        atr_expansion_min_ratio=_parse_float(
+            st_raw.get("atr_expansion_min_ratio"), 0.0, "strategy.atr_expansion_min_ratio"
+        ),
+        atr_expansion_sma_period=_parse_int(
+            st_raw.get("atr_expansion_sma_period"), 50, "strategy.atr_expansion_sma_period"
+        ),
+        max_bar_gap_multiplier=_parse_float(
+            st_raw.get("max_bar_gap_multiplier"), 0.0, "strategy.max_bar_gap_multiplier"
+        ),
+        max_fee_to_target_pct=_parse_float(
+            st_raw.get("max_fee_to_target_pct"), 0.0, "strategy.max_fee_to_target_pct"
+        ),
+        max_rsi=_parse_float(st_raw.get("max_rsi"), 0.0, "strategy.max_rsi"),
+        rsi_period=_parse_int(st_raw.get("rsi_period"), 14, "strategy.rsi_period"),
+        atr_period=_parse_int(st_raw.get("atr_period"), 14, "strategy.atr_period"),
+        volume_lookback_bars=_parse_int(st_raw.get("volume_lookback_bars"), 20, "strategy.volume_lookback_bars"),
         correlation_guard_enabled=_parse_bool(st_raw.get("correlation_guard_enabled"), True, "strategy.correlation_guard_enabled"),
-        max_portfolio_correlation=float(st_raw.get("max_portfolio_correlation", 0.85)),
-        correlation_lookback_bars=int(st_raw.get("correlation_lookback_bars", 36)),
-        min_window_coverage_ratio=float(st_raw.get("min_window_coverage_ratio", 0.0)),
+        max_portfolio_correlation=_parse_float(
+            st_raw.get("max_portfolio_correlation"), 0.85, "strategy.max_portfolio_correlation"
+        ),
+        correlation_lookback_bars=_parse_int(
+            st_raw.get("correlation_lookback_bars"), 36, "strategy.correlation_lookback_bars"
+        ),
+        min_window_coverage_ratio=_parse_float(
+            st_raw.get("min_window_coverage_ratio"), 0.0, "strategy.min_window_coverage_ratio"
+        ),
         chase_guard_allow_breakout=_parse_bool(
             st_raw.get("chase_guard_allow_breakout"), False, "strategy.chase_guard_allow_breakout"
         ),
@@ -368,21 +449,29 @@ def load_config(
     )
 
     risk = RiskConfig(
-        order_quote_usdt=float(rk_raw.get("order_quote_usdt", 25.0)),
-        max_open_positions=int(rk_raw.get("max_open_positions", 2)),
-        take_profit_pct=float(rk_raw.get("take_profit_pct", 3.0)),
-        stop_loss_pct=float(rk_raw.get("stop_loss_pct", 1.5)),
-        trailing_stop_pct=float(rk_raw.get("trailing_stop_pct", 1.0)),
-        trailing_activation_pct=float(rk_raw.get("trailing_activation_pct", 0.0)),
-        trailing_rsi_exhaustion_threshold=float(rk_raw.get("trailing_rsi_exhaustion_threshold", 70.0)),
-        trailing_rsi_tighten_factor=float(rk_raw.get("trailing_rsi_tighten_factor", 0.55)),
-        trailing_amend_step_pct=float(rk_raw.get("trailing_amend_step_pct", 0.3)),
+        order_quote_usdt=_parse_float(rk_raw.get("order_quote_usdt"), 25.0, "risk.order_quote_usdt"),
+        max_open_positions=_parse_int(rk_raw.get("max_open_positions"), 2, "risk.max_open_positions"),
+        take_profit_pct=_parse_float(rk_raw.get("take_profit_pct"), 3.0, "risk.take_profit_pct"),
+        stop_loss_pct=_parse_float(rk_raw.get("stop_loss_pct"), 1.5, "risk.stop_loss_pct"),
+        trailing_stop_pct=_parse_float(rk_raw.get("trailing_stop_pct"), 1.0, "risk.trailing_stop_pct"),
+        trailing_activation_pct=_parse_float(
+            rk_raw.get("trailing_activation_pct"), 0.0, "risk.trailing_activation_pct"
+        ),
+        trailing_rsi_exhaustion_threshold=_parse_float(
+            rk_raw.get("trailing_rsi_exhaustion_threshold"), 70.0, "risk.trailing_rsi_exhaustion_threshold"
+        ),
+        trailing_rsi_tighten_factor=_parse_float(
+            rk_raw.get("trailing_rsi_tighten_factor"), 0.55, "risk.trailing_rsi_tighten_factor"
+        ),
+        trailing_amend_step_pct=_parse_float(
+            rk_raw.get("trailing_amend_step_pct"), 0.3, "risk.trailing_amend_step_pct"
+        ),
         sl_mode=str(rk_raw.get("sl_mode", "fixed_pct")).strip().lower(),
-        atr_sl_multiplier=float(rk_raw.get("atr_sl_multiplier", 1.5)),
-        atr_tp_multiplier=float(rk_raw.get("atr_tp_multiplier", 3.0)),
-        target_volatility_pct=float(rk_raw.get("target_volatility_pct", 1.0)),
-        kelly_fraction=float(rk_raw.get("kelly_fraction", 0.25)),
-        kelly_min_trades=int(rk_raw.get("kelly_min_trades", 30)),
+        atr_sl_multiplier=_parse_float(rk_raw.get("atr_sl_multiplier"), 1.5, "risk.atr_sl_multiplier"),
+        atr_tp_multiplier=_parse_float(rk_raw.get("atr_tp_multiplier"), 3.0, "risk.atr_tp_multiplier"),
+        target_volatility_pct=_parse_float(rk_raw.get("target_volatility_pct"), 1.0, "risk.target_volatility_pct"),
+        kelly_fraction=_parse_float(rk_raw.get("kelly_fraction"), 0.25, "risk.kelly_fraction"),
+        kelly_min_trades=_parse_int(rk_raw.get("kelly_min_trades"), 30, "risk.kelly_min_trades"),
         include_unrealized_in_daily_loss=_parse_bool(
             rk_raw.get("include_unrealized_in_daily_loss"), True, "risk.include_unrealized_in_daily_loss"
         ),
@@ -392,48 +481,88 @@ def load_config(
         enforce_readiness_arming_gate=_parse_bool(
             rk_raw.get("enforce_readiness_arming_gate"), True, "risk.enforce_readiness_arming_gate"
         ),
-        min_shadow_soak_trades=int(rk_raw.get("min_shadow_soak_trades", 0)),
+        min_shadow_soak_trades=_parse_int(
+            rk_raw.get("min_shadow_soak_trades"), 0, "risk.min_shadow_soak_trades"
+        ),
         cusum_enabled=_parse_bool(rk_raw.get("cusum_enabled"), True, "risk.cusum_enabled"),
-        cusum_min_trades=int(rk_raw.get("cusum_min_trades", 15)),
-        cusum_slack_k=float(rk_raw.get("cusum_slack_k", 0.5)),
-        cusum_threshold_h=float(rk_raw.get("cusum_threshold_h", 4.0)),
-        cusum_hard_threshold_h=float(rk_raw.get("cusum_hard_threshold_h", 6.0)),
+        cusum_min_trades=_parse_int(rk_raw.get("cusum_min_trades"), 15, "risk.cusum_min_trades"),
+        cusum_slack_k=_parse_float(rk_raw.get("cusum_slack_k"), 0.5, "risk.cusum_slack_k"),
+        cusum_threshold_h=_parse_float(rk_raw.get("cusum_threshold_h"), 4.0, "risk.cusum_threshold_h"),
+        cusum_hard_threshold_h=_parse_float(
+            rk_raw.get("cusum_hard_threshold_h"), 6.0, "risk.cusum_hard_threshold_h"
+        ),
         cusum_action=str(rk_raw.get("cusum_action", "throttle")).strip().lower(),
-        max_step_dust_pct=float(rk_raw.get("max_step_dust_pct", 0.0)),
-        order_timeout_seconds=int(rk_raw.get("order_timeout_seconds", 90)),
-        symbol_cooldown_seconds=int(rk_raw.get("symbol_cooldown_seconds", 600)),
-        daily_max_loss_usdt=float(rk_raw.get("daily_max_loss_usdt", 50.0)),
-        breakeven_trigger_pct=float(rk_raw.get("breakeven_trigger_pct", 0.0)),
-        breakeven_fee_buffer_pct=float(rk_raw.get("breakeven_fee_buffer_pct", 0.2)),
-        estimated_fee_rate_pct=float(rk_raw.get("estimated_fee_rate_pct", 0.1)),
-        time_stop_seconds=int(rk_raw.get("time_stop_seconds", 0)),
+        max_step_dust_pct=_parse_float(rk_raw.get("max_step_dust_pct"), 0.0, "risk.max_step_dust_pct"),
+        order_timeout_seconds=_parse_int(rk_raw.get("order_timeout_seconds"), 90, "risk.order_timeout_seconds"),
+        symbol_cooldown_seconds=_parse_int(
+            rk_raw.get("symbol_cooldown_seconds"), 600, "risk.symbol_cooldown_seconds"
+        ),
+        daily_max_loss_usdt=_parse_float(rk_raw.get("daily_max_loss_usdt"), 50.0, "risk.daily_max_loss_usdt"),
+        breakeven_trigger_pct=_parse_float(
+            rk_raw.get("breakeven_trigger_pct"), 0.0, "risk.breakeven_trigger_pct"
+        ),
+        breakeven_fee_buffer_pct=_parse_float(
+            rk_raw.get("breakeven_fee_buffer_pct"), 0.2, "risk.breakeven_fee_buffer_pct"
+        ),
+        estimated_fee_rate_pct=_parse_float(
+            rk_raw.get("estimated_fee_rate_pct"), 0.1, "risk.estimated_fee_rate_pct"
+        ),
+        time_stop_seconds=_parse_int(rk_raw.get("time_stop_seconds"), 0, "risk.time_stop_seconds"),
         enable_exchange_stop_loss=_parse_bool(rk_raw.get("enable_exchange_stop_loss"), False, "risk.enable_exchange_stop_loss"),
-        exchange_stop_limit_offset_pct=float(rk_raw.get("exchange_stop_limit_offset_pct", 0.3)),
+        exchange_stop_limit_offset_pct=_parse_float(
+            rk_raw.get("exchange_stop_limit_offset_pct"), 0.3, "risk.exchange_stop_limit_offset_pct"
+        ),
         enable_orphan_adoption=_parse_bool(rk_raw.get("enable_orphan_adoption"), False, "risk.enable_orphan_adoption"),
-        orphan_adopt_window_hours=int(rk_raw.get("orphan_adopt_window_hours", 24)),
-        max_slippage_pct=float(rk_raw.get("max_slippage_pct", 0.5)),
+        orphan_adopt_window_hours=_parse_int(
+            rk_raw.get("orphan_adopt_window_hours"), 24, "risk.orphan_adopt_window_hours"
+        ),
+        max_slippage_pct=_parse_float(rk_raw.get("max_slippage_pct"), 0.5, "risk.max_slippage_pct"),
         sizing_mode=str(rk_raw.get("sizing_mode", "fixed")).strip(),
-        risk_per_trade_pct=float(rk_raw.get("risk_per_trade_pct", 1.0)),
-        max_symbol_allocation_pct=float(rk_raw.get("max_symbol_allocation_pct", 25.0)),
-        max_trades_per_day=int(rk_raw.get("max_trades_per_day", 0)),
-        max_loss_streak=int(rk_raw.get("max_loss_streak", 0)),
-        loss_streak_pause_seconds=int(rk_raw.get("loss_streak_pause_seconds", 3600)),
-        rolling_drawdown_limit_usdt=float(rk_raw.get("rolling_drawdown_limit_usdt", 0.0)),
-        rolling_drawdown_window_trades=int(rk_raw.get("rolling_drawdown_window_trades", 50)),
+        risk_per_trade_pct=_parse_float(rk_raw.get("risk_per_trade_pct"), 1.0, "risk.risk_per_trade_pct"),
+        max_symbol_allocation_pct=_parse_float(
+            rk_raw.get("max_symbol_allocation_pct"), 25.0, "risk.max_symbol_allocation_pct"
+        ),
+        max_trades_per_day=_parse_int(rk_raw.get("max_trades_per_day"), 0, "risk.max_trades_per_day"),
+        max_loss_streak=_parse_int(rk_raw.get("max_loss_streak"), 0, "risk.max_loss_streak"),
+        loss_streak_pause_seconds=_parse_int(
+            rk_raw.get("loss_streak_pause_seconds"), 3600, "risk.loss_streak_pause_seconds"
+        ),
+        rolling_drawdown_limit_usdt=_parse_float(
+            rk_raw.get("rolling_drawdown_limit_usdt"), 0.0, "risk.rolling_drawdown_limit_usdt"
+        ),
+        rolling_drawdown_window_trades=_parse_int(
+            rk_raw.get("rolling_drawdown_window_trades"), 50, "risk.rolling_drawdown_window_trades"
+        ),
         paper_trading=_parse_bool(rk_raw.get("paper_trading"), True, "risk.paper_trading"),
         armed_for_live_orders=_parse_bool(rk_raw.get("armed_for_live_orders"), False, "risk.armed_for_live_orders"),
-        max_order_notional_usdt=float(rk_raw.get("max_order_notional_usdt", 100.0)),
+        max_order_notional_usdt=_parse_float(
+            rk_raw.get("max_order_notional_usdt"), 100.0, "risk.max_order_notional_usdt"
+        ),
         enable_order_test_preflight=_parse_bool(rk_raw.get("enable_order_test_preflight"), True, "risk.enable_order_test_preflight"),
-        btc_crash_drop_pct=float(rk_raw.get("btc_crash_drop_pct", 0.0)),
-        btc_crash_window_seconds=int(rk_raw.get("btc_crash_window_seconds", 900)),
-        btc_crash_stale_seconds=int(rk_raw.get("btc_crash_stale_seconds", 120)),
-        pair_daily_max_loss_usdt=float(rk_raw.get("pair_daily_max_loss_usdt", 0.0)),
+        btc_crash_drop_pct=_parse_float(rk_raw.get("btc_crash_drop_pct"), 0.0, "risk.btc_crash_drop_pct"),
+        btc_crash_window_seconds=_parse_int(
+            rk_raw.get("btc_crash_window_seconds"), 900, "risk.btc_crash_window_seconds"
+        ),
+        btc_crash_stale_seconds=_parse_int(
+            rk_raw.get("btc_crash_stale_seconds"), 120, "risk.btc_crash_stale_seconds"
+        ),
+        pair_daily_max_loss_usdt=_parse_float(
+            rk_raw.get("pair_daily_max_loss_usdt"), 0.0, "risk.pair_daily_max_loss_usdt"
+        ),
         utc_session_windows=_normalize_utc_session_windows(rk_raw.get("utc_session_windows", [])),
         entry_order_type=str(rk_raw.get("entry_order_type", "MARKET")).strip().upper(),
-        limit_entry_offset_bps=float(rk_raw.get("limit_entry_offset_bps", 0.0)),
-        limit_order_timeout_seconds=int(rk_raw.get("limit_order_timeout_seconds", 15)),
-        limit_order_max_reprices=int(rk_raw.get("limit_order_max_reprices", 2)),
-        limit_order_max_chase_pct=float(rk_raw.get("limit_order_max_chase_pct", 0.3)),
+        limit_entry_offset_bps=_parse_float(
+            rk_raw.get("limit_entry_offset_bps"), 0.0, "risk.limit_entry_offset_bps"
+        ),
+        limit_order_timeout_seconds=_parse_int(
+            rk_raw.get("limit_order_timeout_seconds"), 15, "risk.limit_order_timeout_seconds"
+        ),
+        limit_order_max_reprices=_parse_int(
+            rk_raw.get("limit_order_max_reprices"), 2, "risk.limit_order_max_reprices"
+        ),
+        limit_order_max_chase_pct=_parse_float(
+            rk_raw.get("limit_order_max_chase_pct"), 0.3, "risk.limit_order_max_chase_pct"
+        ),
         limit_order_timeout_action=str(rk_raw.get("limit_order_timeout_action", "cancel")).strip().lower(),
         grid_tp_enabled=_parse_bool(rk_raw.get("grid_tp_enabled"), True, "risk.grid_tp_enabled"),
         grid_tp_steps=_normalize_grid_tp_steps(
@@ -446,13 +575,21 @@ def load_config(
             )
         ),
         pending_smart_cancel_enabled=_parse_bool(rk_raw.get("pending_smart_cancel_enabled"), True, "risk.pending_smart_cancel_enabled"),
-        pending_max_runaway_atr=float(rk_raw.get("pending_max_runaway_atr", 1.8)),
-        pending_max_bars_ttl=int(rk_raw.get("pending_max_bars_ttl", 6)),
-        daily_profit_lock_usdt=float(rk_raw.get("daily_profit_lock_usdt", 0.0)),
-        shadow_initial_usdt=float(rk_raw.get("shadow_initial_usdt", 1000.0)),
-        shadow_latency_ms=int(rk_raw.get("shadow_latency_ms", 120)),
-        shadow_maker_fee_pct=float(rk_raw.get("shadow_maker_fee_pct", 0.1)),
-        shadow_taker_fee_pct=float(rk_raw.get("shadow_taker_fee_pct", 0.1)),
+        pending_max_runaway_atr=_parse_float(
+            rk_raw.get("pending_max_runaway_atr"), 1.8, "risk.pending_max_runaway_atr"
+        ),
+        pending_max_bars_ttl=_parse_int(rk_raw.get("pending_max_bars_ttl"), 6, "risk.pending_max_bars_ttl"),
+        daily_profit_lock_usdt=_parse_float(
+            rk_raw.get("daily_profit_lock_usdt"), 0.0, "risk.daily_profit_lock_usdt"
+        ),
+        shadow_initial_usdt=_parse_float(rk_raw.get("shadow_initial_usdt"), 1000.0, "risk.shadow_initial_usdt"),
+        shadow_latency_ms=_parse_int(rk_raw.get("shadow_latency_ms"), 120, "risk.shadow_latency_ms"),
+        shadow_maker_fee_pct=_parse_float(
+            rk_raw.get("shadow_maker_fee_pct"), 0.1, "risk.shadow_maker_fee_pct"
+        ),
+        shadow_taker_fee_pct=_parse_float(
+            rk_raw.get("shadow_taker_fee_pct"), 0.1, "risk.shadow_taker_fee_pct"
+        ),
         shadow_db_path=str(rk_raw.get("shadow_db_path", "data/bot_shadow_mainnet.db")).strip(),
         local_paper_broker_on_testnet=_parse_bool(
             rk_raw.get("local_paper_broker_on_testnet"), False, "risk.local_paper_broker_on_testnet"
@@ -461,9 +598,11 @@ def load_config(
 
     server = ServerConfig(
         host=str(sv_raw.get("host", "127.0.0.1")).strip(),
-        port=int(sv_raw.get("port", 8000)),
-        ws_push_interval_seconds=float(sv_raw.get("ws_push_interval_seconds", 0.5)),
-        max_ws_clients=int(sv_raw.get("max_ws_clients", 10)),
+        port=_parse_int(sv_raw.get("port"), 8000, "server.port"),
+        ws_push_interval_seconds=_parse_float(
+            sv_raw.get("ws_push_interval_seconds"), 0.5, "server.ws_push_interval_seconds"
+        ),
+        max_ws_clients=_parse_int(sv_raw.get("max_ws_clients"), 10, "server.max_ws_clients"),
     )
 
     database = DatabaseConfig(
@@ -486,26 +625,34 @@ def load_config(
 
     screener = ScreenerConfig(
         enabled=_parse_bool(sc_raw.get("enabled"), False, "screener.enabled"),
-        scan_interval_minutes=int(sc_raw.get("scan_interval_minutes", 15)),
-        top_n_symbols=int(sc_raw.get("top_n_symbols", 5)),
-        candidate_pool_size=int(sc_raw.get("candidate_pool_size", 25)),
+        scan_interval_minutes=_parse_int(
+            sc_raw.get("scan_interval_minutes"), 15, "screener.scan_interval_minutes"
+        ),
+        top_n_symbols=_parse_int(sc_raw.get("top_n_symbols"), 5, "screener.top_n_symbols"),
+        candidate_pool_size=_parse_int(sc_raw.get("candidate_pool_size"), 25, "screener.candidate_pool_size"),
         trend_kline_interval=str(sc_raw.get("trend_kline_interval", "15m")).strip(),
-        trend_kline_limit=int(sc_raw.get("trend_kline_limit", 100)),
-        min_quote_volume_usdt=float(sc_raw.get("min_quote_volume_usdt", 5000000.0)),
-        testnet_min_quote_volume_usdt=float(sc_raw.get("testnet_min_quote_volume_usdt", 1000.0)),
-        max_spread_pct=float(sc_raw.get("max_spread_pct", 0.25)),
-        testnet_max_spread_pct=float(sc_raw.get("testnet_max_spread_pct", 1.50)),
-        min_adx=float(sc_raw.get("min_adx", 18.0)),
-        min_rsi=float(sc_raw.get("min_rsi", 45.0)),
-        max_rsi=float(sc_raw.get("max_rsi", 75.0)),
-        ema_fast_period=int(sc_raw.get("ema_fast_period", 20)),
-        ema_slow_period=int(sc_raw.get("ema_slow_period", 50)),
-        adx_period=int(sc_raw.get("adx_period", 14)),
-        rsi_period=int(sc_raw.get("rsi_period", 14)),
-        atr_period=int(sc_raw.get("atr_period", 14)),
-        atr_score_min_pct=float(sc_raw.get("atr_score_min_pct", 0.2)),
-        atr_score_max_pct=float(sc_raw.get("atr_score_max_pct", 5.0)),
-        retain_score_bonus=float(sc_raw.get("retain_score_bonus", 5.0)),
+        trend_kline_limit=_parse_int(sc_raw.get("trend_kline_limit"), 100, "screener.trend_kline_limit"),
+        min_quote_volume_usdt=_parse_float(
+            sc_raw.get("min_quote_volume_usdt"), 5000000.0, "screener.min_quote_volume_usdt"
+        ),
+        testnet_min_quote_volume_usdt=_parse_float(
+            sc_raw.get("testnet_min_quote_volume_usdt"), 1000.0, "screener.testnet_min_quote_volume_usdt"
+        ),
+        max_spread_pct=_parse_float(sc_raw.get("max_spread_pct"), 0.25, "screener.max_spread_pct"),
+        testnet_max_spread_pct=_parse_float(
+            sc_raw.get("testnet_max_spread_pct"), 1.50, "screener.testnet_max_spread_pct"
+        ),
+        min_adx=_parse_float(sc_raw.get("min_adx"), 18.0, "screener.min_adx"),
+        min_rsi=_parse_float(sc_raw.get("min_rsi"), 45.0, "screener.min_rsi"),
+        max_rsi=_parse_float(sc_raw.get("max_rsi"), 75.0, "screener.max_rsi"),
+        ema_fast_period=_parse_int(sc_raw.get("ema_fast_period"), 20, "screener.ema_fast_period"),
+        ema_slow_period=_parse_int(sc_raw.get("ema_slow_period"), 50, "screener.ema_slow_period"),
+        adx_period=_parse_int(sc_raw.get("adx_period"), 14, "screener.adx_period"),
+        rsi_period=_parse_int(sc_raw.get("rsi_period"), 14, "screener.rsi_period"),
+        atr_period=_parse_int(sc_raw.get("atr_period"), 14, "screener.atr_period"),
+        atr_score_min_pct=_parse_float(sc_raw.get("atr_score_min_pct"), 0.2, "screener.atr_score_min_pct"),
+        atr_score_max_pct=_parse_float(sc_raw.get("atr_score_max_pct"), 5.0, "screener.atr_score_max_pct"),
+        retain_score_bonus=_parse_float(sc_raw.get("retain_score_bonus"), 5.0, "screener.retain_score_bonus"),
         denylist_symbols=denylist_symbols,
     )
 
@@ -546,7 +693,7 @@ def load_config(
     private_key_env = os.environ.get("BINANCE_PRIVATE_KEY_PATH", "").strip()
     binance_private_key_path = private_key_env if private_key_env else None
 
-    notify_cooldown = float(nt_raw.get("cooldown_seconds", 30.0))
+    notify_cooldown = _parse_float(nt_raw.get("cooldown_seconds"), 30.0, "notifications.cooldown_seconds")
     _require_non_negative("notifications.cooldown_seconds", notify_cooldown)
 
     notifications = NotificationConfig(
@@ -591,7 +738,6 @@ _NON_OVERRIDABLE_STRATEGY_FIELDS = frozenset(
         "symbol_overrides",
         "kline_interval",
         "kline_limit",
-        "mtf_kline_interval",
         "correlation_guard_enabled",
         "max_portfolio_correlation",
         "correlation_lookback_bars",

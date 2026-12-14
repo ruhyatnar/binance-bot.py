@@ -72,7 +72,7 @@ def test_preflight_probe_loads_env_and_redacts_error_detail(tmp_path: Path, monk
         patch("scripts.preflight_probe.load_config", return_value=fake_cfg),
         patch("scripts.preflight_probe.BinanceRestClient", return_value=mock_client),
     ):
-        rc = preflight_probe.main(["--config", "config/config.yaml", "--env", str(env_file)])
+        rc = preflight_probe.main(["--config", "config/config.example.yaml", "--env", str(env_file)])
 
     assert rc == 1
     err = capsys.readouterr().err

@@ -91,7 +91,7 @@ function updateStorageTelemetry(sh) {
     const st = String(sh.status || "ok").toUpperCase();
     statusEl.textContent = st;
     statusEl.className =
-      "badge " + (st === "OK" ? "badge-running" : st === "WARN" ? "badge-paused" : "badge-danger");
+      "badge " + (st === "OK" ? "badge-running" : st === "WARN" ? "badge-warn" : "badge-fail");
   }
   if (sizeEl) {
     const mb = Number(sh.total_mb ?? 0);
@@ -116,13 +116,13 @@ function renderReadinessScorecard(data) {
     scoreEl.textContent = `${score} / 100`;
     scoreEl.className =
       "badge num " +
-      (status === "READY" ? "badge-running" : status === "CAUTION" ? "badge-paused" : "badge-danger");
+      (status === "READY" ? "badge-running" : status === "CAUTION" ? "badge-warn" : "badge-fail");
   }
   if (statusEl) {
     statusEl.textContent = status;
     statusEl.className =
       "badge " +
-      (status === "READY" ? "badge-running" : status === "CAUTION" ? "badge-paused" : "badge-danger");
+      (status === "READY" ? "badge-running" : status === "CAUTION" ? "badge-warn" : "badge-fail");
   }
 
   if (!gridEl) return;
@@ -154,7 +154,7 @@ function renderReadinessScorecard(data) {
 
     const badge = document.createElement("span");
     badge.className =
-      "badge " + (st === "PASS" ? "badge-running" : st === "WARN" ? "badge-paused" : "badge-danger");
+      "badge " + (st === "PASS" ? "badge-running" : st === "WARN" ? "badge-warn" : "badge-fail");
     badge.textContent = `${st} · ${chk.weight ?? 0}`;
 
     top.append(nameEl, badge);
@@ -338,6 +338,7 @@ export async function refreshSystemOps(onUnauthorized) {
     { key: "locks", path: "/api/v1/risk/locks", fn: (d) => renderPairLocksList(d && d.locks, onUnauthorized) },
   ];
 
+  let firstErr = null;
   await Promise.all(
     endpoints.map(async (ep) => {
       try {
@@ -346,10 +347,16 @@ export async function refreshSystemOps(onUnauthorized) {
       } catch (err) {
         if (err && err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
           onUnauthorized();
+        } else if (err) {
+          console.warn(`System ops refresh failed (${ep.key}):`, err.message || err);
+          if (!firstErr) firstErr = err.message || String(err);
         }
       }
     })
   );
+  if (firstErr) {
+    showBanner("System telemetry refresh failed: " + firstErr, "warn");
+  }
 }
 
 function parseDiagOutputChecks(outputText) {
@@ -392,7 +399,7 @@ function renderSystemDiagOutput(title, data) {
     ul.className = "diag-checklist";
     const li = document.createElement("li");
     const badge = document.createElement("span");
-    badge.className = "badge " + (data.sent ? "badge-running" : "badge-paused");
+    badge.className = "badge " + (data.sent ? "badge-running" : "badge-muted");
     badge.textContent = data.sent ? "SENT" : "NOT SENT";
     const label = document.createElement("span");
     label.textContent = data.detail
@@ -416,7 +423,7 @@ function renderSystemDiagOutput(title, data) {
       const li = document.createElement("li");
       const ok = chk.ok === true || chk.passed === true || chk.status === "ok" || chk.status === "PASS";
       const badge = document.createElement("span");
-      badge.className = "badge " + (ok ? "badge-running" : "badge-paused");
+      badge.className = "badge " + (ok ? "badge-running" : "badge-fail");
       badge.textContent = ok ? "PASS" : "FAIL";
       const label = document.createElement("span");
       label.textContent =
@@ -461,7 +468,12 @@ export function renderSystemResources(snap) {
   }
   if (loopEl) {
     const loopName = (res && res.event_loop) || "--";
-    const jsonTag = wsExec && wsExec.using_orjson ? "orjson" : "stdjson";
+    const jsonTag =
+      wsExec && typeof wsExec.using_orjson === "boolean"
+        ? wsExec.using_orjson
+          ? "orjson"
+          : "stdjson"
+        : "N/A";
     loopEl.textContent = `${loopName} · ${jsonTag}`;
   }
   if (wsEl) {
@@ -583,33 +595,59 @@ export function initSystemDiagnostics(onUnauthorized) {
     });
   }
 
+  const aiForm = document.getElementById("ai-form");
   const aiBtn = document.getElementById("btn-ai-analyze");
-  if (aiBtn) {
-    aiBtn.addEventListener("click", async () => {
-      if (!state.token) {
-        showBanner("Connect with admin token first.", "warn");
-        return;
-      }
-      const out = document.getElementById("ai-output");
-      aiBtn.disabled = true;
-      out.textContent = "Analyzing… (up to 2 minutes)";
+  let aiAbortController = null;
+  let aiReqSeq = 0;
+  const runAiAnalyze = async () => {
+    if (!state.token) {
+      showBanner("Connect with admin token first.", "warn");
+      return;
+    }
+    const out = document.getElementById("ai-output");
+    if (aiAbortController) {
       try {
-        const focus = document.getElementById("ai-focus").value.trim();
-        const res = await apiFetch(state.token, "/api/v1/ai/analyze", {
-          method: "POST",
-          body: JSON.stringify({ focus }),
-        });
-        out.textContent = res.analysis || "(empty response)";
-      } catch (err) {
-        if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
-          onUnauthorized();
-        } else {
-          out.textContent = `Error: ${err.message}`;
-        }
-      } finally {
-        aiBtn.disabled = !state.token;
+        aiAbortController.abort();
+      } catch {
+        // ignore
       }
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    aiAbortController = controller;
+    const reqSeq = ++aiReqSeq;
+    if (aiBtn) aiBtn.disabled = true;
+    if (out) out.textContent = "Analyzing… (up to 2 minutes)";
+    try {
+      const focusEl = document.getElementById("ai-focus");
+      const focus = focusEl ? focusEl.value.trim() : "";
+      const res = await apiFetch(state.token, "/api/v1/ai/analyze", {
+        method: "POST",
+        body: JSON.stringify({ focus }),
+        signal: controller ? controller.signal : undefined,
+      });
+      if (reqSeq !== aiReqSeq) return;
+      if (out) out.textContent = res.analysis || "(empty response)";
+    } catch (err) {
+      if (reqSeq !== aiReqSeq || (err && err.name === "AbortError")) return;
+      if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
+        onUnauthorized();
+      } else if (out) {
+        out.textContent = `Error: ${err.message}`;
+      }
+    } finally {
+      if (reqSeq === aiReqSeq) {
+        aiAbortController = null;
+        if (aiBtn) aiBtn.disabled = !state.token;
+      }
+    }
+  };
+  if (aiForm) {
+    aiForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      runAiAnalyze();
     });
+  } else if (aiBtn) {
+    aiBtn.addEventListener("click", runAiAnalyze);
   }
 
   const refreshReadinessBtn = document.getElementById("btn-refresh-readiness");

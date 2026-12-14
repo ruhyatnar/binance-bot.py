@@ -11,6 +11,7 @@ import time
 from typing import Any, Callable, Optional
 
 from core.filters import SymbolFilterCache
+from core.json_fast import USING_ORJSON
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +158,7 @@ class PaperExecutionBroker:
                 "open_shadow_orders": len(self._open_orders),
                 "avg_order_latency_ms": avg_lat,
                 "last_order_latency_ms": round(self._latencies_ms[-1], 2) if self._latencies_ms else 0.0,
+                "using_orjson": USING_ORJSON,
             }
 
     # --- Persistence & balance sync ---

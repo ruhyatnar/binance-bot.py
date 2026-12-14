@@ -38,6 +38,7 @@ def _make_cfg(
     testnet: bool = True,
     token: str = "test-admin-token-0123456789abcdef012345",
     paper: bool = True,
+    binance_api_secret: str = "valid_binance_testnet_secret_xyz789",
 ) -> AppConfig:
     return AppConfig(
         exchange=ExchangeConfig(testnet=testnet, symbols=["BTCUSDT", "ETHUSDT"]),
@@ -49,6 +50,7 @@ def _make_cfg(
         notifications=NotificationConfig(telegram_bot_token="123:tok", telegram_chat_id="999"),
         bot_admin_token=token,
         binance_api_key="valid_binance_testnet_key_abc123",
+        binance_api_secret=binance_api_secret,
     )
 
 
@@ -174,6 +176,13 @@ def test_rate_limiter_snapshots_and_readiness_scorecard(tmp_path):
     assert ready["status"] == "READY"
     assert ready["score"] == 100
     assert len(ready["checks"]) == 8
+
+    # Missing signing secret on live testnet paper (non-local broker) triggers BLOCKED
+    no_secret_cfg = _make_cfg(tmp_path, binance_api_secret="")
+    no_secret_res = evaluate_production_readiness(
+        config=no_secret_cfg, state=st, db=db, executor=exec_stub, rest_client=rc_stub, backup_dir=bdir
+    )
+    assert no_secret_res["status"] == "BLOCKED"
 
     # Weak token & missing live creds trigger BLOCKED
     bad_cfg = _make_cfg(tmp_path, token="weak", paper=False)

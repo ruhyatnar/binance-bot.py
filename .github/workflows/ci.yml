@@ -28,14 +28,19 @@ jobs:
       - name: Byte-compile check
         run: python -m compileall -q config core scripts server strategy tests main.py
 
+      - name: Run pytest
+        run: pytest -q
+
       - name: Create credential template for drift check
         run: cp .env.example .env
 
       - name: Check .env.example drift
         run: python scripts/check_env_drift.py
 
-      - name: Create runtime config from template
-        run: cp config/config.example.yaml config/config.yaml
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
 
-      - name: Run pytest
-        run: pytest -q
+      - name: Check WebUI JS syntax
+        run: npm run check:js

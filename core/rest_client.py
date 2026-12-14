@@ -11,16 +11,42 @@ from typing import Any, Callable, Literal, Optional, Union
 
 from binance_common.configuration import ConfigurationRestAPI
 from binance_common.constants import SPOT_REST_API_PROD_URL, SPOT_REST_API_TESTNET_URL
+import requests
 try:
-    from binance_common.errors import RateLimitBanError, TooManyRequestsError
+    from binance_common.errors import NetworkError, RateLimitBanError, ServerError, TooManyRequestsError
 except ImportError:  # pragma: no cover
+    NetworkError = ()  # type: ignore[misc,assignment]
     RateLimitBanError = ()  # type: ignore[misc,assignment]
+    ServerError = ()  # type: ignore[misc,assignment]
     TooManyRequestsError = ()  # type: ignore[misc,assignment]
 from binance_sdk_spot.spot import Spot
 
 from core.rate_limiter import OrderCountTracker, WeightGovernor
 
 logger = logging.getLogger(__name__)
+_TRANSIENT_BACKOFF_SECONDS = (0.3, 0.8)
+
+
+def _is_transient_rest_error(exc: Exception, status_code: Any) -> bool:
+    """Return True only for retryable HTTP 5xx, timeout, or connection errors (never 4xx/418/-1021)."""
+    if isinstance(exc, (RateLimitBanError, TooManyRequestsError)) or status_code in (418, 429):
+        return False
+    if status_code == -1021 or "-1021" in str(exc):
+        return False
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        if status_code < 0 or (400 <= status_code < 500):
+            return False
+        if 500 <= status_code < 600:
+            return True
+    if isinstance(exc, (ServerError, NetworkError, TimeoutError, ConnectionError)):
+        return True
+    if isinstance(exc, requests.exceptions.HTTPError):
+        resp = getattr(exc, "response", None)
+        resp_status = getattr(resp, "status_code", None)
+        return isinstance(resp_status, int) and 500 <= resp_status < 600
+    if isinstance(exc, requests.exceptions.RequestException):
+        return True
+    return False
 
 
 def _extract_retry_after(exc: Exception) -> Optional[float]:
@@ -109,9 +135,10 @@ class BinanceRestClient:
         weight: int = 1,
         priority: Literal["high", "normal"] = "normal",
         is_order: bool = False,
+        retry_transient: bool = False,
         **kwargs: Any,
     ) -> Any:
-        """Execute a REST call with rate-limit governor, HTTP 418 fail-fast, and HTTP 429 backoff."""
+        """Execute a REST call with rate-limit governor, HTTP 418 fail-fast, HTTP 429 backoff, and optional read-only transient retry."""
         for attempt in range(max_retries):
             if not self.rate_limiter.acquire(weight=weight, priority=priority):
                 raise RuntimeError(f"Rate limit budget exhausted (priority={priority}, weight={weight})")
@@ -165,6 +192,22 @@ class BinanceRestClient:
                     )
                     time.sleep(delay)
                     continue
+                if (
+                    retry_transient
+                    and not is_order
+                    and attempt < max_retries - 1
+                    and _is_transient_rest_error(exc, status_code)
+                ):
+                    delay = _TRANSIENT_BACKOFF_SECONDS[min(attempt, len(_TRANSIENT_BACKOFF_SECONDS) - 1)]
+                    logger.warning(
+                        "Transient REST read error on attempt %d/%d; retrying in %.2fs: %s",
+                        attempt + 1,
+                        max_retries,
+                        delay,
+                        err_msg,
+                    )
+                    time.sleep(delay)
+                    continue
                 raise
 
         raise RuntimeError("Exhausted retries without returning a response")
@@ -201,6 +244,7 @@ class BinanceRestClient:
             self.client.rest_api.exchange_info,
             symbols=[s.upper() for s in symbols],
             weight=20,
+            retry_transient=True,
         )
 
     def get_spot_trading_exchange_info(self) -> dict[str, Any]:
@@ -209,6 +253,7 @@ class BinanceRestClient:
             symbol_status="TRADING",
             show_permission_sets=False,
             weight=20,
+            retry_transient=True,
         )
 
     def get_all_24hr_tickers(self) -> list[dict[str, Any]]:
@@ -216,6 +261,7 @@ class BinanceRestClient:
             self.client.rest_api.ticker24hr,
             symbol_status="TRADING",
             weight=80,
+            retry_transient=True,
         )
         return result if isinstance(result, list) else []
 
@@ -224,6 +270,7 @@ class BinanceRestClient:
             self.client.rest_api.get_account,
             recv_window=self.recv_window_ms,
             weight=20,
+            retry_transient=True,
         )
 
     def get_klines(
@@ -246,6 +293,7 @@ class BinanceRestClient:
         return self._call_with_backoff(
             self.client.rest_api.klines,
             weight=2,
+            retry_transient=True,
             **kwargs,
         )
 
@@ -258,6 +306,7 @@ class BinanceRestClient:
         return self._call_with_backoff(
             self.client.rest_api.get_open_orders,
             weight=weight,
+            retry_transient=True,
             **kwargs,
         )
 
@@ -430,7 +479,12 @@ class BinanceRestClient:
             kwargs["order_id"] = int(order_id)
         if orig_client_order_id:
             kwargs["orig_client_order_id"] = orig_client_order_id
-        return self._call_with_backoff(self.client.rest_api.get_order, weight=4, **kwargs)
+        return self._call_with_backoff(
+            self.client.rest_api.get_order,
+            weight=4,
+            retry_transient=True,
+            **kwargs,
+        )
 
     def get_my_trades(
         self,
@@ -449,12 +503,13 @@ class BinanceRestClient:
         result = self._call_with_backoff(
             self.client.rest_api.my_trades,
             weight=20,
+            retry_transient=True,
             **kwargs,
         )
         return result if isinstance(result, list) else []
 
     def get_server_time(self) -> dict[str, Any]:
-        return self._call_with_backoff(self.client.rest_api.time, weight=1)
+        return self._call_with_backoff(self.client.rest_api.time, weight=1, retry_transient=True)
 
     def test_new_order(
         self,

@@ -47,7 +47,7 @@ def test_clamp_stop_limit_price_respects_percent_price_by_side() -> None:
 
 
 def test_open_position_places_exchange_stop_loss_when_enabled(tmp_path) -> None:
-    cfg = load_config()
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.risk.entry_order_type = "MARKET"
     cfg.risk.sizing_mode = "fixed"
     cfg.risk.enable_exchange_stop_loss = True
@@ -90,7 +90,7 @@ def test_open_position_places_exchange_stop_loss_when_enabled(tmp_path) -> None:
 
 
 def test_software_exit_skips_market_sell_if_protective_order_already_filled(tmp_path) -> None:
-    cfg = load_config()
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.risk.enable_exchange_stop_loss = True
     cfg.risk.stop_loss_pct = 2.0
     cfg.risk.take_profit_pct = 3.0
@@ -144,7 +144,7 @@ def test_software_exit_skips_market_sell_if_protective_order_already_filled(tmp_
 
 
 def test_exit_exception_rearms_position_and_clears_in_flight(tmp_path) -> None:
-    cfg = load_config()
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.risk.enable_exchange_stop_loss = False
 
     db = DatabaseManager(str(tmp_path / "test.db"))
@@ -188,7 +188,7 @@ def test_exit_exception_rearms_position_and_clears_in_flight(tmp_path) -> None:
 
 
 def test_amend_protective_stop_replaces_when_missing_and_enabled(tmp_path) -> None:
-    cfg = load_config()
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.risk.enable_exchange_stop_loss = True
     db = DatabaseManager(str(tmp_path / "amend.db"))
     fm = _make_filters_manager()
@@ -224,7 +224,7 @@ def test_amend_protective_stop_replaces_when_missing_and_enabled(tmp_path) -> No
 def test_amend_protective_stop_restores_old_sl_and_alerts_when_unprotected(tmp_path) -> None:
     from core.ws_client import WsApiError
 
-    cfg = load_config()
+    cfg = load_config("config/config.example.yaml", env_path=None)
     cfg.risk.enable_exchange_stop_loss = True
     db = DatabaseManager(str(tmp_path / "amend_fallback.db"))
     fm = _make_filters_manager()

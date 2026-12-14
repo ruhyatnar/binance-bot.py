@@ -52,6 +52,8 @@ class RiskManager:
         self._last_btc_price_ts: Optional[float] = None
         self._pair_daily_pnl: dict[str, float] = {}
         self._pair_quarantined: set[str] = set()
+        self._pending_partial_pnl: dict[str, float] = {}
+        self._pending_partial_notional: dict[str, float] = {}
         self._pair_locks: dict[str, dict[str, Any]] = {}
         self._last_breaker_log_ts: Optional[float] = None
         self._last_btc_stale_log_ts: Optional[float] = None
@@ -95,6 +97,12 @@ class RiskManager:
             self._rolling_pnl_history = [float(x) for x in data.get("rolling_pnl_history", [])]
             self._pair_daily_pnl = {str(k): float(v) for k, v in data.get("pair_daily_pnl", {}).items()}
             self._pair_quarantined = {str(s) for s in data.get("pair_quarantined", [])}
+            self._pending_partial_pnl = {
+                str(k).upper(): float(v) for k, v in (data.get("pending_partial_pnl") or {}).items()
+            }
+            self._pending_partial_notional = {
+                str(k).upper(): float(v) for k, v in (data.get("pending_partial_notional") or {}).items()
+            }
             self._roll_daily_entries_if_needed()
         cusum_data = self.db.get_risk_state("cusum_drift_v1")
         if cusum_data:
@@ -267,6 +275,8 @@ class RiskManager:
                 "rolling_pnl_history": self._rolling_pnl_history[-win:],
                 "pair_daily_pnl": self._pair_daily_pnl,
                 "pair_quarantined": sorted(self._pair_quarantined),
+                "pending_partial_pnl": dict(self._pending_partial_pnl),
+                "pending_partial_notional": dict(self._pending_partial_notional),
             },
         )
 
@@ -698,6 +708,8 @@ class RiskManager:
             self._roll_daily_entries_if_needed(ts)
             self._cooldowns[sym] = ts
             self._daily_entries += 1
+            self._pending_partial_pnl.pop(sym, None)
+            self._pending_partial_notional.pop(sym, None)
             self._persist_state()
 
     def record_trade_result(
@@ -709,44 +721,61 @@ class RiskManager:
         is_partial: bool = False,
         notional_usdt: Optional[float] = None,
     ) -> Optional[dict[str, Any]]:
-        """Record trade PnL, updating loss streak (full exits), rolling drawdown, cooldown, and CUSUM."""
+        """Record trade PnL, accumulating partial legs until final close for drawdown, streak, and CUSUM."""
         ts = time.time() if now is None else float(now)
         sym = symbol.upper()
-        pnl_float = float(realized_pnl)
+        pnl_dec = realized_pnl if isinstance(realized_pnl, Decimal) else Decimal(str(realized_pnl))
+        pnl_float = float(pnl_dec)
         cusum_transition: Optional[dict[str, Any]] = None
         with self._lock:
             self._roll_daily_entries_if_needed(ts)
-            if not is_partial:
-                self._cooldowns[sym] = ts
             self._pair_daily_pnl[sym] = self._pair_daily_pnl.get(sym, 0.0) + pnl_float
             pair_limit = float(getattr(self.config, "pair_daily_max_loss_usdt", 0.0))
             if pair_limit > 0 and self._pair_daily_pnl[sym] <= -pair_limit:
                 self._pair_quarantined.add(sym)
-            if not is_partial:
-                if realized_pnl < _ZERO:
-                    self._loss_streak += 1
-                    if (
-                        self.config.max_loss_streak > 0
-                        and self._loss_streak >= self.config.max_loss_streak
-                    ):
-                        self._loss_streak_pause_until = ts + self.config.loss_streak_pause_seconds
-                else:
-                    self._loss_streak = 0
-                    self._loss_streak_pause_until = 0.0
+
+            if is_partial:
+                self._pending_partial_pnl[sym] = self._pending_partial_pnl.get(sym, 0.0) + pnl_float
+                if notional_usdt is not None and float(notional_usdt) > 0.0:
+                    self._pending_partial_notional[sym] = (
+                        self._pending_partial_notional.get(sym, 0.0) + float(notional_usdt)
+                    )
+                self._persist_state()
+                return None
+
+            pending_pnl = self._pending_partial_pnl.pop(sym, 0.0)
+            pending_notional = self._pending_partial_notional.pop(sym, 0.0)
+            combined_pnl_dec = pnl_dec + Decimal(str(pending_pnl))
+            combined_pnl_float = float(combined_pnl_dec)
+
+            self._cooldowns[sym] = ts
+            if combined_pnl_dec < _ZERO:
+                self._loss_streak += 1
+                if (
+                    self.config.max_loss_streak > 0
+                    and self._loss_streak >= self.config.max_loss_streak
+                ):
+                    self._loss_streak_pause_until = ts + self.config.loss_streak_pause_seconds
+            else:
+                self._loss_streak = 0
+                self._loss_streak_pause_until = 0.0
+
             win = self._rolling_window_size()
-            self._rolling_pnl_history.append(pnl_float)
+            self._rolling_pnl_history.append(combined_pnl_float)
             if len(self._rolling_pnl_history) > win:
                 self._rolling_pnl_history = self._rolling_pnl_history[-win:]
 
             self._sync_cusum_config()
-            if not is_partial and bool(getattr(self.config, "cusum_enabled", True)):
+            if bool(getattr(self.config, "cusum_enabled", True)):
+                final_notional = float(notional_usdt) if (notional_usdt is not None and float(notional_usdt) > 0.0) else 0.0
+                total_notional = final_notional + pending_notional
                 ref_notional = (
-                    float(notional_usdt)
-                    if (notional_usdt is not None and float(notional_usdt) > 0.0)
+                    total_notional
+                    if total_notional > 0.0
                     else float(getattr(self.config, "order_quote_usdt", 25.0) or 25.0)
                 )
-                ret_pct = (pnl_float / ref_notional) if ref_notional > 0.0 else 0.0
-                res = self.cusum_monitor.record_trade(ret_pct, pnl_usdt=pnl_float, now=ts)
+                ret_pct = (combined_pnl_float / ref_notional) if ref_notional > 0.0 else 0.0
+                res = self.cusum_monitor.record_trade(ret_pct, pnl_usdt=combined_pnl_float, now=ts)
                 if res.get("transitioned") and res.get("status") in ("THROTTLED", "PAUSED", "ALERT"):
                     cusum_transition = res
                 self._persist_cusum_state()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import asdict
 from decimal import Decimal
 import inspect
@@ -59,8 +60,10 @@ from scripts.backtest import interval_to_ms
 from scripts.setup_wizard import ensure_admin_token
 from server.app import create_app
 from strategy.correlation import evaluate_portfolio_correlation
+from strategy.indicators import atr
 from strategy.pair_screener import TrendPairScreener
 from strategy.scanner import VolatilityDetector, get_effective_strategy
+from strategy.trade_policy import compute_atr_bracket
 
 logger = logging.getLogger(__name__)
 
@@ -492,39 +495,61 @@ def _refresh_htf_closes(
     config: AppConfig,
     htf_closes_cache: dict[str, list[Decimal]],
     symbols: list[str],
+    htf_lock: Optional[threading.Lock] = None,
+    htf_last_open_ts: Optional[dict[tuple[str, str], int]] = None,
 ) -> None:
     """Fetch higher-timeframe closed candle closes for MTF regime filtering."""
-    mtf_interval = getattr(config.strategy, "mtf_kline_interval", "15m")
-    limit = max(60, int(getattr(config.strategy, "mtf_ema_period", 50)) + 15)
+    lock_ctx = htf_lock if htf_lock is not None else nullcontext()
     for sym in symbols:
+        eff_strat = get_effective_strategy(config.strategy, sym)
+        mtf_interval = str(
+            getattr(
+                eff_strat,
+                "mtf_kline_interval",
+                getattr(config.strategy, "mtf_kline_interval", "15m"),
+            )
+            or "15m"
+        ).strip()
+        limit = max(
+            60,
+            int(getattr(eff_strat, "mtf_ema_period", getattr(config.strategy, "mtf_ema_period", 50))) + 15,
+        )
         try:
             raw = rest_client.get_klines(symbol=sym, interval=mtf_interval, limit=limit)
             candles = _parse_klines(raw or [])
             if len(candles) >= 2:
-                htf_closes_cache[sym] = [
-                    Decimal(str(c["close"]))
-                    for c in candles[:-1]
-                    if isinstance(c, dict) and c.get("close") is not None
+                closed_candles = [
+                    c for c in candles[:-1] if isinstance(c, dict) and c.get("close") is not None
                 ]
+                closes = [Decimal(str(c["close"])) for c in closed_candles]
+                last_open_ts = int(closed_candles[-1].get("open_time") or 0) if closed_candles else 0
+                with lock_ctx:
+                    htf_closes_cache[sym] = closes
+                    if htf_last_open_ts is not None and last_open_ts > 0:
+                        htf_last_open_ts[(sym, mtf_interval)] = last_open_ts
         except Exception as exc:
             logger.debug("Failed to refresh HTF klines (%s) for %s: %s", mtf_interval, sym, exc)
 
 
 def _resolve_ws_kline_intervals(config: AppConfig) -> list[str]:
-    """Return deduplicated [primary, mtf] intervals required for multiplexed WS kline streams."""
+    """Return deduplicated [primary, *mtf] intervals required for multiplexed WS kline streams."""
     strategy = getattr(config, "strategy", None)
     if strategy is None:
         return []
     primary = str(getattr(strategy, "kline_interval", "1m") or "1m").strip()
     intervals = [primary]
-    mtf = str(getattr(strategy, "mtf_kline_interval", "15m") or "15m").strip()
-    any_mtf = bool(getattr(strategy, "enable_mtf_regime", False)) or any(
-        bool(ov.get("enable_mtf_regime"))
-        for ov in (getattr(strategy, "symbol_overrides", None) or {}).values()
-        if isinstance(ov, dict)
-    )
-    if any_mtf and mtf and mtf != primary:
-        intervals.append(mtf)
+    seen = {primary}
+    default_mtf = str(getattr(strategy, "mtf_kline_interval", "15m") or "15m").strip()
+    if bool(getattr(strategy, "enable_mtf_regime", False)) and default_mtf and default_mtf not in seen:
+        intervals.append(default_mtf)
+        seen.add(default_mtf)
+    for ov in (getattr(strategy, "symbol_overrides", None) or {}).values():
+        if not isinstance(ov, dict) or not bool(ov.get("enable_mtf_regime", getattr(strategy, "enable_mtf_regime", False))):
+            continue
+        ov_mtf = str(ov.get("mtf_kline_interval") or default_mtf).strip()
+        if ov_mtf and ov_mtf not in seen:
+            intervals.append(ov_mtf)
+            seen.add(ov_mtf)
     return intervals
 
 
@@ -533,21 +558,28 @@ def _make_ws_kline_handler(
     state: SystemState,
     volume_stats_cache: dict[str, tuple[float, float]],
     htf_closes_cache: dict[str, list[Decimal]],
+    htf_lock: Optional[threading.Lock] = None,
+    htf_last_open_ts: Optional[dict[tuple[str, str], int]] = None,
 ) -> Any:
     """Create a thread-safe callback that routes WS kline updates into SystemState and caches."""
-    htf_lock = threading.Lock()
-    htf_last_open_ts: dict[tuple[str, str], int] = {}
+    if htf_lock is None:
+        htf_lock = threading.Lock()
+    if htf_last_open_ts is None:
+        htf_last_open_ts = {}
 
     def _on_ws_kline(sym: str, interval: str, candle: dict[str, Any], is_closed: bool) -> None:
         strategy = getattr(config, "strategy", None)
         primary_iv = str(getattr(strategy, "kline_interval", "1m") or "1m").strip()
-        mtf_iv = str(getattr(strategy, "mtf_kline_interval", "15m") or "15m").strip()
+        eff_strat = get_effective_strategy(strategy, sym) if strategy is not None else None
+        mtf_iv = str(
+            getattr(eff_strat, "mtf_kline_interval", getattr(strategy, "mtf_kline_interval", "15m"))
+            or "15m"
+        ).strip()
         if interval == primary_iv:
             appended = state.upsert_candle(sym, candle) if hasattr(state, "upsert_candle") else False
             if is_closed or appended or sym not in volume_stats_cache:
                 candles = state.get_candles(sym)
                 if candles:
-                    eff_strat = get_effective_strategy(strategy, sym)
                     raw_lb = getattr(eff_strat, "volume_lookback_bars", 20)
                     lb = (
                         max(1, int(raw_lb))
@@ -562,7 +594,8 @@ def _make_ws_kline_handler(
                 return
             close_dec = Decimal(str(close_val))
             key = (sym, interval)
-            max_keep = max(80, int(getattr(strategy, "mtf_ema_period", 50)) + 20)
+            mtf_ema_p = int(getattr(eff_strat, "mtf_ema_period", getattr(strategy, "mtf_ema_period", 50)))
+            max_keep = max(80, mtf_ema_p + 20)
             with htf_lock:
                 cur_buf = htf_closes_cache.get(sym)
                 new_buf = list(cur_buf) if cur_buf else []
@@ -588,10 +621,13 @@ async def kline_refresh_loop(
     htf_closes_cache: dict[str, list[Decimal]],
     kline_refresh_event: Optional[asyncio.Event] = None,
     depth_engine: Optional[DepthCacheEngine] = None,
+    htf_lock: Optional[threading.Lock] = None,
+    htf_last_open_ts: Optional[dict[tuple[str, str], int]] = None,
 ) -> None:
     """Refresh primary and HTF kline caches in the background without blocking trading ticks."""
     last_kline_refresh = time.monotonic()
     last_htf_refresh = 0.0
+    lock_ctx = htf_lock if htf_lock is not None else nullcontext()
     supports_ws_kline_health = depth_engine is not None and (
         (isinstance(DepthCacheEngine, type) and isinstance(depth_engine, DepthCacheEngine))
         or "is_kline_stream_healthy" in getattr(depth_engine, "__dict__", {})
@@ -620,7 +656,10 @@ async def kline_refresh_loop(
             force_reload = False
             if kline_refresh_event is not None and kline_refresh_event.is_set():
                 kline_refresh_event.clear()
-                htf_closes_cache.clear()
+                with lock_ctx:
+                    htf_closes_cache.clear()
+                    if htf_last_open_ts is not None:
+                        htf_last_open_ts.clear()
                 force_reload = True
 
             raw_monitored = state.get_monitored_symbols() if hasattr(state, "get_monitored_symbols") else None
@@ -640,9 +679,13 @@ async def kline_refresh_loop(
             for stale_sym in list(volume_stats_cache.keys()):
                 if stale_sym not in keep_monitored:
                     volume_stats_cache.pop(stale_sym, None)
-            for stale_sym in list(htf_closes_cache.keys()):
-                if stale_sym not in keep_entry:
-                    htf_closes_cache.pop(stale_sym, None)
+            with lock_ctx:
+                for stale_sym in list(htf_closes_cache.keys()):
+                    if stale_sym not in keep_entry:
+                        htf_closes_cache.pop(stale_sym, None)
+                        if htf_last_open_ts is not None:
+                            for k in [k for k in htf_last_open_ts if k[0] == stale_sym]:
+                                htf_last_open_ts.pop(k, None)
 
             enable_ws_klines = bool(getattr(getattr(config, "exchange", None), "enable_ws_klines", True))
             if force_reload and supports_ws_kline_health and hasattr(depth_engine, "update_kline_intervals"):
@@ -650,7 +693,6 @@ async def kline_refresh_loop(
                 await asyncio.to_thread(depth_engine.update_kline_intervals, desired_ivs)
 
             primary_iv = str(getattr(config.strategy, "kline_interval", "1m") or "1m").strip()
-            mtf_iv = str(getattr(config.strategy, "mtf_kline_interval", "15m") or "15m").strip()
 
             if force_reload or (now_mono - last_kline_refresh) >= kline_refresh_sec:
                 if enable_ws_klines and supports_ws_kline_health and not force_reload:
@@ -676,27 +718,37 @@ async def kline_refresh_loop(
                     )
                 last_kline_refresh = now_mono
 
-            any_mtf_enabled = any(
-                bool(getattr(get_effective_strategy(config.strategy, s), "enable_mtf_regime", False))
-                for s in entry_symbols
-            )
-            if (
-                any_mtf_enabled
-                and mtf_iv != primary_iv
-                and (force_reload or (now_mono - last_htf_refresh) >= htf_refresh_sec)
-            ):
+            htf_candidates: list[tuple[str, str]] = []
+            for s in entry_symbols:
+                eff_s = get_effective_strategy(config.strategy, s)
+                if not bool(getattr(eff_s, "enable_mtf_regime", False)):
+                    continue
+                s_mtf_iv = str(
+                    getattr(
+                        eff_s,
+                        "mtf_kline_interval",
+                        getattr(config.strategy, "mtf_kline_interval", "15m"),
+                    )
+                    or "15m"
+                ).strip()
+                if s_mtf_iv and s_mtf_iv != primary_iv:
+                    htf_candidates.append((s, s_mtf_iv))
+
+            if htf_candidates and (force_reload or (now_mono - last_htf_refresh) >= htf_refresh_sec):
                 if enable_ws_klines and supports_ws_kline_health and not force_reload:
                     htf_age = max(120.0, htf_refresh_sec * 3.0)
+                    with lock_ctx:
+                        cached_syms = {s for s, vals in htf_closes_cache.items() if vals}
                     htf_needed = [
                         s
-                        for s in entry_symbols
+                        for s, s_mtf_iv in htf_candidates
                         if not (
-                            htf_closes_cache.get(s)
-                            and depth_engine.is_kline_stream_healthy(s, mtf_iv, max_age_seconds=htf_age) is True
+                            s in cached_syms
+                            and depth_engine.is_kline_stream_healthy(s, s_mtf_iv, max_age_seconds=htf_age) is True
                         )
                     ]
                 else:
-                    htf_needed = entry_symbols
+                    htf_needed = [s for s, _ in htf_candidates]
                 if htf_needed:
                     await asyncio.to_thread(
                         _refresh_htf_closes,
@@ -704,6 +756,8 @@ async def kline_refresh_loop(
                         config,
                         htf_closes_cache,
                         htf_needed,
+                        htf_lock,
+                        htf_last_open_ts,
                     )
                 last_htf_refresh = now_mono
         except asyncio.CancelledError:
@@ -726,6 +780,8 @@ async def trading_engine_loop(
     config_refresh_event: Optional[asyncio.Event] = None,
     external_kline_refresh: bool = False,
     htf_closes_cache: dict[str, list[Decimal]] | None = None,
+    htf_lock: Optional[threading.Lock] = None,
+    htf_last_open_ts: Optional[dict[tuple[str, str], int]] = None,
 ) -> None:
     """Continuously poll depth cache, refresh klines, evaluate signals, and manage positions."""
     if volume_stats_cache is None:
@@ -734,6 +790,7 @@ async def trading_engine_loop(
     last_htf_refresh = 0.0
     if htf_closes_cache is None:
         htf_closes_cache = {}
+    htf_lock_ctx = htf_lock if htf_lock is not None else nullcontext()
     last_depth_restart: Optional[float] = None
     last_symbol_recover: dict[str, float] = {}
     last_depth_stale_warning: dict[str, float] = {}
@@ -772,7 +829,10 @@ async def trading_engine_loop(
             if config_refresh_event is not None and config_refresh_event.is_set():
                 config_refresh_event.clear()
                 candle_metrics_cache.clear()
-                htf_closes_cache.clear()
+                with htf_lock_ctx:
+                    htf_closes_cache.clear()
+                    if htf_last_open_ts is not None:
+                        htf_last_open_ts.clear()
                 force_kline_reload = True
 
             raw_monitored = (
@@ -840,17 +900,30 @@ async def trading_engine_loop(
                     )
                     last_kline_refresh = now_mono
 
-                if (
-                    getattr(config.strategy, "enable_mtf_regime", False)
-                    and getattr(config.strategy, "mtf_kline_interval", "15m") != config.strategy.kline_interval
-                    and (force_kline_reload or (now_mono - last_htf_refresh) >= htf_refresh_sec)
-                ):
+                primary_iv = str(getattr(config.strategy, "kline_interval", "1m") or "1m").strip()
+                htf_needed = [
+                    s
+                    for s in entry_symbols
+                    if bool(getattr(get_effective_strategy(config.strategy, s), "enable_mtf_regime", False))
+                    and str(
+                        getattr(
+                            get_effective_strategy(config.strategy, s),
+                            "mtf_kline_interval",
+                            getattr(config.strategy, "mtf_kline_interval", "15m"),
+                        )
+                        or "15m"
+                    ).strip()
+                    != primary_iv
+                ]
+                if htf_needed and (force_kline_reload or (now_mono - last_htf_refresh) >= htf_refresh_sec):
                     await asyncio.to_thread(
                         _refresh_htf_closes,
                         rest_client,
                         config,
                         htf_closes_cache,
-                        entry_symbols,
+                        htf_needed,
+                        htf_lock,
+                        htf_last_open_ts,
                     )
                     last_htf_refresh = now_mono
 
@@ -1008,7 +1081,7 @@ async def trading_engine_loop(
                     recent_high = None
                 screener_high_24h = _get_screener_high_24h(state, sym)
                 if screener_high_24h is not None:
-                    high_24h = screener_high_24h
+                    high_24h = max(high_24h, screener_high_24h) if high_24h is not None else screener_high_24h
                 mtf_enabled = getattr(eff_strat, "enable_mtf_regime", False) is True
                 mtf_iv = getattr(eff_strat, "mtf_kline_interval", getattr(strategy_cfg, "mtf_kline_interval", "15m"))
                 kline_iv = getattr(strategy_cfg, "kline_interval", "1m")
@@ -1018,17 +1091,35 @@ async def trading_engine_loop(
                     and isinstance(kline_iv, str)
                     and mtf_iv != kline_iv
                 ):
-                    mtf_closes = htf_closes_cache.get(sym)
+                    with htf_lock_ctx:
+                        mtf_closes = list(htf_closes_cache[sym]) if sym in htf_closes_cache else None
                 else:
-                    mtf_closes = htf_closes_cache.get(sym) or completed_closes
-                raw_tp = getattr(getattr(config, "risk", None), "take_profit_pct", None)
-                raw_est_fee = getattr(getattr(config, "risk", None), "estimated_fee_rate_pct", None)
-                raw_buf_fee = getattr(getattr(config, "risk", None), "breakeven_fee_buffer_pct", None)
+                    mtf_closes = completed_closes
+                rk_cfg = getattr(config, "risk", None)
+                raw_tp = getattr(rk_cfg, "take_profit_pct", None)
+                raw_est_fee = getattr(rk_cfg, "estimated_fee_rate_pct", None)
+                raw_buf_fee = getattr(rk_cfg, "breakeven_fee_buffer_pct", None)
                 target_profit_pct = (
                     Decimal(str(raw_tp))
                     if isinstance(raw_tp, (int, float, Decimal)) and not isinstance(raw_tp, bool)
                     else None
                 )
+                sl_mode = str(getattr(rk_cfg, "sl_mode", "fixed_pct") or "fixed_pct").strip().lower()
+                if sl_mode == "atr" and candles and mid_price > 0:
+                    mid_dec = Decimal(str(mid_price))
+                    closed_c = candles[:-1] if len(candles) > 1 else candles
+                    atr_p = max(2, int(getattr(eff_strat, "atr_period", getattr(strategy_cfg, "atr_period", 14)) or 14))
+                    if len(closed_c) >= atr_p:
+                        h_list = [Decimal(str(c["high"])) for c in closed_c if isinstance(c, dict) and c.get("high") is not None]
+                        l_list = [Decimal(str(c["low"])) for c in closed_c if isinstance(c, dict) and c.get("low") is not None]
+                        c_list = [Decimal(str(c["close"])) for c in closed_c if isinstance(c, dict) and c.get("close") is not None]
+                        if len(h_list) == len(l_list) == len(c_list) and len(c_list) >= atr_p:
+                            atrs = atr(h_list, l_list, c_list, period=atr_p)
+                            if atrs and atrs[-1] > Decimal("0"):
+                                atr_sl_mult = Decimal(str(getattr(rk_cfg, "atr_sl_multiplier", 1.5)))
+                                atr_tp_mult = Decimal(str(getattr(rk_cfg, "atr_tp_multiplier", 3.0)))
+                                atr_b = compute_atr_bracket(mid_dec, atrs[-1], atr_sl_mult, atr_tp_mult)
+                                target_profit_pct = ((atr_b.tp_price - mid_dec) / mid_dec) * Decimal("100")
                 if isinstance(raw_est_fee, (int, float, Decimal)) and not isinstance(raw_est_fee, bool):
                     round_trip_fee_pct = Decimal(str(raw_est_fee)) * Decimal("2")
                 elif isinstance(raw_buf_fee, (int, float, Decimal)) and not isinstance(raw_buf_fee, bool):
@@ -1138,7 +1229,22 @@ async def trading_engine_loop(
                                         {"label": "Correlation", "ok": False, "detail": corr_detail}
                                     )
                             else:
-                                opened = await asyncio.to_thread(executor.open_position, sym, mid_price)
+                                signal_price = float(mid_price)
+                                decision_ts_ms = int(time.time() * 1000)
+                                strategy_id = str(getattr(eff_strat, "strategy_id", "volatility_v1") or "volatility_v1")
+                                regime_tag = str(metrics.get("regime") or metrics.get("mtf_regime") or "") or None
+                                try:
+                                    opened = await asyncio.to_thread(
+                                        executor.open_position,
+                                        sym,
+                                        mid_price,
+                                        signal_price=signal_price,
+                                        decision_ts_ms=decision_ts_ms,
+                                        strategy_id=strategy_id,
+                                        regime_tag=regime_tag,
+                                    )
+                                except TypeError:
+                                    opened = await asyncio.to_thread(executor.open_position, sym, mid_price)
                                 reason = "triggered" if opened is not None else "open_rejected"
 
                 gain_val = metrics.get("gain_pct", 0.0)
@@ -1316,10 +1422,16 @@ async def run_bot() -> int:
         use_paper_broker = (not ex_testnet and rk_paper) or (ex_testnet and rk_paper and rk_local_testnet)
 
         db_path_raw = str(getattr(getattr(config, "database", None), "path", "data/bot_audit.db") or "data/bot_audit.db").strip()
-        if use_paper_broker and not ex_testnet and db_path_raw != ":memory:":
-            raw_shadow_db = getattr(rk_cfg, "shadow_db_path", "data/bot_shadow_mainnet.db")
+        if use_paper_broker and db_path_raw != ":memory:":
+            raw_shadow_db = getattr(rk_cfg, "shadow_db_path", "")
             if isinstance(raw_shadow_db, str) and raw_shadow_db.strip():
-                db_path_raw = raw_shadow_db.strip()
+                cand_shadow = raw_shadow_db.strip()
+                if ex_testnet and cand_shadow == "data/bot_shadow_mainnet.db":
+                    db_path_raw = "data/bot_shadow_testnet.db"
+                else:
+                    db_path_raw = cand_shadow
+            else:
+                db_path_raw = "data/bot_shadow_testnet.db" if ex_testnet else "data/bot_shadow_mainnet.db"
         if db_path_raw != ":memory:":
             lock_dir = Path(db_path_raw).expanduser().resolve().parent
             instance_lock = ModeScopedInstanceLock(
@@ -1341,9 +1453,18 @@ async def run_bot() -> int:
         filters = SymbolFilterCache(rest_client=raw_rest_client)
         volume_stats_cache: dict[str, tuple[float, float]] = {}
         htf_closes_cache: dict[str, list[Decimal]] = {}
+        htf_lock = threading.Lock()
+        htf_last_open_ts: dict[tuple[str, str], int] = {}
         enable_ws_klines = bool(getattr(getattr(config, "exchange", None), "enable_ws_klines", True))
         on_ws_kline = (
-            _make_ws_kline_handler(config, system_state, volume_stats_cache, htf_closes_cache)
+            _make_ws_kline_handler(
+                config,
+                system_state,
+                volume_stats_cache,
+                htf_closes_cache,
+                htf_lock=htf_lock,
+                htf_last_open_ts=htf_last_open_ts,
+            )
             if enable_ws_klines
             else None
         )
@@ -1486,6 +1607,7 @@ async def run_bot() -> int:
                         kline_refresh_event.set()
                     snap = {
                         "enabled": False,
+                        "scan_interval_minutes": int(getattr(config.screener, "scan_interval_minutes", 15) or 15),
                         "mode": "STATIC",
                         "scanned_at": time.time(),
                         "active_symbols": entry,
@@ -1528,6 +1650,7 @@ async def run_bot() -> int:
                     kline_refresh_event.set()
                 snap = {
                     "enabled": True,
+                    "scan_interval_minutes": int(getattr(config.screener, "scan_interval_minutes", 15) or 15),
                     "mode": result.mode,
                     "scanned_at": result.scanned_at,
                     "active_symbols": entry,
@@ -1675,6 +1798,41 @@ async def run_bot() -> int:
         except Exception as exc:
             logger.warning("Failed to load initial klines: %s", exc)
 
+        # Preload HTF closes for symbols with MTF regime enabled before starting trading loop
+        try:
+            initial_entry = (
+                system_state.get_entry_symbols()
+                if hasattr(system_state, "get_entry_symbols")
+                else None
+            ) or list(config.exchange.symbols)
+            primary_iv = str(getattr(config.strategy, "kline_interval", "1m") or "1m").strip()
+            htf_preload_syms = [
+                s
+                for s in initial_entry
+                if bool(getattr(get_effective_strategy(config.strategy, s), "enable_mtf_regime", False))
+                and str(
+                    getattr(
+                        get_effective_strategy(config.strategy, s),
+                        "mtf_kline_interval",
+                        getattr(config.strategy, "mtf_kline_interval", "15m"),
+                    )
+                    or "15m"
+                ).strip()
+                != primary_iv
+            ]
+            if htf_preload_syms:
+                await asyncio.to_thread(
+                    _refresh_htf_closes,
+                    rest_client,
+                    config,
+                    htf_closes_cache,
+                    htf_preload_syms,
+                    htf_lock,
+                    htf_last_open_ts,
+                )
+        except Exception as exc:
+            logger.warning("Failed to preload initial HTF klines: %s", exc)
+
         if isinstance(BinanceRestClient, type) and isinstance(raw_rest_client, BinanceRestClient):
             try:
                 await asyncio.to_thread(raw_rest_client.check_clock_offset)
@@ -1748,6 +1906,8 @@ async def run_bot() -> int:
                 htf_closes_cache=htf_closes_cache,
                 kline_refresh_event=kline_refresh_event,
                 depth_engine=depth_engine,
+                htf_lock=htf_lock,
+                htf_last_open_ts=htf_last_open_ts,
             ),
             name="kline_refresh_loop",
         )
@@ -1766,6 +1926,8 @@ async def run_bot() -> int:
                 config_refresh_event=config_refresh_event,
                 external_kline_refresh=True,
                 htf_closes_cache=htf_closes_cache,
+                htf_lock=htf_lock,
+                htf_last_open_ts=htf_last_open_ts,
             ),
             name="trading_engine_loop",
         )
@@ -1840,7 +2002,12 @@ async def run_bot() -> int:
 
         if server_task is not None:
             if not server_task.done():
-                server_task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(server_task), timeout=3.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    pass
+                if not server_task.done():
+                    server_task.cancel()
             await asyncio.gather(server_task, return_exceptions=True)
 
         if executor is not None and isinstance(OrderLifecycleManager, type) and isinstance(executor, OrderLifecycleManager):

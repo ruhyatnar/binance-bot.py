@@ -12,7 +12,6 @@ export const state = {
   setupRequired: false,
   ws: null,
   wsMode: "idle",
-  wsLatencyMs: null,
   wsRttMs: null,
   wsPingTimer: null,
   wsMessagesPerSec: 0,
@@ -36,6 +35,8 @@ export const state = {
   emaFastSeries: null,
   emaSlowSeries: null,
   candleHistory: [],
+  candleLoadedSymbol: "",
+  candleLoadingSymbol: "",
   chartFittedKey: "",
   chartResizeObserver: null,
   chartResizeHandler: null,
@@ -55,7 +56,6 @@ export const state = {
   seenClosedBaseline: false,
   lastTradesLimit: null,
   posDraftStops: new Map(),
-  prevTradesCount: undefined,
   expandedPositionId: null,
   signalViewMode: "cards",
   logsTapeCategory: "all",
@@ -115,7 +115,6 @@ export const dom = {
   kpiSpread: document.getElementById("kpi-spread"),
   kpiCounts: document.getElementById("kpi-counts"),
   kpiUpdated: document.getElementById("kpi-updated"),
-  exposureHorizon: document.getElementById("exposure-horizon"),
   ddRailFill: document.getElementById("dd-rail-fill"),
   ddRailLabel: document.getElementById("dd-rail-label"),
   panicConfirmBar: document.getElementById("panic-confirm-bar"),
@@ -195,12 +194,11 @@ export function applyWsFrame(frameData) {
 
   merged = Object.assign({}, state.lastSnapshot);
 
-  // Scalar fields
+  // Scalar fields that affect UI chrome/KPIs (meta)
   for (const key of [
     "is_running",
     "testnet",
     "started_at",
-    "uptime_seconds",
     "daily_pnl",
     "daily_pnl_date",
     "trading_mode",
@@ -213,12 +211,18 @@ export function applyWsFrame(frameData) {
     "entry_symbols",
     "pinned_symbols",
     "monitored_symbols",
-    "timestamp",
   ]) {
     if (frameData[key] !== undefined) {
       merged[key] = frameData[key];
       changed.meta = true;
     }
+  }
+  // High-frequency clock fields: update snapshot directly without triggering meta + bento re-renders
+  if (frameData.uptime_seconds !== undefined) {
+    merged.uptime_seconds = frameData.uptime_seconds;
+  }
+  if (frameData.timestamp !== undefined) {
+    merged.timestamp = frameData.timestamp;
   }
 
   if (frameData.balance_usdt !== undefined || frameData.asset_balances !== undefined) {

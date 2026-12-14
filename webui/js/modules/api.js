@@ -59,7 +59,10 @@ export async function apiFetch(token, path, options) {
   opts.headers = mergedHeaders;
   const res = await fetch(path, opts);
   if (res.status === 401 || res.status === 403) {
-    throw new Error("UNAUTHORIZED");
+    const err = new Error("UNAUTHORIZED");
+    err.status = res.status;
+    err.code = "UNAUTHORIZED";
+    throw err;
   }
   if (!res.ok) {
     let detail = "HTTP " + res.status;
@@ -86,7 +89,15 @@ export async function apiFetch(token, path, options) {
     } catch {
       // ignore non-JSON error body
     }
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = res.status;
+    if (res.status === 429) {
+      err.code = "RATE_LIMITED";
+      const ra = res.headers.get("Retry-After");
+      const raNum = ra !== null ? Number(ra) : NaN;
+      err.retryAfter = Number.isFinite(raNum) && raNum > 0 ? raNum : null;
+    }
+    throw err;
   }
   return res.json();
 }

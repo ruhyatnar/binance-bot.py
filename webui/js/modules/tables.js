@@ -26,8 +26,27 @@ let lastMetricsFetchAt = 0;
 let renderedLogSeq = 0;
 let renderedLogFilterKey = null;
 let posLiveNodes = [];
-let screenerTimerStarted = false;
+let screenerTimerId = null;
+let screenerVisBound = false;
 let equityThemeBound = false;
+let liveEquityZeroLine = null;
+let lastLiveEquityVal = 0;
+let tradesMetricsReqSeq = 0;
+let logsPinnedBottom = true;
+let tapePinnedBottom = true;
+
+const armedCloseTimers = new Map();
+const armedDrawerCloseTimers = new Map();
+const armedOrderCancelTimers = new Map();
+const inFlightClosePositions = new Map();
+const inFlightCancelOrders = new Map();
+
+function clearArmedMap(map) {
+  for (const entry of map.values()) {
+    if (entry && entry.timerId) clearTimeout(entry.timerId);
+  }
+  map.clear();
+}
 
 const DIAGNOSTIC_REASON_LABELS = {
   depth_feed_stale: "Market-depth data is stale",
@@ -98,6 +117,14 @@ export function resetTableCaches() {
   renderedLogSeq = 0;
   renderedLogFilterKey = null;
   posLiveNodes = [];
+  logsPinnedBottom = true;
+  tapePinnedBottom = true;
+  clearArmedMap(armedCloseTimers);
+  clearArmedMap(armedDrawerCloseTimers);
+  clearArmedMap(armedOrderCancelTimers);
+  inFlightClosePositions.clear();
+  inFlightCancelOrders.clear();
+  syncScreenerCountdownTimer();
 }
 
 export function resetAnalyticsAndAuditViews() {
@@ -405,6 +432,8 @@ export function renderPositions(positions, onUnauthorized) {
   if (list.length === 0) {
     state.expandedPositionId = null;
     state.posDraftStops.clear();
+    clearArmedMap(armedCloseTimers);
+    clearArmedMap(armedDrawerCloseTimers);
     const tr = document.createElement("tr");
     const td = document.createElement("td");
     td.colSpan = 10;
@@ -415,8 +444,10 @@ export function renderPositions(positions, onUnauthorized) {
     return;
   }
 
-  const requestClosePosition = async (pos, closeBtn = null) => {
+  const requestClosePosition = async (pos, closeBtn = null, defaultLabel = "Close") => {
     if (!state.token || pos.id == null) return;
+    const posKey = String(pos.id);
+    inFlightClosePositions.set(posKey, { closeBtn, defaultLabel });
     if (closeBtn) closeBtn.disabled = true;
     try {
       await apiFetch(state.token, "/api/v1/positions/" + encodeURIComponent(pos.id) + "/close", {
@@ -424,6 +455,16 @@ export function renderPositions(positions, onUnauthorized) {
       });
       state.expandedPositionId = null;
       state.posDraftStops.delete(pos.id);
+      const closeEntry = armedCloseTimers.get(posKey);
+      if (closeEntry) {
+        clearTimeout(closeEntry.timerId);
+        armedCloseTimers.delete(posKey);
+      }
+      const drawerEntry = armedDrawerCloseTimers.get(posKey);
+      if (drawerEntry) {
+        clearTimeout(drawerEntry.timerId);
+        armedDrawerCloseTimers.delete(posKey);
+      }
       lastPositionsSig = null;
       showBanner("Position #" + pos.id + " close requested.", "success");
       showToast("Close requested for #" + pos.id, "success");
@@ -435,7 +476,21 @@ export function renderPositions(positions, onUnauthorized) {
         showBanner("Failed to close position: " + err.message, "error");
       }
     } finally {
-      if (closeBtn) closeBtn.disabled = !state.token;
+      const flight = inFlightClosePositions.get(posKey);
+      inFlightClosePositions.delete(posKey);
+      const targets = [
+        { btn: closeBtn, label: defaultLabel },
+        flight && flight.closeBtn && flight.closeBtn !== closeBtn ? { btn: flight.closeBtn, label: "Close" } : null,
+        flight && flight.drawerClose && flight.drawerClose !== closeBtn
+          ? { btn: flight.drawerClose, label: "Market Close" }
+          : null,
+      ].filter(Boolean);
+      for (const t of targets) {
+        t.btn.disabled = !state.token;
+        if (t.btn.textContent === "Closing...") {
+          t.btn.textContent = t.label;
+        }
+      }
     }
   };
 
@@ -448,11 +503,22 @@ export function renderPositions(positions, onUnauthorized) {
 
     const tr = document.createElement("tr");
     tr.className = "pos-row" + (isExpanded ? " is-expanded" : "");
-    tr.addEventListener("click", (ev) => {
-      if (ev.target && ev.target.closest("button")) return;
+    tr.tabIndex = 0;
+    const toggleExpand = () => {
       state.expandedPositionId = isExpanded ? null : posId;
       lastPositionsSig = null;
       renderPositions(list, onUnauthorized);
+    };
+    tr.addEventListener("click", (ev) => {
+      if (ev.target && ev.target.closest("button")) return;
+      toggleExpand();
+    });
+    tr.addEventListener("keydown", (ev) => {
+      if (ev.target && ev.target.closest("button")) return;
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        toggleExpand();
+      }
     });
 
     const leadCells = [
@@ -510,34 +576,54 @@ export function renderPositions(positions, onUnauthorized) {
     const actionGroup = document.createElement("div");
     actionGroup.className = "action-group";
 
+    const posKey = posId !== undefined && posId !== null ? String(posId) : "";
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "btn btn-panic btn-xs";
-    closeBtn.textContent = "Close";
-    closeBtn.disabled = !state.token || posId === undefined || posId === null;
-    let closeConfirmTimer = null;
+    const flightEntry = posKey ? inFlightClosePositions.get(posKey) : null;
+    if (flightEntry) {
+      closeBtn.dataset.armed = "0";
+      closeBtn.textContent = "Closing...";
+      closeBtn.disabled = true;
+      flightEntry.closeBtn = closeBtn;
+    } else {
+      closeBtn.disabled = !state.token || posId === undefined || posId === null;
+      const existingCloseArmed = posKey ? armedCloseTimers.get(posKey) : null;
+      if (existingCloseArmed && existingCloseArmed.expiresAt > Date.now()) {
+        closeBtn.dataset.armed = "1";
+        closeBtn.textContent = "Confirm?";
+        existingCloseArmed.btn = closeBtn;
+      } else {
+        if (posKey && existingCloseArmed) armedCloseTimers.delete(posKey);
+        closeBtn.dataset.armed = "0";
+        closeBtn.textContent = "Close";
+      }
+    }
     closeBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       if (!state.token || posId == null) return;
-      if (closeBtn.dataset.armed === "1") {
-        clearTimeout(closeConfirmTimer);
-        closeConfirmTimer = null;
+      const armed = armedCloseTimers.get(posKey);
+      if (armed && armed.expiresAt > Date.now()) {
+        clearTimeout(armed.timerId);
+        armedCloseTimers.delete(posKey);
         closeBtn.dataset.armed = "0";
-        closeBtn.textContent = "Close";
+        closeBtn.textContent = "Closing...";
         closeBtn.disabled = true;
-        requestClosePosition(pos, closeBtn);
+        requestClosePosition(pos, closeBtn, "Close");
         return;
       }
+      if (armed) clearTimeout(armed.timerId);
       closeBtn.dataset.armed = "1";
       closeBtn.textContent = "Confirm?";
-      clearTimeout(closeConfirmTimer);
-      closeConfirmTimer = setTimeout(() => {
-        closeConfirmTimer = null;
-        if (closeBtn.isConnected) {
-          closeBtn.dataset.armed = "0";
-          closeBtn.textContent = "Close";
+      const timerId = setTimeout(() => {
+        const cur = armedCloseTimers.get(posKey);
+        armedCloseTimers.delete(posKey);
+        if (cur && cur.btn && cur.btn.isConnected && !cur.btn.disabled) {
+          cur.btn.dataset.armed = "0";
+          cur.btn.textContent = "Close";
         }
       }, 4000);
+      armedCloseTimers.set(posKey, { expiresAt: Date.now() + 4000, timerId, btn: closeBtn });
     });
 
     const editBtn = document.createElement("button");
@@ -667,28 +753,45 @@ export function renderPositions(positions, onUnauthorized) {
       const drawerClose = document.createElement("button");
       drawerClose.type = "button";
       drawerClose.className = "btn btn-panic btn-xs";
-      drawerClose.textContent = "Market Close";
-      drawerClose.disabled = !state.token;
-      let confirmResetTimer = null;
-      let armedClose = false;
-      drawerClose.addEventListener("click", () => {
-        if (!armedClose) {
-          armedClose = true;
+      const drawerFlight = posKey ? inFlightClosePositions.get(posKey) : null;
+      if (drawerFlight) {
+        drawerClose.textContent = "Closing...";
+        drawerClose.disabled = true;
+        drawerFlight.drawerClose = drawerClose;
+      } else {
+        drawerClose.disabled = !state.token;
+        const existingDrawerArmed = posKey ? armedDrawerCloseTimers.get(posKey) : null;
+        if (existingDrawerArmed && existingDrawerArmed.expiresAt > Date.now()) {
           drawerClose.textContent = "Confirm Close?";
           drawerClose.classList.add("is-confirming");
-          clearTimeout(confirmResetTimer);
-          confirmResetTimer = setTimeout(() => {
-            armedClose = false;
-            drawerClose.textContent = "Market Close";
-            drawerClose.classList.remove("is-confirming");
+          existingDrawerArmed.btn = drawerClose;
+        } else {
+          if (posKey && existingDrawerArmed) armedDrawerCloseTimers.delete(posKey);
+          drawerClose.textContent = "Market Close";
+        }
+      }
+      drawerClose.addEventListener("click", () => {
+        const armed = armedDrawerCloseTimers.get(posKey);
+        if (!armed || armed.expiresAt <= Date.now()) {
+          if (armed) clearTimeout(armed.timerId);
+          drawerClose.textContent = "Confirm Close?";
+          drawerClose.classList.add("is-confirming");
+          const timerId = setTimeout(() => {
+            const cur = armedDrawerCloseTimers.get(posKey);
+            armedDrawerCloseTimers.delete(posKey);
+            if (cur && cur.btn && cur.btn.isConnected && !cur.btn.disabled) {
+              cur.btn.textContent = "Market Close";
+              cur.btn.classList.remove("is-confirming");
+            }
           }, 5000);
+          armedDrawerCloseTimers.set(posKey, { expiresAt: Date.now() + 5000, timerId, btn: drawerClose });
           return;
         }
-        clearTimeout(confirmResetTimer);
-        armedClose = false;
+        clearTimeout(armed.timerId);
+        armedDrawerCloseTimers.delete(posKey);
         drawerClose.textContent = "Closing...";
         drawerClose.classList.remove("is-confirming");
-        requestClosePosition(pos, drawerClose);
+        requestClosePosition(pos, drawerClose, "Market Close");
       });
 
       wrap.append(form, metaDiv, drawerClose);
@@ -711,6 +814,7 @@ export function renderOpenOrders(openOrders, onUnauthorized) {
   if (dom.openOrdersMeta) dom.openOrdersMeta.textContent = list.length + " open";
 
   if (list.length === 0) {
+    clearArmedMap(armedOrderCancelTimers);
     const tr = document.createElement("tr");
     const td = document.createElement("td");
     td.colSpan = 8;
@@ -745,50 +849,77 @@ export function renderOpenOrders(openOrders, onUnauthorized) {
 
     const ordId = ord.orderId ?? ord.order_id ?? ord.id;
     const ordSymbol = ord.symbol;
+    const ordKey = ordSymbol && ordId !== undefined && ordId !== null ? `${ordSymbol}:${ordId}` : "";
     const actionTd = document.createElement("td");
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.className = "btn btn-panic btn-xs";
-    cancelBtn.textContent = "Cancel";
-    cancelBtn.disabled = !state.token || ordId === undefined || ordId === null || !ordSymbol;
-    let cancelConfirmTimer = null;
-    cancelBtn.addEventListener("click", async () => {
-      if (!state.token || ordId === undefined || ordId === null || !ordSymbol) return;
-      if (cancelBtn.dataset.armed !== "1") {
+    const cancelFlight = ordKey ? inFlightCancelOrders.get(ordKey) : null;
+    if (cancelFlight) {
+      cancelBtn.dataset.armed = "0";
+      cancelBtn.textContent = "Canceling...";
+      cancelBtn.disabled = true;
+      inFlightCancelOrders.set(ordKey, cancelBtn);
+    } else {
+      cancelBtn.disabled = !state.token || ordId === undefined || ordId === null || !ordSymbol;
+      const existingCancelArmed = ordKey ? armedOrderCancelTimers.get(ordKey) : null;
+      if (existingCancelArmed && existingCancelArmed.expiresAt > Date.now()) {
         cancelBtn.dataset.armed = "1";
         cancelBtn.textContent = "Confirm?";
-        clearTimeout(cancelConfirmTimer);
-        cancelConfirmTimer = setTimeout(() => {
-          cancelConfirmTimer = null;
-          if (cancelBtn.isConnected && !cancelBtn.disabled) {
-            cancelBtn.dataset.armed = "0";
-            cancelBtn.textContent = "Cancel";
+        existingCancelArmed.btn = cancelBtn;
+      } else {
+        if (ordKey && existingCancelArmed) armedOrderCancelTimers.delete(ordKey);
+        cancelBtn.dataset.armed = "0";
+        cancelBtn.textContent = "Cancel";
+      }
+    }
+    cancelBtn.addEventListener("click", async () => {
+      if (!state.token || ordId === undefined || ordId === null || !ordSymbol) return;
+      const armed = armedOrderCancelTimers.get(ordKey);
+      if (!armed || armed.expiresAt <= Date.now()) {
+        if (armed) clearTimeout(armed.timerId);
+        cancelBtn.dataset.armed = "1";
+        cancelBtn.textContent = "Confirm?";
+        const timerId = setTimeout(() => {
+          const cur = armedOrderCancelTimers.get(ordKey);
+          armedOrderCancelTimers.delete(ordKey);
+          if (cur && cur.btn && cur.btn.isConnected && !cur.btn.disabled) {
+            cur.btn.dataset.armed = "0";
+            cur.btn.textContent = "Cancel";
           }
         }, 4000);
+        armedOrderCancelTimers.set(ordKey, { expiresAt: Date.now() + 4000, timerId, btn: cancelBtn });
         return;
       }
-      clearTimeout(cancelConfirmTimer);
-      cancelConfirmTimer = null;
+      clearTimeout(armed.timerId);
+      armedOrderCancelTimers.delete(ordKey);
       cancelBtn.dataset.armed = "0";
       cancelBtn.disabled = true;
       cancelBtn.textContent = "Canceling...";
+      if (ordKey) inFlightCancelOrders.set(ordKey, cancelBtn);
       try {
         await apiFetch(
           state.token,
           "/api/v1/orders/" + encodeURIComponent(ordSymbol) + "/" + encodeURIComponent(ordId),
           { method: "DELETE" }
         );
+        if (ordKey) inFlightCancelOrders.delete(ordKey);
         lastOrdersSig = null;
         showBanner("Order " + ordId + " cancellation requested.", "success");
         showToast("Order " + ordId + " canceled", "success");
       } catch (err) {
+        const curBtn = (ordKey && inFlightCancelOrders.get(ordKey)) || cancelBtn;
+        if (ordKey) inFlightCancelOrders.delete(ordKey);
         if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
           onUnauthorized();
         } else {
           showBanner("Failed to cancel order: " + err.message, "error");
-          cancelBtn.dataset.armed = "0";
-          cancelBtn.textContent = "Cancel";
-          cancelBtn.disabled = !state.token;
+          for (const b of [cancelBtn, curBtn]) {
+            if (!b) continue;
+            b.dataset.armed = "0";
+            b.textContent = "Cancel";
+            b.disabled = !state.token;
+          }
         }
       }
     });
@@ -849,8 +980,16 @@ export function renderSignalDiagnostics(diagnostics, onSelectSymbol) {
           "diag-gate-card" +
           (isTriggered && feedStatus === "fresh" ? " is-triggered" : "") +
           (symbol === state.selectedSymbol ? " is-selected" : "");
+        card.tabIndex = 0;
+        card.setAttribute("role", "button");
         card.addEventListener("click", () => {
           if (typeof onSelectSymbol === "function") onSelectSymbol(symbol);
+        });
+        card.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            if (typeof onSelectSymbol === "function") onSelectSymbol(symbol);
+          }
         });
 
         const top = document.createElement("div");
@@ -918,6 +1057,18 @@ export function renderSignalDiagnostics(diagnostics, onSelectSymbol) {
     const d = diag || {};
     const feedStatus = diagnosticFeedStatus(d);
     const tr = document.createElement("tr");
+    tr.className = "diag-row" + (symbol === state.selectedSymbol ? " is-selected" : "");
+    tr.tabIndex = 0;
+    tr.setAttribute("role", "button");
+    tr.addEventListener("click", () => {
+      if (typeof onSelectSymbol === "function") onSelectSymbol(symbol);
+    });
+    tr.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        if (typeof onSelectSymbol === "function") onSelectSymbol(symbol);
+      }
+    });
 
     const symTd = document.createElement("td");
     symTd.textContent = symbol;
@@ -1134,10 +1285,27 @@ function updateScreenerCountdownLabel() {
   el.textContent = `Next scan in ${m}m ${String(s).padStart(2, "0")}s`;
 }
 
+function syncScreenerCountdownTimer() {
+  const shouldRun = Boolean(state.screenerNextScanAt) && (typeof document === "undefined" || !document.hidden);
+  if (shouldRun) {
+    if (screenerTimerId === null) {
+      screenerTimerId = setInterval(updateScreenerCountdownLabel, 1000);
+    }
+  } else if (screenerTimerId !== null) {
+    clearInterval(screenerTimerId);
+    screenerTimerId = null;
+  }
+}
+
 export function initScreenerCountdown() {
-  if (screenerTimerStarted) return;
-  screenerTimerStarted = true;
-  setInterval(updateScreenerCountdownLabel, 1000);
+  if (!screenerVisBound && typeof document !== "undefined") {
+    screenerVisBound = true;
+    document.addEventListener("visibilitychange", () => {
+      syncScreenerCountdownTimer();
+      if (!document.hidden) updateScreenerCountdownLabel();
+    });
+  }
+  syncScreenerCountdownTimer();
 }
 
 export function renderScreener(screener, onSelectSymbol) {
@@ -1145,10 +1313,20 @@ export function renderScreener(screener, onSelectSymbol) {
   if (!dom.screenerTbody) return;
   const sc = screener && typeof screener === "object" ? screener : null;
   const enabled = Boolean(sc && sc.enabled);
+  const rawStatus = String((sc && (sc.status || sc.mode)) || "").toUpperCase();
+  const scError = sc && sc.error ? String(sc.error) : "";
+  const isError = Boolean(scError) || rawStatus === "ERROR";
+  const isFallback = !isError && rawStatus === "FALLBACK";
 
   if (dom.screenerModeBadge) {
-    dom.screenerModeBadge.classList.remove("badge-muted", "badge-running", "badge-paused");
-    if (enabled) {
+    dom.screenerModeBadge.classList.remove("badge-muted", "badge-running", "badge-paused", "badge-warn", "badge-fail");
+    if (isError) {
+      dom.screenerModeBadge.textContent = "ERROR";
+      dom.screenerModeBadge.classList.add("badge-fail");
+    } else if (isFallback) {
+      dom.screenerModeBadge.textContent = "FALLBACK";
+      dom.screenerModeBadge.classList.add("badge-warn");
+    } else if (enabled) {
       dom.screenerModeBadge.textContent = "DYNAMIC";
       dom.screenerModeBadge.classList.add("badge-running");
     } else {
@@ -1158,7 +1336,16 @@ export function renderScreener(screener, onSelectSymbol) {
   }
   const ts = sc && (sc.scanned_at || sc.last_scan_at || sc.updated_at || sc.last_refresh_at);
   if (dom.screenerLastScan) {
-    dom.screenerLastScan.textContent = ts ? "Last scan: " + formatTimestamp(ts) : "No scan yet";
+    if (scError) {
+      dom.screenerLastScan.textContent = "Error: " + scError;
+      dom.screenerLastScan.title = scError;
+    } else if (isFallback) {
+      dom.screenerLastScan.textContent = ts ? "Fallback · Last scan: " + formatTimestamp(ts) : "Fallback mode";
+      dom.screenerLastScan.title = "";
+    } else {
+      dom.screenerLastScan.textContent = ts ? "Last scan: " + formatTimestamp(ts) : "No scan yet";
+      dom.screenerLastScan.title = "";
+    }
   }
   if (enabled) {
     if (sc && sc.next_scan_at) {
@@ -1167,7 +1354,7 @@ export function renderScreener(screener, onSelectSymbol) {
     } else if (ts) {
       const parsedLast = typeof ts === "number" ? (ts > 1e12 ? ts : ts * 1000) : Date.parse(ts);
       const intervalMin = Number(
-        sc.scan_interval_minutes || state.lastSnapshot?.config?.screener?.scan_interval_minutes || 15
+        sc.scan_interval_minutes || sc.interval_minutes || state.lastSnapshot?.config?.screener?.scan_interval_minutes || 15
       );
       if (Number.isFinite(parsedLast) && intervalMin > 0) {
         state.screenerNextScanAt = parsedLast + intervalMin * 60 * 1000;
@@ -1177,6 +1364,7 @@ export function renderScreener(screener, onSelectSymbol) {
     state.screenerNextScanAt = null;
   }
   updateScreenerCountdownLabel();
+  syncScreenerCountdownTimer();
 
   const candidates =
     sc && Array.isArray(sc.candidates)
@@ -1184,7 +1372,7 @@ export function renderScreener(screener, onSelectSymbol) {
       : sc && Array.isArray(sc.pairs)
         ? sc.pairs
         : [];
-  const sig = JSON.stringify([enabled, state.selectedSymbol, candidates]);
+  const sig = JSON.stringify([enabled, rawStatus, scError, state.selectedSymbol, candidates]);
   if (sig === lastScreenerSig) return;
   lastScreenerSig = sig;
 
@@ -1193,7 +1381,13 @@ export function renderScreener(screener, onSelectSymbol) {
     const td = document.createElement("td");
     td.colSpan = 8;
     td.className = "empty-cell";
-    td.textContent = enabled ? "No screener candidates yet" : "Screener disabled (static symbols)";
+    td.textContent = scError
+      ? "Screener error: " + scError
+      : isFallback
+        ? "Screener in fallback mode (using static symbols)"
+        : enabled
+          ? "No screener candidates yet"
+          : "Screener disabled (static symbols)";
     tr.appendChild(td);
     dom.screenerTbody.replaceChildren(tr);
     return;
@@ -1206,8 +1400,16 @@ export function renderScreener(screener, onSelectSymbol) {
     if (!sym) continue;
     const tr = document.createElement("tr");
     tr.className = "screener-row" + (sym === state.selectedSymbol ? " is-selected" : "");
+    tr.tabIndex = 0;
+    tr.setAttribute("role", "button");
     tr.addEventListener("click", () => {
       if (typeof onSelectSymbol === "function") onSelectSymbol(sym);
+    });
+    tr.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        if (typeof onSelectSymbol === "function") onSelectSymbol(sym);
+      }
     });
 
     const symTd = document.createElement("td");
@@ -1225,7 +1427,9 @@ export function renderScreener(screener, onSelectSymbol) {
         ? "screener-role-core"
         : roleVal === "DYNAMIC" || roleVal === "ACTIVE"
           ? "screener-role-dynamic"
-          : "screener-role-candidate");
+          : roleVal === "REJECTED"
+            ? "screener-role-rejected"
+            : "screener-role-candidate");
     roleBadge.textContent = roleVal;
     roleTd.appendChild(roleBadge);
     tr.appendChild(roleTd);
@@ -1358,14 +1562,20 @@ export function renderLogs(logs, forceFull = false) {
     ]);
     if (tapeSig !== lastTapeSig) {
       lastTapeSig = tapeSig;
-      const tapeNearBottom =
-        tapeContainer.scrollHeight - tapeContainer.scrollTop - tapeContainer.clientHeight < 36;
+      if (tapeContainer.clientHeight > 0) {
+        tapePinnedBottom =
+          tapeContainer.scrollHeight - tapeContainer.scrollTop - tapeContainer.clientHeight < 36;
+      }
       const tapeFrag = document.createDocumentFragment();
       for (const item of recent) {
         tapeFrag.appendChild(buildLogElement(item));
       }
       tapeContainer.replaceChildren(tapeFrag);
-      if (tapeNearBottom) tapeContainer.scrollTop = tapeContainer.scrollHeight;
+      if (tapePinnedBottom && tapeContainer.clientHeight > 0) {
+        tapeContainer.scrollTop = tapeContainer.scrollHeight;
+      }
+    } else if (tapePinnedBottom && tapeContainer.clientHeight > 0) {
+      tapeContainer.scrollTop = tapeContainer.scrollHeight;
     }
   }
 
@@ -1379,8 +1589,10 @@ export function renderLogs(logs, forceFull = false) {
   const filterChanged = renderedLogFilterKey !== filterKey;
   const needRebuild = forceFull || filterChanged || latestSeq < renderedLogSeq;
 
-  const isNearBottom =
-    container.scrollHeight - container.scrollTop - container.clientHeight < 40;
+  if (container.clientHeight > 0) {
+    logsPinnedBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight < 40;
+  }
 
   if (needRebuild) {
     renderedLogFilterKey = filterKey;
@@ -1393,11 +1605,18 @@ export function renderLogs(logs, forceFull = false) {
       frag.appendChild(buildLogElement(filtered[i]));
     }
     container.replaceChildren(frag);
-    if (isNearBottom) container.scrollTop = container.scrollHeight;
+    if (logsPinnedBottom && container.clientHeight > 0) {
+      container.scrollTop = container.scrollHeight;
+    }
     return;
   }
 
-  if (latestSeq === renderedLogSeq) return;
+  if (latestSeq === renderedLogSeq) {
+    if (logsPinnedBottom && container.clientHeight > 0) {
+      container.scrollTop = container.scrollHeight;
+    }
+    return;
+  }
 
   // Incremental append only for entries after renderedLogSeq
   const frag = document.createDocumentFragment();
@@ -1418,7 +1637,20 @@ export function renderLogs(logs, forceFull = false) {
       container.removeChild(container.firstElementChild);
     }
     if (dom.logsCount) dom.logsCount.textContent = container.childElementCount + " entries";
-    if (isNearBottom) container.scrollTop = container.scrollHeight;
+    if (logsPinnedBottom && container.clientHeight > 0) {
+      container.scrollTop = container.scrollHeight;
+    }
+  }
+}
+
+export function scrollLogsToBottomIfPinned() {
+  const container = dom.logsContainer;
+  if (container && container.clientHeight > 0 && logsPinnedBottom) {
+    container.scrollTop = container.scrollHeight;
+  }
+  const tapeContainer = document.getElementById("terminal-tape-container");
+  if (tapeContainer && tapeContainer.clientHeight > 0 && tapePinnedBottom) {
+    tapeContainer.scrollTop = tapeContainer.scrollHeight;
   }
 }
 
@@ -1509,7 +1741,7 @@ function renderLiveEquityAndAnalytics(metrics) {
       bottomColor: "rgba(47, 163, 124, 0.02)",
       lineWidth: 2,
     });
-    series.createPriceLine({ price: 0, color: palette.text, lineWidth: 1, lineStyle: 1 });
+    liveEquityZeroLine = series.createPriceLine({ price: 0, color: palette.text, lineWidth: 1, lineStyle: 1 });
     state.liveEquityChart = ch;
     state.liveEquitySeries = series;
     if (!equityThemeBound) {
@@ -1522,6 +1754,14 @@ function renderLiveEquityAndAnalytics(metrics) {
           rightPriceScale: { borderColor: nextPal.border },
           timeScale: { borderColor: nextPal.border },
         });
+        if (state.liveEquitySeries) {
+          state.liveEquitySeries.applyOptions({
+            lineColor: lastLiveEquityVal >= 0 ? nextPal.up : nextPal.down,
+          });
+        }
+        if (liveEquityZeroLine) {
+          liveEquityZeroLine.applyOptions({ color: nextPal.text });
+        }
       });
       if (typeof ResizeObserver === "function") {
         const ro = new ResizeObserver(() => {
@@ -1535,6 +1775,7 @@ function renderLiveEquityAndAnalytics(metrics) {
   }
 
   const lastEq = Number(eqData[eqData.length - 1].value || 0);
+  lastLiveEquityVal = lastEq;
   const lineCol = lastEq >= 0 ? palette.up : palette.down;
   state.liveEquitySeries.applyOptions({
     lineColor: lineCol,
@@ -1646,6 +1887,7 @@ export async function maybeRefreshMetricsAndTrades(force, onUnauthorized, notify
   if (!force && (now - lastMetricsFetchAt < 10000 || !state.token)) return false;
   if (!state.token) return false;
   lastMetricsFetchAt = now;
+  const reqSeq = ++tradesMetricsReqSeq;
 
   const limit = dom.tradesLimit ? Number(dom.tradesLimit.value) || 20 : 20;
   try {
@@ -1654,6 +1896,7 @@ export async function maybeRefreshMetricsAndTrades(force, onUnauthorized, notify
       apiFetch(state.token, `/api/v1/trades?limit=${limit}`),
       apiFetch(state.token, "/api/v1/tca?limit=500").catch(() => null),
     ]);
+    if (reqSeq !== tradesMetricsReqSeq) return false;
     state.lastMetrics = metrics || null;
     renderLiveEquityAndAnalytics(metrics);
     if (tca) renderTcaAnalytics(tca);
@@ -1667,7 +1910,8 @@ export async function maybeRefreshMetricsAndTrades(force, onUnauthorized, notify
       winRateEl.textContent = Number(metrics.win_rate_pct || 0).toFixed(2) + "%";
     }
     if (pfEl && metrics) {
-      pfEl.textContent = Number(metrics.profit_factor || 0).toFixed(2);
+      const pfVal = Number(metrics.profit_factor || 0);
+      pfEl.textContent = pfVal >= 999.99 ? "∞" : pfVal.toFixed(2);
     }
     if (netPnlEl && metrics) {
       const netPnl = Number(metrics.net_pnl || 0);
@@ -1711,7 +1955,6 @@ export async function maybeRefreshMetricsAndTrades(force, onUnauthorized, notify
           );
         }
       }
-      state.prevTradesCount = trades.length;
       state.lastTrades = trades;
       syncTradeMarkers(trades, state.selectedSymbol);
     }
@@ -1812,6 +2055,10 @@ export async function loadAuditOrders(onUnauthorized) {
 
 export function exportTradesCsv() {
   const trades = Array.isArray(state.lastTrades) ? state.lastTrades : [];
+  if (trades.length === 0) {
+    showToast("No closed trades to export", "info");
+    return;
+  }
   const headers = ["Symbol", "Qty", "Entry", "Realized PnL", "Reason", "Closed"];
   const rows = [headers.map(escapeCsvCell).join(",")];
   for (const t of trades) {

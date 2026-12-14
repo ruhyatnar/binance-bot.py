@@ -346,8 +346,14 @@ class VolatilityDetector:
         if candles:
             max_bar_gap = float(getattr(cfg, "max_bar_gap_multiplier", 0.0))
             if max_bar_gap > 0.0 and len(candles) >= 2:
+                last_candle = candles[-1]
+                if isinstance(last_candle, dict) and last_candle.get("has_bar_gap") is True:
+                    reason = "bar_gap_detected"
+                    checks.append({"label": "bar_gap", "ok": False, "detail": reason})
+                    metrics["reason"] = reason
+                    return False, metrics
                 prev_ts = _candle_timestamp(candles[-2])
-                curr_ts = _candle_timestamp(candles[-1])
+                curr_ts = _candle_timestamp(last_candle)
                 if prev_ts is not None and curr_ts is not None:
                     tf_sec = _interval_to_seconds(getattr(cfg, "kline_interval", "1m"))
                     ok, reason = check_bar_gap(

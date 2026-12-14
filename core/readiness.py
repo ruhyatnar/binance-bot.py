@@ -24,7 +24,7 @@ def evaluate_production_readiness(
     db: Any = None,
     executor: Any = None,
     rest_client: Any = None,
-    backup_dir: str | Path = "data/backups",
+    backup_dir: Optional[str | Path] = None,
 ) -> dict[str, Any]:
     """Compute an 8-check 0-100 operational readiness scorecard."""
     checks: list[dict[str, Any]] = []
@@ -146,12 +146,18 @@ def evaluate_production_readiness(
     has_secret = bool(api_secret and "placeholder" not in api_secret.lower() and "your_" not in api_secret.lower())
     has_key_file = bool(priv_key_path) and Path(priv_key_path).is_file()
     has_signing_cred = has_secret or has_key_file
+    local_paper_testnet = bool(getattr(risk, "local_paper_broker_on_testnet", False))
+    uses_local_paper = paper and (not testnet or local_paper_testnet)
     min_soak_raw = getattr(risk, "min_shadow_soak_trades", 0)
     min_soak = int(min_soak_raw) if isinstance(min_soak_raw, (int, float)) and not isinstance(min_soak_raw, bool) else 0
-    if not paper and (not has_api_key or not has_signing_cred):
-        _add("credentials", "Exchange Credentials", "FAIL", 10, "Live trading requires API key and secret or private key")
-    elif not has_api_key and paper:
-        _add("credentials", "Exchange Credentials", "WARN", 10, "Paper mode active without API keys")
+    if (not uses_local_paper) and (not has_api_key or not has_signing_cred):
+        _add(
+            "credentials",
+            "Exchange Credentials",
+            "FAIL",
+            10,
+            "Exchange trading requires API key and secret or private key",
+        )
     elif is_live_mainnet and min_soak > 0:
         shadow_db = Path(str(getattr(risk, "shadow_db_path", "data/bot_shadow_mainnet.db") or "data/bot_shadow_mainnet.db"))
         soak_trades = 0
@@ -160,7 +166,28 @@ def evaluate_production_readiness(
                 uri = f"file:{urllib.parse.quote(str(shadow_db.resolve()))}?mode=ro"
                 conn = sqlite3.connect(uri, uri=True, timeout=2.0)
                 try:
-                    row = conn.execute("SELECT COUNT(*) FROM positions WHERE status != 'OPEN'").fetchone()
+                    cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
+                    if "trade_group_id" in cols:
+                        row = conn.execute(
+                            """
+                            SELECT COUNT(DISTINCT CASE
+                                WHEN trade_group_id IS NOT NULL AND trade_group_id != '' THEN trade_group_id
+                                ELSE 'pos_' || CAST(id AS TEXT)
+                            END)
+                            FROM positions
+                            WHERE status != 'OPEN'
+                              AND (
+                                  trade_group_id IS NULL
+                                  OR trade_group_id = ''
+                                  OR trade_group_id NOT IN (
+                                      SELECT DISTINCT trade_group_id FROM positions
+                                      WHERE status = 'OPEN' AND trade_group_id IS NOT NULL AND trade_group_id != ''
+                                  )
+                              )
+                            """
+                        ).fetchone()
+                    else:
+                        row = conn.execute("SELECT COUNT(*) FROM positions WHERE status != 'OPEN'").fetchone()
                     soak_trades = int(row[0]) if row else 0
                 finally:
                     conn.close()
@@ -182,11 +209,34 @@ def evaluate_production_readiness(
                 10,
                 f"API key present · shadow soak {soak_trades}/{min_soak}",
             )
+    elif uses_local_paper and not has_api_key:
+        _add(
+            "credentials",
+            "Exchange Credentials",
+            "PASS",
+            10,
+            "Local shadow broker active (no exchange keys required)",
+        )
     else:
-        _add("credentials", "Exchange Credentials", "PASS", 10, "API key present")
+        _add(
+            "credentials",
+            "Exchange Credentials",
+            "PASS",
+            10,
+            "Local shadow broker active" if uses_local_paper else "API key and signing credential present",
+        )
 
     # 7. SQLite online backup freshness (10)
-    bdir = Path(backup_dir)
+    if backup_dir is not None:
+        bdir = Path(backup_dir)
+    else:
+        db_path_str = str(getattr(db, "db_path", "") or "")
+        cfg_db_str = str(getattr(getattr(config, "database", None), "path", "") or "")
+        is_shadow_db = (
+            (bool(db_path_str) and db_path_str != ":memory:" and "shadow" in Path(db_path_str).stem.lower())
+            or ((not db_path_str or db_path_str == ":memory:") and (uses_local_paper or "shadow" in cfg_db_str.lower()))
+        )
+        bdir = Path("data/backups/shadow" if is_shadow_db else "data/backups")
     latest_age_h: Optional[float] = None
     if bdir.is_dir():
         archives = sorted(bdir.glob("bot_audit_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)

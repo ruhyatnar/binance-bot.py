@@ -118,7 +118,13 @@ def test_p0_trading_engine_loop_triggered_entry_does_not_raise_nameerror(
         )
 
     asyncio.run(_run())
-    executor.open_position.assert_called_once_with("BTCUSDT", 50002.5)
+    executor.open_position.assert_called_once()
+    call_args, call_kwargs = executor.open_position.call_args
+    assert call_args == ("BTCUSDT", 50002.5)
+    assert call_kwargs["signal_price"] == 50002.5
+    assert isinstance(call_kwargs["decision_ts_ms"], int) and call_kwargs["decision_ts_ms"] > 0
+    assert call_kwargs["strategy_id"] == "volatility_v1"
+    assert call_kwargs["regime_tag"] is None
 
 
 def test_p0_cancel_replace_clears_stale_terminal_status(tmp_path: Path) -> None:
