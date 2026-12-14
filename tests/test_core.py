@@ -56,7 +56,7 @@ def make_app_config(
     risk_kwargs: dict[str, Any] = {
         "order_quote_usdt": 100.0,
         "max_open_positions": 2,
-        "take_profit_pct": 3.0,
+        "take_profit_pct": 5.0,
         "stop_loss_pct": 1.5,
         "trailing_stop_pct": 1.0,
         "order_timeout_seconds": 60,
@@ -225,6 +225,38 @@ class TestSymbolFilterCache:
         assert doge.step_size == Decimal("1.0")
         assert doge.min_qty == Decimal("10.0")
         assert doge.min_notional == Decimal("5.0")
+
+    def test_round_qty_and_validation_respect_market_lot_size_step(self) -> None:
+        cache = SymbolFilterCache()
+        cache.load_from_exchange_info(
+            {
+                "symbols": [
+                    {
+                        "symbol": "SOLUSDT",
+                        "baseAsset": "SOL",
+                        "quoteAsset": "USDT",
+                        "filters": [
+                            {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                            {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "1000"},
+                            {"filterType": "MARKET_LOT_SIZE", "stepSize": "0.05", "minQty": "0.05", "maxQty": "500"},
+                            {"filterType": "NOTIONAL", "minNotional": "5.0"},
+                        ],
+                    }
+                ]
+            }
+        )
+        # LIMIT uses LOT_SIZE.stepSize (0.001); MARKET uses MARKET_LOT_SIZE.stepSize (0.05)
+        assert cache.round_qty("SOLUSDT", Decimal("1.234")) == Decimal("1.234")
+        assert cache.round_qty("SOLUSDT", Decimal("1.234"), order_type="MARKET") == Decimal("1.20")
+        # Unaligned MARKET qty rejected; aligned MARKET qty accepted
+        ok_unaligned, msg = cache.is_valid_order("SOLUSDT", Decimal("100"), Decimal("1.234"), order_type="MARKET")
+        assert not ok_unaligned
+        assert "market_step_size" in msg
+        ok_aligned, _ = cache.is_valid_order("SOLUSDT", Decimal("100"), Decimal("1.20"), order_type="MARKET")
+        assert ok_aligned
+        # Fallback to LOT_SIZE.stepSize when MARKET_LOT_SIZE.stepSize is 0/absent
+        fallback_cache = make_filter_cache()
+        assert fallback_cache.round_qty("ETHUSDT", Decimal("1.9999"), order_type="MARKET") == Decimal("1.999")
 
 
 # ---------------------------------------------------------------------------
@@ -556,7 +588,9 @@ class TestOrderLifecycleManager:
         return executor, ws_client, rest_client, state
 
     def test_open_position_and_take_profit_exit(self, tmp_db: DatabaseManager) -> None:
-        executor, ws_client, _rest, state = self._build_executor(tmp_db)
+        executor, ws_client, _rest, state = self._build_executor(
+            tmp_db, take_profit_pct=3.0, grid_tp_enabled=False
+        )
         ws_client.market_buy.return_value = {
             "orderId": 101,
             "clientOrderId": "buy-101",

@@ -282,6 +282,10 @@ class SystemState:
             else:
                 last_ts = int(existing[-1].get("open_time") or int(existing[-1].get("time", 0)) * 1000)
                 if open_ts == last_ts:
+                    if existing[-1].get("has_bar_gap") is True and not c.get("has_bar_gap"):
+                        c["has_bar_gap"] = True
+                        if "bar_gap_ratio" in existing[-1] and not c.get("bar_gap_ratio"):
+                            c["bar_gap_ratio"] = existing[-1]["bar_gap_ratio"]
                     updated = list(existing)
                     updated[-1] = c
                 elif open_ts > last_ts:

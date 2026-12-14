@@ -416,3 +416,104 @@ def test_status_endpoint_exposes_active_circuit_breakers(tmp_path: Path):
         assert guards["daily_pnl"] == -3.25
         assert guards["daily_max_loss_usdt"] == 1.0
         assert any(b["code"] == "daily_loss_circuit_breaker" for b in guards["active_breakers"])
+
+
+def test_update_position_stops_endpoint_maps_unprotected_to_502_and_filled_to_404(tmp_path: Path):
+    app, _db, _cfg, executor = _make_test_app(tmp_path)
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    with TestClient(app) as client:
+        executor.update_position_stops.side_effect = RuntimeError(
+            "Exchange protective stop could not be re-armed; position is unprotected"
+        )
+        r_unprot = client.patch(
+            "/api/v1/positions/1/stops",
+            headers=headers,
+            json={"stop_loss_price": 49000.0},
+        )
+        assert r_unprot.status_code == 502
+        assert "unprotected" in r_unprot.json()["detail"].lower()
+
+        executor.update_position_stops.side_effect = LookupError(
+            "Position already closed while updating stop-loss"
+        )
+        r_filled = client.patch(
+            "/api/v1/positions/1/stops",
+            headers=headers,
+            json={"stop_loss_price": 49000.0},
+        )
+        assert r_filled.status_code == 404
+        assert "already closed" in r_filled.json()["detail"].lower()
+
+        executor.update_position_stops.side_effect = RuntimeError("Order already in flight for BTCUSDT")
+        r_inflight = client.patch(
+            "/api/v1/positions/1/stops",
+            headers=headers,
+            json={"stop_loss_price": 49000.0},
+        )
+        assert r_inflight.status_code == 409
+
+
+def test_w3_5_backtest_compare_preset_sanity_and_symbol_overrides_isolation(
+    tmp_path: Path, monkeypatch
+):
+    """backtest/compare uses accurate Low-RSI Breakout preset and isolates per-symbol overrides."""
+    import scripts.backtest as bt_mod
+    from strategy.scanner import get_effective_strategy
+
+    cfg = load_config("config/config.example.yaml", env_path=None)
+    cfg.bot_admin_token = "test-secret-token"
+    cfg.exchange.symbols = ["BTCUSDT", "ETHUSDT"]
+    # Configure aggressive per-symbol override on BTCUSDT that would mask presets if not stripped!
+    cfg.strategy.symbol_overrides = {
+        "BTCUSDT": {"gain_threshold_pct": 9.9, "max_rsi": 99.0},
+        "ETHUSDT": {"gain_threshold_pct": 7.7},
+    }
+
+    fallback_rest = MagicMock()
+    fallback_rest.get_klines = MagicMock(
+        return_value=[
+            [1700000000000 + i * 300_000, "100", "101", "99", "100.5", "10.0"]
+            for i in range(60)
+        ]
+    )
+
+    observed_effective: list[tuple[float, float, dict]] = []
+
+    def _spy_run_backtest(candles, cfg_obj, **kwargs):
+        eff = get_effective_strategy(cfg_obj.strategy, kwargs.get("symbol"))
+        observed_effective.append(
+            (eff.gain_threshold_pct, eff.max_rsi, dict(cfg_obj.strategy.symbol_overrides))
+        )
+        return {"total_trades": 1, "net_pnl": 1.0, "profit_factor": 1.5, "trade_returns": [0.01]}
+
+    monkeypatch.setattr(bt_mod, "run_backtest", _spy_run_backtest)
+    app = create_app(config=cfg, state=BotState(), db=None, executor=None, rest_client=fallback_rest)
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/v1/backtest/compare",
+            headers=headers,
+            json={"symbol": "BTCUSDT", "interval": "5m", "limit": 60},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        preset_names = {c["preset"] for c in body["comparisons"]}
+        assert "Mean Reversion Dip" not in preset_names
+        assert preset_names == {"Volatility Breakout", "EMA Trend Rider", "Low-RSI Breakout"}
+
+        low_rsi = next(c for c in body["comparisons"] if c["preset"] == "Low-RSI Breakout")
+        assert low_rsi["params"]["gain_threshold_pct"] == 1.0
+        assert low_rsi["params"]["max_rsi"] == 55.0
+        assert "breakout" in low_rsi["description"].lower()
+
+        # Every preset ran with BTCUSDT stripped from symbol_overrides (while preserving ETHUSDT & live config!)
+        assert len(observed_effective) == 3
+        for gain, max_rsi, overrides in observed_effective:
+            assert "BTCUSDT" not in overrides
+            assert "ETHUSDT" in overrides
+            assert gain != 9.9
+            assert max_rsi != 99.0
+        assert "BTCUSDT" in cfg.strategy.symbol_overrides
+

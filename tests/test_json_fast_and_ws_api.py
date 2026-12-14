@@ -115,9 +115,12 @@ def test_ws_engine_cancel_replace_success_and_ambiguous_probe() -> None:
     assert cr["cancelResult"] == "SUCCESS"
     assert cr["newOrderResponse"]["orderId"] == 101
 
-    # 2. Ambiguous WS timeout where new order actually landed -> probe finds it, NO duplicate REST call!
+    # 2. Ambiguous WS timeout where new order actually landed -> probe finds new order AND old order cancelResponse, NO duplicate REST call!
     engine._loop.run.side_effect = TimeoutError("ws timeout")
-    rest.get_order.return_value = {"orderId": 202, "status": "NEW", "symbol": "BTCUSDT"}
+    rest.get_order.side_effect = [
+        {"orderId": 202, "status": "NEW", "symbol": "BTCUSDT"},
+        {"orderId": 101, "status": "CANCELED", "symbol": "BTCUSDT", "executedQty": "0.004", "cummulativeQuoteQty": "200.0"},
+    ]
     cr2 = engine.cancel_replace_order(
         symbol="BTCUSDT",
         cancel_order_id=101,
@@ -129,6 +132,28 @@ def test_ws_engine_cancel_replace_success_and_ambiguous_probe() -> None:
     )
     assert cr2["newOrderResult"] == "SUCCESS"
     assert cr2["newOrderResponse"]["orderId"] == 202
+    assert cr2["cancelResponse"]["orderId"] == 101
+    assert cr2["cancelResponse"]["executedQty"] == "0.004"
+    rest.cancel_replace_order.assert_not_called()
+
+    # 2b. Best-effort old order probe error falls back to empty cancelResponse cleanly
+    rest.get_order.side_effect = [
+        {"orderId": 203, "status": "NEW", "symbol": "BTCUSDT"},
+        RuntimeError("transient probe error"),
+    ]
+    cr2b = engine.cancel_replace_order(
+        symbol="BTCUSDT",
+        cancel_order_id=102,
+        side="BUY",
+        order_type="LIMIT",
+        quantity="0.01",
+        price="50025",
+        new_client_order_id="cr-unique-2",
+    )
+    assert cr2b["newOrderResult"] == "SUCCESS"
+    assert cr2b["newOrderResponse"]["orderId"] == 203
+    assert cr2b["cancelResponse"] == {}
+    rest.get_order.side_effect = None
     rest.cancel_replace_order.assert_not_called()
 
     # 3. Definitive Binance -2021 error surfaces WsApiError with .data intact (no REST retry)

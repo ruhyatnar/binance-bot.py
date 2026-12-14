@@ -421,9 +421,22 @@ class RiskManager:
             if utc_windows and not self._in_utc_session_window(ts, utc_windows):
                 return False, "outside_utc_session_window"
 
-            btc_drop_pct = float(getattr(self.config, "btc_crash_drop_pct", 0.0))
-            if btc_drop_pct > 0 and self._is_btc_crash_active_locked(ts):
-                return False, "btc_crash_guard"
+            btc_drop_pct = float(getattr(self.config, "btc_crash_drop_pct", 0.0) or 0.0)
+            if btc_drop_pct > 0:
+                btc_feed_reason = self._btc_feed_stale_reason_locked(ts)
+                if btc_feed_reason is not None:
+                    mono = time.monotonic()
+                    if self._last_btc_stale_log_ts is None or (mono - self._last_btc_stale_log_ts) >= 60.0:
+                        self._last_btc_stale_log_ts = mono
+                        stale_sec = int(getattr(self.config, "btc_crash_stale_seconds", 120))
+                        logger.warning(
+                            "BTCUSDT feed %s (stale_limit=%ss); failing closed on btc_crash_guard",
+                            btc_feed_reason,
+                            stale_sec,
+                        )
+                    return False, btc_feed_reason
+                if self._is_btc_crash_active_locked(ts):
+                    return False, "btc_crash_guard"
 
             if self._loss_streak_pause_until > 0.0 and ts >= self._loss_streak_pause_until:
                 self._loss_streak = 0
@@ -464,17 +477,22 @@ class RiskManager:
                 peak = equity
         return max(0.0, peak - equity)
 
+    def _btc_feed_stale_reason_locked(self, ts: float) -> Optional[str]:
+        """Return fail-closed reason when BTC crash guard is enabled but BTC feed is unavailable/stale."""
+        btc_drop_pct = float(getattr(self.config, "btc_crash_drop_pct", 0.0) or 0.0)
+        if btc_drop_pct <= 0:
+            return None
+        if self._last_btc_price_ts is None:
+            return "btc_feed_unavailable"
+        stale_sec = int(getattr(self.config, "btc_crash_stale_seconds", 120))
+        if (ts - self._last_btc_price_ts) > stale_sec:
+            return "btc_feed_stale"
+        return None
+
     def _is_btc_crash_active_locked(self, ts: float) -> bool:
         """Return True when BTC drawdown over the configured window breaches limit (caller holds lock)."""
         btc_drop_pct = float(getattr(self.config, "btc_crash_drop_pct", 0.0) or 0.0)
-        if btc_drop_pct <= 0 or self._last_btc_price_ts is None:
-            return False
-        stale_sec = int(getattr(self.config, "btc_crash_stale_seconds", 120))
-        if (ts - self._last_btc_price_ts) > stale_sec:
-            mono = time.monotonic()
-            if self._last_btc_stale_log_ts is None or (mono - self._last_btc_stale_log_ts) >= 60.0:
-                self._last_btc_stale_log_ts = mono
-                logger.warning("BTCUSDT feed stale (>%ss); failing open on btc_crash_guard", stale_sec)
+        if btc_drop_pct <= 0 or self._btc_feed_stale_reason_locked(ts) is not None:
             return False
         window = max(0, int(getattr(self.config, "btc_crash_window_seconds", 900)))
         cutoff = ts - window if window > 0 else 0.0
@@ -522,6 +540,8 @@ class RiskManager:
                     if rem > 0:
                         active_cooldowns[sym] = rem
 
+            btc_feed_reason = self._btc_feed_stale_reason_locked(ts)
+            btc_feed_stale = btc_feed_reason is not None
             btc_crash_active = self._is_btc_crash_active_locked(ts)
             btc_drop_pct = float(getattr(self.config, "btc_crash_drop_pct", 0.0) or 0.0)
             btc_window_sec = max(0, int(getattr(self.config, "btc_crash_window_seconds", 900) or 0))
@@ -620,6 +640,25 @@ class RiskManager:
                         "reset_hint": "Auto-resumes when pause timer expires or raise max_loss_streak",
                     }
                 )
+            if btc_feed_stale:
+                stale_sec = int(getattr(self.config, "btc_crash_stale_seconds", 120))
+                active_breakers.append(
+                    {
+                        "code": btc_feed_reason,
+                        "label": (
+                            "BTC Feed Unavailable"
+                            if btc_feed_reason == "btc_feed_unavailable"
+                            else "BTC Feed Stale"
+                        ),
+                        "severity": "critical",
+                        "detail": (
+                            "No BTCUSDT price sample received yet while BTC crash guard is enabled"
+                            if btc_feed_reason == "btc_feed_unavailable"
+                            else f"BTCUSDT feed stale (>{stale_sec}s) while BTC crash guard is enabled"
+                        ),
+                        "reset_hint": "Auto-clears once fresh BTCUSDT market depth resumes",
+                    }
+                )
             if btc_crash_active:
                 active_breakers.append(
                     {
@@ -695,6 +734,8 @@ class RiskManager:
                 "pair_quarantined": sorted(self._pair_quarantined),
                 "active_cooldowns": active_cooldowns,
                 "btc_crash_active": btc_crash_active,
+                "btc_feed_stale": btc_feed_stale,
+                "btc_feed_reason": btc_feed_reason,
                 "in_utc_session": in_utc_session,
                 "circuit_breaker_active": len(active_breakers) > 0,
                 "active_breakers": active_breakers,
@@ -782,6 +823,16 @@ class RiskManager:
 
             self._persist_state()
         return cusum_transition
+
+    def flush_pending_partial_pnl(
+        self, symbol: str, now: Optional[float] = None
+    ) -> Optional[dict[str, Any]]:
+        """Flush stranded partial-leg PnL (e.g. when remainder closes as dust) into streak/CUSUM."""
+        sym = symbol.upper()
+        with self._lock:
+            if sym not in self._pending_partial_pnl:
+                return None
+        return self.record_trade_result(sym, _ZERO, now=now, is_partial=False, notional_usdt=0.0)
 
     def _effective_nav_usdt(self, available_usdt: Decimal) -> Decimal:
         """Compute MTM portfolio equity baseline, falling back cleanly when state lacks cash balance."""

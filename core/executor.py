@@ -116,6 +116,8 @@ class OrderLifecycleManager:
         self._in_flight_symbols: set[str] = set()
         self._panic_in_progress = threading.Event()
         self._exit_backoff: dict[str, tuple[int, float]] = {}
+        self._insufficient_balance_until: dict[str, float] = {}
+        self._insufficient_balance_backoff_s: float = 15.0
         self._last_hwm_persisted: dict[int, tuple[float, float]] = {}
         self._rsi_cache: dict[str, tuple[int, int, Optional[Decimal], Optional[Decimal]]] = {}
         self._readiness_gate_cache: Optional[tuple[float, dict[str, Any]]] = None
@@ -170,6 +172,48 @@ class OrderLifecycleManager:
                 f"S_t={res.get('stat', 0):.2f} (h={res.get('threshold_h', 4.0):.1f}, action={res.get('action', 'throttle')}, mult={res.get('multiplier', 1.0):.2f}x)",
                 level="CRITICAL" if status_str == "PAUSED" else "WARNING",
             )
+
+    def _flush_pending_partial_pnl(self, sym: str) -> None:
+        fn = getattr(self.risk_manager, "flush_pending_partial_pnl", None)
+        if not callable(fn):
+            return
+        res = fn(sym)
+        if isinstance(res, dict) and res.get("transitioned") and res.get("status") in ("THROTTLED", "PAUSED", "ALERT"):
+            status_str = str(res["status"])
+            self._notify(
+                f"cusum_drift:{status_str}",
+                f"CUSUM Alpha-Decay {status_str}",
+                f"S_t={res.get('stat', 0):.2f} (h={res.get('threshold_h', 4.0):.1f}, action={res.get('action', 'throttle')}, mult={res.get('multiplier', 1.0):.2f}x)",
+                level="CRITICAL" if status_str == "PAUSED" else "WARNING",
+            )
+
+    def _round_qty(self, sym: str, qty: Decimal, *, order_type: str = "LIMIT") -> Decimal:
+        try:
+            return self.filters.round_qty(sym, qty, order_type=order_type)
+        except TypeError:
+            return self.filters.round_qty(sym, qty)
+
+    def _get_synced_quote_balance(self, quote_asset: str) -> Optional[Decimal]:
+        """Return synced free quote balance from state, or None if balances have never been synced."""
+        qa = quote_asset.strip().upper()
+        asset_map = getattr(self.state, "asset_balances", None)
+        if isinstance(asset_map, dict) and qa in asset_map:
+            return _to_decimal(asset_map.get(qa))
+        if qa == "USDT":
+            raw_b = getattr(self.state, "balance_usdt", None)
+            if isinstance(raw_b, (int, float, Decimal)) and not isinstance(raw_b, bool):
+                val = _to_decimal(raw_b)
+                if val > _ZERO:
+                    return val
+        return None
+
+    @staticmethod
+    def _is_insufficient_balance_error(exc: Exception) -> bool:
+        code = classify_binance_error(exc).code
+        msg = str(exc).lower()
+        if "insufficient" in msg and ("balance" in msg or "funds" in msg):
+            return True
+        return code == -2010 and ("insufficient" in msg or "balance" in msg)
 
     def _get_symbol_assets(self, sym: str) -> tuple[str, str]:
         flt = self.filters.get_filters(sym) if isinstance(self.filters, SymbolFilterCache) else None
@@ -446,31 +490,151 @@ class OrderLifecycleManager:
         return canceled
 
     def cancel_order_manual(self, symbol: str, order_id: int) -> dict[str, Any]:
-        """Cancel an order via WS/REST and synchronize pending/tracked/protective state."""
+        """Cancel an order via WS/REST, settle any fills, audit terminal status, and clear tracking."""
         sym = symbol.strip().upper()
         oid = int(order_id)
-        if hasattr(self.ws_client, "cancel_order"):
-            resp = self.ws_client.cancel_order(sym, oid)
-        elif hasattr(self.rest_client, "cancel_order"):
-            resp = self.rest_client.cancel_order(sym, oid)
-        else:
-            raise RuntimeError("No order cancellation client available")
         with self._lock:
-            self._tracked_orders.pop(oid, None)
-            self.state.remove_order(oid)
-            pending = self._pending_entries.get(sym)
-            if pending is not None and int(pending.get("order_id", -1)) == oid:
-                self._pending_entries.pop(sym, None)
-            pos = self.state.get_position(sym)
-            if pos is not None and pos.get("protective_order_id") is not None and int(pos["protective_order_id"]) == oid:
-                pos["protective_order_id"] = None
-                self.state.set_position(sym, pos)
-                if pos.get("id") is not None:
+            if sym in self._in_flight_symbols:
+                raise RuntimeError(f"Order already in flight for {sym}")
+            self._in_flight_symbols.add(sym)
+
+        try:
+            resp: dict[str, Any]
+            try:
+                if hasattr(self.ws_client, "cancel_order"):
+                    raw = self.ws_client.cancel_order(sym, oid)
+                elif hasattr(self.rest_client, "cancel_order"):
+                    raw = self.rest_client.cancel_order(sym, oid)
+                else:
+                    raise RuntimeError("No order cancellation client available")
+                resp = raw if isinstance(raw, dict) else {"orderId": oid, "symbol": sym, "status": "CANCELED"}
+            except Exception as exc:
+                if classify_binance_error(exc).code == -2011:
                     try:
-                        self.db.update_position(int(pos["id"]), protective_order_id=None)
-                    except Exception:
-                        pass
-        return resp if isinstance(resp, dict) else {"orderId": oid, "symbol": sym, "status": "CANCELED"}
+                        probed = self._probe_order_status(sym, oid)
+                    except Exception as probe_exc:
+                        p_code = classify_binance_error(probe_exc).code
+                        p_msg = str(probe_exc)
+                        if (
+                            p_code in (-2011, -2013)
+                            or "Unknown order" in p_msg
+                            or "Order does not exist" in p_msg
+                        ):
+                            raise LookupError(f"Order {oid} for {sym} not found") from probe_exc
+                        raise
+                    if isinstance(probed, dict) and (
+                        probed.get("status") or probed.get("executedQty") is not None
+                    ):
+                        resp = probed
+                    else:
+                        raise
+                else:
+                    raise
+
+            norm_resp = dict(resp)
+            norm_resp.setdefault("orderId", oid)
+            norm_resp.setdefault("symbol", sym)
+            resp_status = str(norm_resp.get("status") or "CANCELED").upper()
+            norm_resp["status"] = resp_status
+            exec_qty = _to_decimal(norm_resp.get("executedQty"))
+
+            with self._lock:
+                pending = self._pending_entries.get(sym)
+                if pending is not None and int(pending.get("order_id", -1)) != oid:
+                    pending = None
+                tracked = dict(self._tracked_orders.get(oid) or {})
+                pos = self.state.get_position(sym)
+                is_protective = (
+                    pos is not None
+                    and pos.get("protective_order_id") is not None
+                    and int(pos["protective_order_id"]) == oid
+                )
+
+            if pending is not None:
+                pending.setdefault("prior_executed_qty", _ZERO)
+                pending.setdefault("prior_quote_qty", _ZERO)
+                pending.setdefault("prior_fee_usdt", _ZERO)
+                pending.setdefault("current_executed_qty", _ZERO)
+                pending.setdefault("current_quote_qty", _ZERO)
+                pending.setdefault("limit_price", _to_decimal(norm_resp.get("price")))
+                pending.setdefault("target_qty", _to_decimal(norm_resp.get("origQty")))
+                pending.setdefault("target_quote_usdt", _ZERO)
+                self._settle_terminated_pending(
+                    sym,
+                    pending,
+                    norm_resp,
+                    allow_market_fallback=False,
+                    ref_price=_to_decimal(pending.get("limit_price")),
+                    reason="manual_cancel",
+                )
+                return norm_resp
+
+            if is_protective and pos is not None:
+                if resp_status == "FILLED" or exec_qty > _ZERO:
+                    if resp_status not in _TERMINAL_ORDER_STATUSES:
+                        norm_resp["status"] = "CANCELED"
+                    self._resolve_dead_protective_order(sym, pos, oid, existing=norm_resp)
+                    return norm_resp
+                prot_px = _to_decimal(
+                    norm_resp.get("price"),
+                    default=_to_decimal(tracked.get("price"), default=_to_decimal(pos.get("stop_loss_price"))),
+                )
+                prot_orig = _to_decimal(
+                    norm_resp.get("origQty"),
+                    default=_to_decimal(tracked.get("origQty"), default=_to_decimal(pos.get("quantity"))),
+                )
+                try:
+                    self._upsert_trade_audit(
+                        order_id=str(norm_resp.get("orderId", oid)),
+                        symbol=sym,
+                        side=str(norm_resp.get("side") or tracked.get("side") or "SELL").upper(),
+                        order_type=str(
+                            norm_resp.get("type") or tracked.get("type") or "STOP_LOSS_LIMIT"
+                        ).upper(),
+                        price=float(prot_px),
+                        quantity=float(prot_orig),
+                        executed_qty=0.0,
+                        status=resp_status,
+                        client_order_id=str(norm_resp.get("clientOrderId") or ""),
+                        cummulative_quote_qty=float(_to_decimal(norm_resp.get("cummulativeQuoteQty"))),
+                    )
+                except Exception as audit_exc:
+                    logger.warning("Failed updating trade_audit for manual cancel %s/%d: %s", sym, oid, audit_exc)
+                with self._lock:
+                    self._tracked_orders.pop(oid, None)
+                    self.state.remove_order(oid)
+                self._clear_protective_order_id(sym, pos, pos.get("id"))
+                return norm_resp
+
+            audit_px = _compute_avg_fill_price(
+                norm_resp,
+                _to_decimal(norm_resp.get("price"), default=_to_decimal(tracked.get("price"))),
+            )
+            audit_orig = _to_decimal(
+                norm_resp.get("origQty"), default=_to_decimal(tracked.get("origQty"), default=exec_qty)
+            )
+            try:
+                self._upsert_trade_audit(
+                    order_id=str(norm_resp.get("orderId", oid)),
+                    symbol=sym,
+                    side=str(norm_resp.get("side") or tracked.get("side") or "BUY").upper(),
+                    order_type=str(norm_resp.get("type") or tracked.get("type") or "LIMIT").upper(),
+                    price=float(audit_px),
+                    quantity=float(audit_orig),
+                    executed_qty=float(exec_qty),
+                    status=resp_status,
+                    client_order_id=str(norm_resp.get("clientOrderId") or ""),
+                    cummulative_quote_qty=float(_to_decimal(norm_resp.get("cummulativeQuoteQty"))),
+                )
+            except Exception as audit_exc:
+                logger.warning("Failed updating trade_audit for manual cancel %s/%d: %s", sym, oid, audit_exc)
+            with self._lock:
+                self._tracked_orders.pop(oid, None)
+                self.state.remove_order(oid)
+            return norm_resp
+        finally:
+            with self._lock:
+                self._in_flight_symbols.discard(sym)
 
     def _clear_hwm_tracking(self, pos: Optional[dict[str, Any]], sym: Optional[str] = None) -> None:
         if pos is not None and pos.get("id") is not None:
@@ -505,6 +669,11 @@ class OrderLifecycleManager:
         """Return the number of active resting LIMIT/LIMIT_MAKER entry orders."""
         with self._lock:
             return len(self._pending_entries)
+
+    def get_pending_entry_symbols(self) -> set[str]:
+        """Return symbols with active resting LIMIT/LIMIT_MAKER entry orders."""
+        with self._lock:
+            return {s.strip().upper() for s in self._pending_entries if s}
 
     def _notify(self, event: str, title: str, message: str, level: str = "INFO") -> None:
         if self.notifier is not None:
@@ -1119,10 +1288,10 @@ class OrderLifecycleManager:
             comm, comm_asset, ref_price, base_asset, quote_asset, include_base=False
         )
         if conv > _ZERO:
-            pending["prior_fee_usdt"] += conv
+            pending["prior_fee_usdt"] = _to_decimal(pending.get("prior_fee_usdt")) + conv
         elif comm_asset == "BNB":
             est_rate = _to_decimal(getattr(self.config.risk, "estimated_fee_rate_pct", 0.1)) / Decimal("100")
-            pending["prior_fee_usdt"] += (fill_qty * ref_price) * est_rate
+            pending["prior_fee_usdt"] = _to_decimal(pending.get("prior_fee_usdt")) + (fill_qty * ref_price) * est_rate
 
     def _accumulate_fills_into_pending_locked(
         self,
@@ -1246,16 +1415,18 @@ class OrderLifecycleManager:
         if is_local_paper_broker and not is_paper:
             logger.error("Refusing execution for %s: PaperExecutionBroker attached with paper_trading=False", sym)
             return None
-        if is_mainnet and is_paper:
-            if not is_local_paper_broker:
-                logger.warning(
-                    "Blocked mainnet order for %s (paper_trading=%s, armed_for_live_orders=%s)",
-                    sym,
-                    is_paper,
-                    is_armed,
-                )
-                return None
-        elif is_mainnet and not is_armed:
+        if is_paper and not is_local_paper_broker and (
+            is_mainnet or bool(getattr(self.config.risk, "local_paper_broker_on_testnet", False))
+        ):
+            logger.warning(
+                "Blocked order for %s (paper_trading=%s, armed_for_live_orders=%s, testnet=%s); restart required",
+                sym,
+                is_paper,
+                is_armed,
+                not is_mainnet,
+            )
+            return None
+        if is_mainnet and not is_paper and not is_armed:
             logger.warning(
                 "Blocked mainnet order for %s (paper_trading=%s, armed_for_live_orders=%s)",
                 sym,
@@ -1303,6 +1474,7 @@ class OrderLifecycleManager:
         entry_type = str(getattr(self.config.risk, "entry_order_type", "MARKET") or "MARKET").strip().upper()
         is_limit = entry_type in ("LIMIT", "LIMIT_MAKER")
         post_only = entry_type == "LIMIT_MAKER"
+        _base_asset, quote_asset = self._get_symbol_assets(sym)
 
         with self._lock:
             if self._panic_in_progress.is_set():
@@ -1310,6 +1482,16 @@ class OrderLifecycleManager:
                 return None
             if sym in self._in_flight_symbols or sym in self._pending_entries:
                 logger.info("Skipping position open for %s: order already in flight or pending", sym)
+                return None
+            bal_until = self._insufficient_balance_until.get(quote_asset, 0.0)
+            now_mono = time.monotonic()
+            if now_mono < bal_until:
+                logger.debug(
+                    "Skipping position open for %s: insufficient %s balance backoff active (%.1fs left)",
+                    sym,
+                    quote_asset,
+                    bal_until - now_mono,
+                )
                 return None
 
             active_entry_syms = self._in_flight_symbols | set(self._pending_entries.keys())
@@ -1349,6 +1531,20 @@ class OrderLifecycleManager:
                         and float(mult_raw) != 1.0
                     ):
                         quote_qty *= Decimal(str(mult_raw))
+                synced_free_quote = self._get_synced_quote_balance(quote_asset)
+                if synced_free_quote is not None and synced_free_quote < quote_qty:
+                    self._insufficient_balance_until[quote_asset] = (
+                        time.monotonic() + self._insufficient_balance_backoff_s
+                    )
+                    logger.warning(
+                        "Skipping position open for %s: insufficient free %s (%s < required %s); backing off %.0fs",
+                        sym,
+                        quote_asset,
+                        synced_free_quote,
+                        quote_qty,
+                        self._insufficient_balance_backoff_s,
+                    )
+                    return None
             else:
                 try:
                     _, sl_est = self.risk_manager.compute_protection_levels(mid_dec, atr_value=atr_val)
@@ -1395,10 +1591,10 @@ class OrderLifecycleManager:
                     if rounded_price <= _ZERO:
                         logger.warning("Skipping limit open for %s: invalid computed limit price", sym)
                         return None
-                    rounded_qty = self.filters.round_qty(sym, quote_qty / rounded_price)
+                    rounded_qty = self._round_qty(sym, quote_qty / rounded_price, order_type=entry_type)
                 else:
                     rounded_price = self.filters.round_price(sym, mid_dec)
-                    rounded_qty = self.filters.round_qty(sym, est_qty)
+                    rounded_qty = self._round_qty(sym, est_qty, order_type="MARKET")
             except KeyError:
                 logger.warning("Skipping position open for %s: symbol filters not loaded", sym)
                 return None
@@ -1479,17 +1675,30 @@ class OrderLifecycleManager:
                             quote_order_qty=quote_str,
                         )
                 except Exception as exc:
+                    if self._is_insufficient_balance_error(exc):
+                        with self._lock:
+                            self._insufficient_balance_until[quote_asset] = (
+                                time.monotonic() + self._insufficient_balance_backoff_s
+                            )
                     logger.warning("Order test preflight failed for %s: %s", sym, exc)
                     return None
 
             submit_ts_ms = int(time.time() * 1000)
             if is_limit:
-                order = self.ws_client.limit_buy(
-                    sym,
-                    qty_str,
-                    price_str,
-                    post_only=post_only,
-                )
+                try:
+                    order = self.ws_client.limit_buy(
+                        sym,
+                        qty_str,
+                        price_str,
+                        post_only=post_only,
+                    )
+                except Exception as exc:
+                    if self._is_insufficient_balance_error(exc):
+                        with self._lock:
+                            self._insufficient_balance_until[quote_asset] = (
+                                time.monotonic() + self._insufficient_balance_backoff_s
+                            )
+                    raise
                 order_id_raw = order.get("orderId")
                 order_id = str(order_id_raw or "")
                 client_order_id = str(order.get("clientOrderId", ""))
@@ -1692,7 +1901,15 @@ class OrderLifecycleManager:
                 )
                 return None
 
-            order = self.ws_client.market_buy(sym, quote_str)
+            try:
+                order = self.ws_client.market_buy(sym, quote_str)
+            except Exception as exc:
+                if self._is_insufficient_balance_error(exc):
+                    with self._lock:
+                        self._insufficient_balance_until[quote_asset] = (
+                            time.monotonic() + self._insufficient_balance_backoff_s
+                        )
+                raise
             fill_ts_ms = int(order.get("transactTime") or order.get("updateTime") or int(time.time() * 1000))
 
             order_id = str(order.get("orderId", ""))
@@ -1794,9 +2011,6 @@ class OrderLifecycleManager:
         prior_fee = entry["prior_fee_usdt"]
 
         with self._lock:
-            self._pending_entries.pop(sym, None)
-            self._tracked_orders.pop(old_oid, None)
-            self.state.remove_order(old_oid)
             if isinstance(last_order_resp, dict) and last_order_resp.get("fills"):
                 self._accumulate_fills_into_pending_locked(
                     sym,
@@ -1873,6 +2087,11 @@ class OrderLifecycleManager:
             except Exception as audit_exc:
                 logger.warning("Failed clearing restored pending audit %s/%s: %s", sym, old_oid, audit_exc)
 
+        with self._lock:
+            self._pending_entries.pop(sym, None)
+            self._tracked_orders.pop(old_oid, None)
+            self.state.remove_order(old_oid)
+
         market_fills: list[dict[str, Any]] = []
         fill_ts_ms: Optional[int] = (
             int(last_order_resp.get("transactTime") or last_order_resp.get("updateTime"))
@@ -1882,7 +2101,13 @@ class OrderLifecycleManager:
         )
         if allow_market_fallback and ref_price > _ZERO:
             rem_quote = max(_ZERO, entry["target_quote_usdt"] - total_quote)
-            est_rem_qty = self.filters.round_qty(sym, rem_quote / ref_price) if rem_quote > _ZERO else _ZERO
+            if isinstance(self.filters, SymbolFilterCache):
+                rem_quote = self.filters.round_quote_qty(sym, rem_quote)
+            est_rem_qty = (
+                self._round_qty(sym, rem_quote / ref_price, order_type="MARKET")
+                if rem_quote > _ZERO
+                else _ZERO
+            )
             valid_fb, _ = self.filters.is_valid_order(sym, ref_price, est_rem_qty, order_type="MARKET")
             slip_ok, _ = self._check_pre_trade_slippage(sym, rem_quote)
             if valid_fb and slip_ok:
@@ -2021,25 +2246,64 @@ class OrderLifecycleManager:
             getattr(self.config.risk, "limit_order_timeout_action", "cancel") or "cancel"
         ).strip().lower()
 
+        smart_cancel_enabled = bool(getattr(self.config.risk, "pending_smart_cancel_enabled", True))
         now_mono = time.monotonic()
         with self._lock:
             if not self._pending_entries:
                 return summary
-            due_symbols = [
-                sym
-                for sym, entry in self._pending_entries.items()
-                if sym not in self._in_flight_symbols
-                and now_mono >= self._pending_retry_after.get(sym, 0.0)
-                and (
+            candidates = [
+                (
+                    sym,
                     (
                         entry.get("terminal_status") is not None
                         and entry.get("terminal_order_id", entry["order_id"]) == entry["order_id"]
-                    )
-                    or (now_ts - float(entry.get("placed_at", now_ts))) >= timeout_s
+                    ),
+                    (now_ts - float(entry.get("placed_at", now_ts))) >= timeout_s,
                 )
+                for sym, entry in self._pending_entries.items()
+                if sym not in self._in_flight_symbols
+                and now_mono >= self._pending_retry_after.get(sym, 0.0)
             ]
 
-        for sym in due_symbols:
+        for sym, has_terminal, is_timed_out in candidates:
+            if not has_terminal and not is_timed_out and not smart_cancel_enabled:
+                continue
+
+            if not has_terminal and not is_timed_out:
+                with self._lock:
+                    if sym in self._in_flight_symbols or sym not in self._pending_entries:
+                        continue
+                    entry_snap = dict(self._pending_entries[sym])
+                depth = self.state.get_depth(sym) if hasattr(self.state, "get_depth") else None
+                ref_price = (
+                    _to_decimal(depth.get("mid_price"))
+                    if isinstance(depth, dict) and float(depth.get("mid_price", 0) or 0) > 0
+                    else _to_decimal(entry_snap.get("limit_price"))
+                )
+                early_smart_reason = self._evaluate_pending_smart_cancel(sym, entry_snap, ref_price, now_ts)
+                if early_smart_reason is None:
+                    continue
+                with self._lock:
+                    if sym in self._in_flight_symbols or sym not in self._pending_entries:
+                        continue
+                    entry = self._pending_entries[sym]
+                    self._in_flight_symbols.add(sym)
+                summary["checked"] += 1
+                try:
+                    outcome = self._cancel_and_settle_pending(
+                        sym,
+                        entry,
+                        allow_market_fallback=False,
+                        ref_price=ref_price,
+                        reason=early_smart_reason,
+                    )
+                    if outcome in summary:
+                        summary[outcome] += 1
+                finally:
+                    with self._lock:
+                        self._in_flight_symbols.discard(sym)
+                continue
+
             with self._lock:
                 if sym in self._in_flight_symbols or sym not in self._pending_entries:
                     continue
@@ -2053,7 +2317,7 @@ class OrderLifecycleManager:
                 ref_price = (
                     _to_decimal(depth.get("mid_price"))
                     if isinstance(depth, dict) and float(depth.get("mid_price", 0) or 0) > 0
-                    else entry["limit_price"]
+                    else _to_decimal(entry.get("limit_price"))
                 )
 
                 # If a terminal executionReport for the CURRENT order arrived while in-flight, settle immediately.
@@ -2070,6 +2334,19 @@ class OrderLifecycleManager:
                         reason=f"ws_{str(entry['terminal_status']).lower()}",
                     )
                     summary[outcome] += 1
+                    continue
+
+                smart_reason = self._evaluate_pending_smart_cancel(sym, entry, ref_price, now_ts)
+                if smart_reason is not None:
+                    outcome = self._cancel_and_settle_pending(
+                        sym,
+                        entry,
+                        allow_market_fallback=False,
+                        ref_price=ref_price,
+                        reason=smart_reason,
+                    )
+                    if outcome in summary:
+                        summary[outcome] += 1
                     continue
 
                 signal_price = entry["signal_price"]
@@ -2092,19 +2369,6 @@ class OrderLifecycleManager:
                         allow_market_fallback=(timeout_action == "market_fallback" and not chase_exceeded),
                         ref_price=ref_price,
                         reason=reason,
-                    )
-                    if outcome in summary:
-                        summary[outcome] += 1
-                    continue
-
-                smart_reason = self._evaluate_pending_smart_cancel(sym, entry, ref_price, now_ts)
-                if smart_reason is not None:
-                    outcome = self._cancel_and_settle_pending(
-                        sym,
-                        entry,
-                        allow_market_fallback=False,
-                        ref_price=ref_price,
-                        reason=smart_reason,
                     )
                     if outcome in summary:
                         summary[outcome] += 1
@@ -2627,7 +2891,7 @@ class OrderLifecycleManager:
                 grid_partial_plan = None
                 raw_qty = Decimal(str(pos["quantity"]))
                 try:
-                    sell_qty = self.filters.round_qty(sym, raw_qty)
+                    sell_qty = self._round_qty(sym, raw_qty, order_type="MARKET")
                     valid_exit, _exit_reason = self.filters.is_valid_order(
                         sym, mid_dec, sell_qty, order_type="MARKET"
                     )
@@ -2776,12 +3040,10 @@ class OrderLifecycleManager:
 
         created_at = float(entry.get("created_at", entry.get("placed_at", now_ts)))
         max_bars = int(getattr(self.config.risk, "pending_max_bars_ttl", 6) or 0)
-        closed_candles = candles[:-1] if len(candles) > 1 else []
+        closed_candles = [c for c in (candles[:-1] if len(candles) > 1 else []) if isinstance(c, dict)]
         if max_bars > 0 and closed_candles:
             bars_after = 0
             for c in closed_candles:
-                if not isinstance(c, dict):
-                    continue
                 raw_t = c.get("open_time", c.get("time"))
                 if raw_t is None:
                     continue
@@ -2792,32 +3054,40 @@ class OrderLifecycleManager:
                 return "smart_cancel_expired_bars"
 
         max_atr_mult = _to_decimal(getattr(self.config.risk, "pending_max_runaway_atr", 1.8) or 0)
-        if max_atr_mult > _ZERO and len(closed_candles) >= 15:
-            tr_sum = _ZERO
-            for i in range(len(closed_candles) - 14, len(closed_candles)):
-                cur = closed_candles[i]
-                prev = closed_candles[i - 1]
-                h = _to_decimal(cur.get("high"))
-                lo = _to_decimal(cur.get("low"))
-                pc = _to_decimal(prev.get("close"))
-                tr = max(h - lo, abs(h - pc), abs(lo - pc))
-                tr_sum += tr
-            atr = tr_sum / Decimal("14")
+        raw_atr_p = getattr(getattr(self.config, "strategy", None), "atr_period", 14)
+        atr_period = (
+            max(2, int(raw_atr_p))
+            if isinstance(raw_atr_p, (int, float)) and not isinstance(raw_atr_p, bool)
+            else 14
+        )
+        if max_atr_mult > _ZERO and len(closed_candles) > atr_period:
+            from strategy.indicators import atr as _calc_atr
+
+            highs = [_to_decimal(c.get("high")) for c in closed_candles]
+            lows = [_to_decimal(c.get("low")) for c in closed_candles]
+            closes_dec = [_to_decimal(c.get("close")) for c in closed_candles]
+            atrs = _calc_atr(highs, lows, closes_dec, period=atr_period)
+            atr_val = atrs[-1] if atrs else _ZERO
             limit_px = _to_decimal(entry.get("limit_price"))
-            if atr > _ZERO and limit_px > _ZERO and ref_price > (limit_px + max_atr_mult * atr):
+            if atr_val > _ZERO and limit_px > _ZERO and ref_price > (limit_px + max_atr_mult * atr_val):
                 return "smart_cancel_price_runaway"
 
-        if len(closed_candles) >= 10:
-            closes = [float(c.get("close", 0.0) or 0.0) for c in closed_candles[-20:]]
-            k = 2.0 / 10.0
-            ema9 = closes[0]
-            for cl in closes[1:]:
-                ema9 = cl * k + ema9 * (1.0 - k)
-            last_bar = closed_candles[-1]
-            last_open = float(last_bar.get("open", 0.0) or 0.0)
-            last_close = float(last_bar.get("close", 0.0) or 0.0)
-            if last_open > 0 and last_close < ema9 and ((last_open - last_close) / last_open) >= 0.003:
-                return "smart_cancel_signal_reversed"
+        if len(closed_candles) >= 9:
+            from strategy.indicators import ema as _calc_ema
+
+            closes_dec = [_to_decimal(c.get("close")) for c in closed_candles]
+            emas = _calc_ema(closes_dec, period=9)
+            if emas:
+                ema9 = emas[-1]
+                last_bar = closed_candles[-1]
+                last_open = _to_decimal(last_bar.get("open"))
+                last_close = _to_decimal(last_bar.get("close"))
+                if (
+                    last_open > _ZERO
+                    and last_close < ema9
+                    and ((last_open - last_close) / last_open) >= Decimal("0.003")
+                ):
+                    return "smart_cancel_signal_reversed"
 
         curr_rsi, prev_rsi = self._extract_candle_rsi(
             candles,
@@ -2882,8 +3152,8 @@ class OrderLifecycleManager:
             return None, _ZERO, g_dec.reason
 
         try:
-            sell_qty = self.filters.round_qty(sym, g_dec.sell_qty)
-            valid_sell, _ = self.filters.is_valid_order(sym, mid_dec, sell_qty)
+            sell_qty = self._round_qty(sym, g_dec.sell_qty, order_type="MARKET")
+            valid_sell, _ = self.filters.is_valid_order(sym, mid_dec, sell_qty, order_type="MARKET")
             rem_after = self.filters.round_qty(sym, max(_ZERO, rem_qty - sell_qty))
             rem_valid, _ = self.filters.is_valid_order(sym, mid_dec, rem_after)
         except KeyError:
@@ -2905,7 +3175,7 @@ class OrderLifecycleManager:
         sell_qty: Decimal,
         mid_dec: Decimal,
         context_reason: Optional[str] = None,
-    ) -> None:
+    ) -> Optional[dict[str, Any]]:
         protective_oid = (
             int(pos["protective_order_id"])
             if pos.get("protective_order_id") is not None
@@ -2913,15 +3183,89 @@ class OrderLifecycleManager:
         )
         self._cancel_tracked_orders_for_symbol(sym, exclude_order_id=protective_oid)
         if protective_oid is not None:
+            prot_resp: Optional[dict[str, Any]] = None
             try:
-                self.rest_client.cancel_order(sym, protective_oid)
+                cancel_res = self.rest_client.cancel_order(sym, protective_oid)
+                if isinstance(cancel_res, dict):
+                    prot_resp = cancel_res
             except Exception as cancel_exc:
-                logger.warning(
-                    "Failed to cancel protective order %s during dust close for %s: %s",
-                    protective_oid,
-                    sym,
-                    cancel_exc,
-                )
+                if classify_binance_error(cancel_exc).code == -2011:
+                    try:
+                        probed = self._probe_order_status(sym, protective_oid)
+                        if isinstance(probed, dict):
+                            prot_resp = probed
+                    except Exception as probe_exc:
+                        logger.warning(
+                            "Failed to probe protective order %s after -2011 during dust close for %s: %s",
+                            protective_oid,
+                            sym,
+                            probe_exc,
+                        )
+                else:
+                    logger.warning(
+                        "Failed to cancel protective order %s during dust close for %s: %s",
+                        protective_oid,
+                        sym,
+                        cancel_exc,
+                    )
+            if isinstance(prot_resp, dict):
+                prot_st = str(prot_resp.get("status", "")).upper()
+                prot_exec = _to_decimal(prot_resp.get("executedQty"))
+                if prot_st == "FILLED" or prot_exec > _ZERO:
+                    with self._lock:
+                        self._tracked_orders.pop(protective_oid, None)
+                        self.state.remove_order(protective_oid)
+                    entry_dec = _to_decimal(pos.get("entry_price"), default=mid_dec)
+                    fills_p = list(prot_resp.get("fills") or [])
+                    if not fills_p and callable(getattr(self.rest_client, "get_my_trades", None)):
+                        try:
+                            my_trades = self.rest_client.get_my_trades(sym, order_id=protective_oid)
+                            if isinstance(my_trades, (list, tuple)):
+                                prot_px_est = _compute_avg_fill_price(prot_resp, mid_dec)
+                                fills_p = [
+                                    {
+                                        "price": t.get("price", str(prot_px_est)),
+                                        "qty": t.get("qty", str(prot_exec)),
+                                        "commission": t.get("commission", "0"),
+                                        "commissionAsset": t.get("commissionAsset", ""),
+                                        "isMaker": t.get("isMaker"),
+                                    }
+                                    for t in my_trades
+                                    if isinstance(t, dict)
+                                ]
+                        except Exception as tr_exc:
+                            logger.warning(
+                                "Failed fetching myTrades for protective stop %s/%s during dust close: %s",
+                                sym,
+                                protective_oid,
+                                tr_exc,
+                            )
+                    enriched_prot = {
+                        **prot_resp,
+                        "orderId": prot_resp.get("orderId", protective_oid),
+                        "type": str(prot_resp.get("type") or "STOP_LOSS_LIMIT").upper(),
+                        "fills": fills_p,
+                    }
+                    if prot_st == "FILLED" and prot_exec <= _ZERO and raw_qty > _ZERO:
+                        enriched_prot["executedQty"] = self.filters.format_decimal(raw_qty)
+                    settled = self._finalize_exit_order_fill(
+                        sym,
+                        pos,
+                        enriched_prot,
+                        raw_qty if raw_qty > _ZERO else prot_exec,
+                        "protective_stop",
+                        mid_dec,
+                        entry_dec,
+                        pos_id,
+                    )
+                    if settled is not None and not settled.get("partial"):
+                        return settled
+                    if settled is not None and settled.get("partial"):
+                        cur_pos = self.state.get_position(sym)
+                        if cur_pos is None:
+                            return settled
+                        pos = cur_pos
+                        raw_qty = _to_decimal(pos.get("quantity"))
             with self._lock:
                 self._tracked_orders.pop(protective_oid, None)
                 self.state.remove_order(protective_oid)
@@ -2943,11 +3287,13 @@ class OrderLifecycleManager:
         with self._lock:
             self.state.remove_position(sym)
             self._clear_hwm_tracking(pos, sym=sym)
+            self._flush_pending_partial_pnl(sym)
         self._notify(
             f"dust_close:{sym}",
             f"Closed dust {sym}",
             f"Position qty={raw_qty} below exchange minimums; marked CLOSED_DUST",
         )
+        return None
 
     def _record_partial_leg_db(
         self,
@@ -3125,11 +3471,11 @@ class OrderLifecycleManager:
                 else:
                     if full_pos_qty is not None and full_pos_qty > _ZERO:
                         sell_qty = min(
-                            self.filters.round_qty(sym, max(_ZERO, sell_qty - exec_qty)),
-                            rem_pos,
+                            self._round_qty(sym, max(_ZERO, sell_qty - exec_qty), order_type="MARKET"),
+                            self._round_qty(sym, rem_pos, order_type="MARKET"),
                         )
                     else:
-                        sell_qty = rem_pos
+                        sell_qty = self._round_qty(sym, rem_pos, order_type="MARKET")
                     partial_prot_order = resp_order
                     probed_partial_exec_qty = exec_qty
                     px = _compute_avg_fill_price(resp_order, mid_dec)
@@ -3358,7 +3704,7 @@ class OrderLifecycleManager:
         base_asset, quote_asset = self._get_symbol_assets(sym)
         free_base = self._get_free_balance(base_asset)
         if free_base is not None and free_base < sell_qty:
-            sell_qty = self.filters.round_qty(sym, free_base)
+            sell_qty = self._round_qty(sym, free_base, order_type="MARKET")
         if sell_qty <= _ZERO:
             if was_prot_canceled:
                 self._rearm_protective_stop_after_abort(sym, pos, pos_id, mid_dec)
@@ -3754,10 +4100,11 @@ class OrderLifecycleManager:
             self.state.add_realized_pnl(realized_pnl)
             self.state.remove_position(sym)
             self._clear_hwm_tracking(pos, sym=sym)
+            self._insufficient_balance_until.pop(quote_asset, None)
             self._record_trade_result(
                 sym,
                 Decimal(str(realized_pnl)),
-                notional_usdt=float(entry_dec * executed_qty),
+                notional_usdt=float(entry_dec * (executed_qty + max(_ZERO, probed_partial_qty))),
             )
 
         self._notify(
@@ -3811,7 +4158,7 @@ class OrderLifecycleManager:
             base_asset, _quote_asset = self._get_symbol_assets(sym)
             free_base = self._get_free_balance(base_asset)
             if free_base is not None and free_base < sell_qty:
-                sell_qty = self.filters.round_qty(sym, free_base)
+                sell_qty = self._round_qty(sym, free_base, order_type="MARKET")
             if sell_qty <= _ZERO:
                 logger.warning(
                     "Skipping market sell for %s (%s): free balance %s is 0 after rounding",
@@ -3996,6 +4343,7 @@ class OrderLifecycleManager:
             )
         self.state.remove_position(symbol)
         self._clear_hwm_tracking(pos, sym=symbol)
+        self._insufficient_balance_until.pop(quote_asset, None)
         self.state.add_realized_pnl(pnl_f)
         self._record_trade_result(
             symbol,
@@ -4071,7 +4419,18 @@ class OrderLifecycleManager:
         except KeyError:
             rem_qty = max(_ZERO, pos_qty - exec_qty)
 
-        if st == "FILLED" or (exec_qty > _ZERO and (pos_qty <= _ZERO or rem_qty <= _ZERO)):
+        exit_px_est = _compute_avg_fill_price(
+            existing,
+            _to_decimal(pos.get("stop_loss_price"), default=entry_dec),
+        )
+        rem_is_dust = rem_qty <= _ZERO
+        if not rem_is_dust and exit_px_est > _ZERO:
+            try:
+                rem_is_dust = not self.filters.is_valid_order(sym, exit_px_est, rem_qty)[0]
+            except KeyError:
+                rem_is_dust = False
+
+        if st == "FILLED" or (exec_qty > _ZERO and (pos_qty <= _ZERO or rem_is_dust)):
             enriched = dict(existing)
             if not enriched.get("fills") and callable(getattr(self.rest_client, "get_my_trades", None)):
                 try:
@@ -4213,6 +4572,7 @@ class OrderLifecycleManager:
             new_oid: Optional[int] = None
             old_canceled = False
             placed_fresh = old_oid is None
+            retry_new_sl_after_partial = False
             stop_price_dec = self.filters.round_price(sym, Decimal(str(new_sl)))
             if market_ref > _ZERO and stop_price_dec >= market_ref:
                 logger.debug(
@@ -4222,6 +4582,20 @@ class OrderLifecycleManager:
                     market_ref,
                 )
                 return "unchanged"
+
+            def _cancel_redundant_replacement(target_oid: int) -> None:
+                try:
+                    self.ws_client.cancel_order(sym, target_oid)
+                except Exception as c_exc:
+                    logger.warning(
+                        "Failed canceling redundant replacement stop %s for %s: %s",
+                        target_oid,
+                        sym,
+                        c_exc,
+                    )
+                with self._lock:
+                    self._tracked_orders.pop(target_oid, None)
+                    self.state.remove_order(target_oid)
 
             if old_oid is not None:
                 offset_pct = Decimal(str(self.config.risk.exchange_stop_limit_offset_pct))
@@ -4261,7 +4635,9 @@ class OrderLifecycleManager:
                             return "filled"
                         if dead_res in ("cleared", "partial_cleared"):
                             cur_pos = self.state.get_position(sym) or pos
+                            pos = cur_pos
                             qty = Decimal(str(cur_pos.get("quantity", 0) or 0))
+                            market_ref = self._get_market_ref_price(sym, cur_pos, fallback=fb_ref)
                             if qty <= _ZERO:
                                 return "filled"
                             if not self.config.risk.enable_exchange_stop_loss:
@@ -4307,21 +4683,207 @@ class OrderLifecycleManager:
                                 new_res,
                                 sym,
                             )
+
+                        cancel_exec = _to_decimal(cancel_resp.get("executedQty"))
+                        cancel_st = str(cancel_resp.get("status", "")).upper()
+                        if cancel_exec > _ZERO or cancel_st == "FILLED":
+                            norm_cancel = dict(cancel_resp)
+                            norm_cancel["status"] = (
+                                cancel_st if cancel_st in _TERMINAL_ORDER_STATUSES else "CANCELED"
+                            )
+                            dead_res = self._resolve_dead_protective_order(
+                                sym, pos, old_oid, existing=norm_cancel
+                            )
+                            if dead_res == "filled":
+                                if new_oid is not None:
+                                    _cancel_redundant_replacement(new_oid)
+                                return "filled"
+                            if dead_res == "partial_cleared":
+                                cur_pos = self.state.get_position(sym) or pos
+                                pos = cur_pos
+                                qty = _to_decimal(cur_pos.get("quantity"))
+                                market_ref = self._get_market_ref_price(sym, cur_pos, fallback=fb_ref)
+                                if qty <= _ZERO:
+                                    if new_oid is not None:
+                                        _cancel_redundant_replacement(new_oid)
+                                    return "filled"
+                                if new_oid is not None:
+                                    new_orig_qty = _to_decimal(new_order.get("origQty"), default=sell_qty)
+                                    try:
+                                        expected_rem = self.filters.round_qty(sym, qty)
+                                    except KeyError:
+                                        expected_rem = qty
+                                    if new_orig_qty != expected_rem:
+                                        try:
+                                            cancel_new_resp = self.ws_client.cancel_order(sym, new_oid)
+                                            with self._lock:
+                                                self._tracked_orders.pop(new_oid, None)
+                                                self.state.remove_order(new_oid)
+                                            new_c_exec = (
+                                                _to_decimal(cancel_new_resp.get("executedQty"))
+                                                if isinstance(cancel_new_resp, dict)
+                                                else _ZERO
+                                            )
+                                            new_c_st = (
+                                                str(cancel_new_resp.get("status", "")).upper()
+                                                if isinstance(cancel_new_resp, dict)
+                                                else ""
+                                            )
+                                            if new_c_exec > _ZERO or new_c_st == "FILLED":
+                                                norm_new_c = dict(cancel_new_resp)
+                                                norm_new_c["status"] = (
+                                                    new_c_st if new_c_st in _TERMINAL_ORDER_STATUSES else "CANCELED"
+                                                )
+                                                nd_res = self._resolve_dead_protective_order(
+                                                    sym, pos, new_oid, existing=norm_new_c
+                                                )
+                                                if nd_res == "filled":
+                                                    return "filled"
+                                                cur_pos = self.state.get_position(sym) or pos
+                                                pos = cur_pos
+                                                qty = _to_decimal(cur_pos.get("quantity"))
+                                                market_ref = self._get_market_ref_price(sym, cur_pos, fallback=fb_ref)
+                                                if qty <= _ZERO:
+                                                    return "filled"
+                                            new_oid = None
+                                            placed_fresh = True
+                                            retry_new_sl_after_partial = True
+                                        except Exception as cn_exc:
+                                            cn_code = classify_binance_error(cn_exc).code
+                                            cn_msg = str(cn_exc)
+                                            if (
+                                                cn_code in (-2011, -2013)
+                                                or "Unknown order" in cn_msg
+                                                or "Order does not exist" in cn_msg
+                                            ):
+                                                nd_res = self._resolve_dead_protective_order(sym, pos, new_oid)
+                                                if nd_res == "filled":
+                                                    return "filled"
+                                                if nd_res in ("cleared", "partial_cleared"):
+                                                    cur_pos = self.state.get_position(sym) or pos
+                                                    pos = cur_pos
+                                                    qty = _to_decimal(cur_pos.get("quantity"))
+                                                    market_ref = self._get_market_ref_price(
+                                                        sym, cur_pos, fallback=fb_ref
+                                                    )
+                                                    if qty <= _ZERO:
+                                                        return "filled"
+                                                    new_oid = None
+                                                    placed_fresh = True
+                                                    retry_new_sl_after_partial = True
+                                            else:
+                                                logger.critical(
+                                                    "CRITICAL: Could not cancel oversized replacement stop %s "
+                                                    "(origQty=%s vs rem=%s) for %s: %s",
+                                                    new_oid,
+                                                    new_orig_qty,
+                                                    expected_rem,
+                                                    sym,
+                                                    cn_exc,
+                                                )
+                                else:
+                                    retry_new_sl_after_partial = True
                 except Exception as exc:
                     err_code = classify_binance_error(exc).code
                     err_msg = str(exc)
                     if err_code == -2021:
-                        # Cancel succeeded, new order rejected -> restore old_sl below
-                        old_canceled = True
-                        with self._lock:
-                            self._tracked_orders.pop(old_oid, None)
-                            self.state.remove_order(old_oid)
-                        logger.error(
-                            "Atomic protective stop partial failure (-2021) for %s at %s: %s",
-                            sym,
-                            new_sl,
-                            exc,
+                        exc_data = exc.data if isinstance(getattr(exc, "data", None), dict) else {}
+                        cancel_res_exc = str(exc_data.get("cancelResult", "")).upper()
+                        cancel_resp_exc = (
+                            exc_data.get("cancelResponse")
+                            if isinstance(exc_data.get("cancelResponse"), dict)
+                            else {}
                         )
+                        if cancel_res_exc == "FAILURE":
+                            dead_res = self._resolve_dead_protective_order(
+                                sym,
+                                pos,
+                                old_oid,
+                                existing=cancel_resp_exc if cancel_resp_exc.get("status") else None,
+                            )
+                            if dead_res == "filled":
+                                return "filled"
+                            if dead_res in ("cleared", "partial_cleared"):
+                                cur_pos = self.state.get_position(sym) or pos
+                                pos = cur_pos
+                                qty = _to_decimal(cur_pos.get("quantity"))
+                                market_ref = self._get_market_ref_price(sym, cur_pos, fallback=fb_ref)
+                                if qty <= _ZERO:
+                                    return "filled"
+                                if not self.config.risk.enable_exchange_stop_loss:
+                                    return "unchanged"
+                                old_canceled = True
+                                placed_fresh = True
+                            else:
+                                logger.warning(
+                                    "Atomic protective stop -2021 cancelResult=FAILURE for %s/%s: %s",
+                                    sym,
+                                    old_oid,
+                                    exc,
+                                )
+                                return "unchanged"
+                        else:
+                            logger.error(
+                                "Atomic protective stop partial failure (-2021) for %s at %s: %s",
+                                sym,
+                                new_sl,
+                                exc,
+                            )
+                            if "status" not in cancel_resp_exc and "executedQty" not in cancel_resp_exc:
+                                dead_res = self._resolve_dead_protective_order(sym, pos, old_oid)
+                                if dead_res == "filled":
+                                    return "filled"
+                                if dead_res == "live":
+                                    return "unchanged"
+                                if dead_res == "partial_cleared":
+                                    cur_pos = self.state.get_position(sym) or pos
+                                    pos = cur_pos
+                                    qty = _to_decimal(cur_pos.get("quantity"))
+                                    market_ref = self._get_market_ref_price(sym, cur_pos, fallback=fb_ref)
+                                    if qty <= _ZERO:
+                                        return "filled"
+                                    old_canceled = True
+                                    retry_new_sl_after_partial = True
+                                elif dead_res == "cleared":
+                                    old_canceled = True
+                                elif cancel_res_exc == "SUCCESS":
+                                    old_canceled = True
+                                    with self._lock:
+                                        self._tracked_orders.pop(old_oid, None)
+                                        self.state.remove_order(old_oid)
+                                else:
+                                    logger.warning(
+                                        "Could not confirm cancel outcome after -2021 for %s/%s; preserving stop",
+                                        sym,
+                                        old_oid,
+                                    )
+                                    return "unchanged"
+                            else:
+                                # Cancel succeeded with cancelResponse payload -> reconcile any partial/full fill, then replace/restore
+                                old_canceled = True
+                                with self._lock:
+                                    self._tracked_orders.pop(old_oid, None)
+                                    self.state.remove_order(old_oid)
+                                cancel_exec = _to_decimal(cancel_resp_exc.get("executedQty"))
+                                cancel_st = str(cancel_resp_exc.get("status", "")).upper()
+                                if cancel_exec > _ZERO or cancel_st == "FILLED":
+                                    norm_cancel = dict(cancel_resp_exc)
+                                    norm_cancel["status"] = (
+                                        cancel_st if cancel_st in _TERMINAL_ORDER_STATUSES else "CANCELED"
+                                    )
+                                    dead_res = self._resolve_dead_protective_order(
+                                        sym, pos, old_oid, existing=norm_cancel
+                                    )
+                                    if dead_res == "filled":
+                                        return "filled"
+                                    if dead_res == "partial_cleared":
+                                        cur_pos = self.state.get_position(sym) or pos
+                                        pos = cur_pos
+                                        qty = _to_decimal(cur_pos.get("quantity"))
+                                        market_ref = self._get_market_ref_price(sym, cur_pos, fallback=fb_ref)
+                                        if qty <= _ZERO:
+                                            return "filled"
+                                        retry_new_sl_after_partial = True
                     elif (
                         err_code in (-2011, -2013, -2022)
                         or "Unknown order" in err_msg
@@ -4332,7 +4894,9 @@ class OrderLifecycleManager:
                             return "filled"
                         if dead_res in ("cleared", "partial_cleared"):
                             cur_pos = self.state.get_position(sym) or pos
+                            pos = cur_pos
                             qty = Decimal(str(cur_pos.get("quantity", 0) or 0))
+                            market_ref = self._get_market_ref_price(sym, cur_pos, fallback=fb_ref)
                             if qty <= _ZERO:
                                 return "filled"
                             if not self.config.risk.enable_exchange_stop_loss:
@@ -4351,21 +4915,50 @@ class OrderLifecycleManager:
                         logger.warning("Could not atomically amend protective stop %s for %s: %s", old_oid, sym, exc)
                         return "unchanged"
 
-            if placed_fresh and new_oid is None:
-                try:
-                    new_oid = self._place_protective_stop(sym, qty, Decimal(str(new_sl)), market_ref)
-                except Exception as exc:
-                    logger.error("Failed to place protective stop for %s at %s: %s", sym, new_sl, exc)
+            if (placed_fresh or retry_new_sl_after_partial) and new_oid is None:
+                if market_ref > _ZERO and stop_price_dec >= market_ref:
+                    logger.error(
+                        "Cannot place protective stop for %s at %s: market_ref=%s already breached stop",
+                        sym,
+                        stop_price_dec,
+                        market_ref,
+                    )
+                else:
+                    try:
+                        new_oid = self._place_protective_stop(sym, qty, Decimal(str(new_sl)), market_ref)
+                    except Exception as exc:
+                        logger.error("Failed to place protective stop for %s at %s: %s", sym, new_sl, exc)
 
             restored_old_sl = False
-            if new_oid is None and old_canceled and not placed_fresh and old_sl is not None and old_sl != new_sl:
-                try:
-                    new_oid = self._place_protective_stop(sym, qty, Decimal(str(old_sl)), market_ref)
-                    if new_oid is not None:
-                        restored_old_sl = True
-                except Exception as fb_exc:
-                    logger.error("Fallback protective stop restore failed for %s at %s: %s", sym, old_sl, fb_exc)
+            if (
+                new_oid is None
+                and old_canceled
+                and (not placed_fresh or retry_new_sl_after_partial)
+                and old_sl is not None
+                and old_sl != new_sl
+            ):
+                old_sl_dec = self.filters.round_price(sym, Decimal(str(old_sl)))
+                if market_ref > _ZERO and old_sl_dec >= market_ref:
+                    logger.error(
+                        "Cannot restore fallback protective stop for %s at %s: market_ref=%s already breached stop",
+                        sym,
+                        old_sl_dec,
+                        market_ref,
+                    )
+                else:
+                    try:
+                        new_oid = self._place_protective_stop(sym, qty, Decimal(str(old_sl)), market_ref)
+                        if new_oid is not None:
+                            restored_old_sl = True
+                    except Exception as fb_exc:
+                        logger.error("Fallback protective stop restore failed for %s at %s: %s", sym, old_sl, fb_exc)
             if new_oid is None:
+                logger.critical(
+                    "CRITICAL: Position %s is UNPROTECTED (protective stop canceled, re-place failed; new_sl=%s old_sl=%s)",
+                    sym,
+                    new_sl,
+                    old_sl,
+                )
                 self._notify(
                     f"protective_stop_missing:{sym}",
                     f"Unprotected position {sym}",
@@ -4793,14 +5386,17 @@ class OrderLifecycleManager:
 
             # 2. Fetch account balances (with graceful fallback)
             free_balances: dict[str, Decimal] = {}
+            locked_balances: dict[str, Decimal] = {}
             try:
                 account = self.rest_client.get_account() or {}
                 with self._lock:
                     for bal in account.get("balances", []):
                         asset = str(bal.get("asset", "")).upper()
                         free = _to_decimal(bal.get("free"))
+                        locked = _to_decimal(bal.get("locked"))
                         if asset:
                             free_balances[asset] = free
+                            locked_balances[asset] = locked
                             self.state.update_balance(asset, float(free))
             except Exception as exc:
                 msg = f"Failed to fetch account balances during panic exit (using fallback): {exc}"
@@ -4971,6 +5567,20 @@ class OrderLifecycleManager:
                     if order_fills:
                         with self._lock:
                             self._accumulate_fills_into_pending_locked(sym, entry, order_fills, buy_px)
+                        order_fills_accumulated = True
+                    else:
+                        order_fills_accumulated = False
+                else:
+                    order_fills_accumulated = False
+                    if order_fills:
+                        fb_buy_px = (
+                            _compute_avg_fill_price(final_resp, _to_decimal(entry.get("limit_price")))
+                            if isinstance(final_resp, dict) and order_exec > _ZERO
+                            else _to_decimal(entry.get("limit_price"))
+                        )
+                        with self._lock:
+                            self._accumulate_fills_into_pending_locked(sym, entry, order_fills, fb_buy_px)
+                        order_fills_accumulated = True
 
                 final_cur_exec = max(_to_decimal(entry.get("current_executed_qty")), order_exec)
                 final_cur_quote = max(_to_decimal(entry.get("current_quote_qty")), order_quote)
@@ -5004,7 +5614,11 @@ class OrderLifecycleManager:
                 )
                 try:
                     net_qty = self.risk_manager.calculate_net_sell_qty(
-                        sym, effective_qty, order_fills, base_asset, self.filters
+                        sym,
+                        effective_qty,
+                        [] if order_fills_accumulated else order_fills,
+                        base_asset,
+                        self.filters,
                     )
                 except Exception:
                     net_qty = effective_qty
@@ -5146,8 +5760,216 @@ class OrderLifecycleManager:
                     continue
                 try:
                     pos_qty = _to_decimal(pos.get("quantity"))
-                    avail_qty = pos_qty
+                    entry_dec = _to_decimal(pos.get("entry_price"))
                     base_asset, quote_asset = self._get_symbol_assets(sym)
+                    with self._lock:
+                        depth = self.state.get_depth(sym)
+                    fallback_exit = (
+                        Decimal(str(depth["mid_price"]))
+                        if depth and depth.get("mid_price", 0) > 0
+                        else entry_dec
+                    )
+
+                    # Reconcile protective stop order before dust/liquidation logic
+                    prot_cancel_failed = False
+                    prot_probe_uncertain = False
+                    raw_prot_oid = pos.get("protective_order_id")
+                    if raw_prot_oid is not None:
+                        prot_oid = int(raw_prot_oid)
+                        prot_resp: Optional[dict[str, Any]] = cancel_responses.get(prot_oid)
+                        if (not open_orders_ok) and (prot_oid not in cancel_attempted_ids):
+                            cancel_attempted_ids.add(prot_oid)
+                            try:
+                                c_resp = self.ws_client.cancel_order(sym, prot_oid)
+                                if isinstance(c_resp, dict):
+                                    prot_resp = c_resp
+                                    cancel_responses[prot_oid] = c_resp
+                                with self._lock:
+                                    self._tracked_orders.pop(prot_oid, None)
+                                    self.state.remove_order(prot_oid)
+                                canceled_orders += 1
+                                try:
+                                    acct_ref = self.rest_client.get_account() or {}
+                                    for b_item in acct_ref.get("balances", []):
+                                        if str(b_item.get("asset", "")).upper() == base_asset:
+                                            free_balances[base_asset] = _to_decimal(b_item.get("free"))
+                                            locked_balances[base_asset] = _to_decimal(b_item.get("locked"))
+                                            break
+                                except Exception:
+                                    pass
+                            except Exception as c_exc:
+                                err_str = str(c_exc)
+                                if classify_binance_error(c_exc).code == -2011 or "-2011" in err_str:
+                                    cancel_unknown_ids.add(prot_oid)
+                                    with self._lock:
+                                        self._tracked_orders.pop(prot_oid, None)
+                                        self.state.remove_order(prot_oid)
+                                else:
+                                    cancel_failed_ids.add(prot_oid)
+                                    msg = f"Failed to cancel protective stop {prot_oid} ({sym}): {err_str}"
+                                    logger.error(msg)
+                                    errors.append(msg)
+
+                        if prot_oid in cancel_failed_ids:
+                            prot_cancel_failed = True
+                        else:
+                            needs_prot_probe = (
+                                (prot_oid in cancel_unknown_ids)
+                                or (prot_oid not in cancel_attempted_ids)
+                                or (
+                                    isinstance(prot_resp, dict)
+                                    and "executedQty" not in prot_resp
+                                    and "status" not in prot_resp
+                                )
+                            )
+                            if needs_prot_probe:
+                                try:
+                                    probed = self._probe_order_status(sym, prot_oid)
+                                    if isinstance(probed, dict) and (
+                                        probed.get("status") or probed.get("executedQty") is not None
+                                    ):
+                                        prot_resp = probed
+                                    else:
+                                        prot_probe_uncertain = True
+                                        msg = (
+                                            f"Probe protective stop {prot_oid} ({sym}) during panic exit "
+                                            f"returned invalid response: {probed!r}"
+                                        )
+                                        logger.warning(msg)
+                                        errors.append(msg)
+                                except Exception as p_exc:
+                                    p_code = classify_binance_error(p_exc).code
+                                    p_msg = str(p_exc)
+                                    if (
+                                        p_code in (-2011, -2013)
+                                        or "Unknown order" in p_msg
+                                        or "Order does not exist" in p_msg
+                                    ):
+                                        logger.info(
+                                            "Protective stop %s (%s) not found on exchange (%s) during panic exit",
+                                            prot_oid,
+                                            sym,
+                                            p_exc,
+                                        )
+                                    else:
+                                        prot_probe_uncertain = True
+                                        msg = (
+                                            f"Probe protective stop {prot_oid} ({sym}) during panic exit failed: {p_exc}"
+                                        )
+                                        logger.warning(msg)
+                                        errors.append(msg)
+
+                            if isinstance(prot_resp, dict) and (
+                                prot_resp.get("status") or prot_resp.get("executedQty") is not None
+                            ):
+                                prot_st = str(prot_resp.get("status", "")).upper()
+                                prot_exec = _to_decimal(prot_resp.get("executedQty"))
+                                if prot_st in ("NEW", "PARTIALLY_FILLED"):
+                                    prot_cancel_failed = True
+                                elif prot_st == "FILLED" or prot_exec > _ZERO:
+                                    prot_px = _compute_avg_fill_price(
+                                        prot_resp,
+                                        _to_decimal(pos.get("stop_loss_price"), default=fallback_exit),
+                                    )
+                                    fills_p = list(prot_resp.get("fills") or [])
+                                    if not fills_p and callable(getattr(self.rest_client, "get_my_trades", None)):
+                                        try:
+                                            my_trades = self.rest_client.get_my_trades(sym, order_id=prot_oid)
+                                            if isinstance(my_trades, (list, tuple)):
+                                                fills_p = [
+                                                    {
+                                                        "price": t.get("price", str(prot_px)),
+                                                        "qty": t.get("qty", str(prot_exec)),
+                                                        "commission": t.get("commission", "0"),
+                                                        "commissionAsset": t.get("commissionAsset", ""),
+                                                        "isMaker": t.get("isMaker"),
+                                                    }
+                                                    for t in my_trades
+                                                    if isinstance(t, dict)
+                                                ]
+                                        except Exception as tr_exc:
+                                            logger.warning(
+                                                "Failed fetching myTrades for protective stop %s/%s: %s",
+                                                sym,
+                                                prot_oid,
+                                                tr_exc,
+                                            )
+                                    enriched_prot = {
+                                        **prot_resp,
+                                        "orderId": prot_resp.get("orderId", prot_oid),
+                                        "type": str(prot_resp.get("type") or "STOP_LOSS_LIMIT").upper(),
+                                        "fills": fills_p,
+                                    }
+                                    if prot_st == "FILLED" and prot_exec <= _ZERO and pos_qty > _ZERO:
+                                        enriched_prot["executedQty"] = self.filters.format_decimal(pos_qty)
+                                        prot_exec = pos_qty
+                                    try:
+                                        rem_after_prot = self._round_qty(
+                                            sym, max(_ZERO, pos_qty - prot_exec), order_type="MARKET"
+                                        )
+                                    except KeyError:
+                                        rem_after_prot = max(_ZERO, pos_qty - prot_exec)
+                                    rem_is_dust = rem_after_prot <= _ZERO
+                                    if not rem_is_dust:
+                                        try:
+                                            rem_is_dust = not self.filters.is_valid_order(
+                                                sym,
+                                                prot_px if prot_px > _ZERO else fallback_exit,
+                                                rem_after_prot,
+                                                order_type="MARKET",
+                                            )[0]
+                                        except KeyError:
+                                            rem_is_dust = False
+                                    if prot_st == "FILLED" or pos_qty <= _ZERO or rem_is_dust:
+                                        with self._lock:
+                                            self._tracked_orders.pop(prot_oid, None)
+                                            self.state.remove_order(prot_oid)
+                                        settled = self._finalize_exit_order_fill(
+                                            sym,
+                                            pos,
+                                            enriched_prot,
+                                            pos_qty,
+                                            "exchange_stop",
+                                            prot_px if prot_px > _ZERO else fallback_exit,
+                                            entry_dec,
+                                            pos.get("id"),
+                                        )
+                                        if settled is not None and not settled.get("partial"):
+                                            closed_positions += 1
+                                            continue
+                                        if settled is not None and settled.get("partial"):
+                                            pos = self.state.get_position(sym) or pos
+                                            pos_qty = _to_decimal(pos.get("quantity"))
+                                    else:
+                                        probed_pnl, probed_fee = self._compute_net_realized_pnl(
+                                            entry_price=entry_dec,
+                                            exit_price=prot_px,
+                                            executed_qty=prot_exec,
+                                            entry_fee_usdt=_ZERO,
+                                            exit_fills=fills_p,
+                                            quote_asset=quote_asset,
+                                            symbol=sym,
+                                        )
+                                        self._apply_protective_partial_fill(
+                                            sym,
+                                            pos,
+                                            pos.get("id"),
+                                            pos_qty,
+                                            prot_exec,
+                                            probed_pnl,
+                                            entry_dec,
+                                            prot_px,
+                                            was_prot_canceled=True,
+                                            probed_fee=probed_fee,
+                                            prot_order=enriched_prot,
+                                            protective_oid=prot_oid,
+                                        )
+                                        pos_qty = _to_decimal(pos.get("quantity"))
+                                elif prot_st in _TERMINAL_ORDER_STATUSES:
+                                    self._clear_protective_order_id(sym, pos, pos.get("id"))
+
+                    avail_qty = pos_qty
+                    locked_base = locked_balances.get(base_asset, _ZERO)
                     try:
                         if base_asset in free_balances:
                             avail_qty = min(pos_qty, free_balances[base_asset])
@@ -5156,18 +5978,10 @@ class OrderLifecycleManager:
                                 state_bal = Decimal(str(self.state.get_asset_balance(base_asset)))
                             if state_bal > _ZERO:
                                 avail_qty = min(pos_qty, state_bal)
-                        sell_qty = self.filters.round_qty(sym, avail_qty)
+                        sell_qty = self._round_qty(sym, avail_qty, order_type="MARKET")
                     except KeyError:
                         sell_qty = avail_qty
 
-                    entry_dec = _to_decimal(pos.get("entry_price"))
-                    with self._lock:
-                        depth = self.state.get_depth(sym)
-                    fallback_exit = (
-                        Decimal(str(depth["mid_price"]))
-                        if depth and depth.get("mid_price", 0) > 0
-                        else entry_dec
-                    )
                     try:
                         valid_panic, _ = self.filters.is_valid_order(sym, fallback_exit, sell_qty, order_type="MARKET")
                         is_dust_panic = sell_qty <= _ZERO or not valid_panic
@@ -5175,6 +5989,23 @@ class OrderLifecycleManager:
                         is_dust_panic = sell_qty <= _ZERO
 
                     if is_dust_panic:
+                        if locked_base > _ZERO or prot_cancel_failed or prot_probe_uncertain:
+                            msg = (
+                                f"CRITICAL: Cannot panic-liquidate {sym}: {base_asset} has locked={locked_base} "
+                                f"(free={free_balances.get(base_asset, _ZERO)}, "
+                                f"prot_cancel_failed={prot_cancel_failed}, "
+                                f"prot_probe_uncertain={prot_probe_uncertain}); "
+                                f"keeping position OPEN to prevent orphaning live inventory"
+                            )
+                            logger.critical(msg)
+                            self._notify(
+                                f"panic_locked_inventory:{sym}",
+                                f"CRITICAL: Panic Exit Blocked for {sym}",
+                                msg,
+                                level="CRITICAL",
+                            )
+                            errors.append(msg)
+                            continue
                         if pos.get("id") is not None:
                             self.db.close_position(
                                 int(pos["id"]),
@@ -5185,6 +6016,7 @@ class OrderLifecycleManager:
                         with self._lock:
                             self.state.remove_position(sym)
                             self._clear_hwm_tracking(pos, sym=sym)
+                            self._flush_pending_partial_pnl(sym)
                         closed_positions += 1
                         logger.warning("Panic closed dust position %s: qty=%s below exchange minimums", sym, sell_qty)
                         continue
@@ -5244,9 +6076,11 @@ class OrderLifecycleManager:
 
                     entry_fee_usdt = Decimal(str(pos.get("entry_fee_usdt", "0") or "0"))
                     exit_fills = order.get("fills") or []
-                    if executed_qty < sell_qty:
+                    if executed_qty < sell_qty or (locked_base > _ZERO and executed_qty < pos_qty):
                         try:
-                            remaining = self.filters.round_qty(sym, max(_ZERO, pos_qty - executed_qty))
+                            remaining = self._round_qty(
+                                sym, max(_ZERO, pos_qty - executed_qty), order_type="MARKET"
+                            )
                         except KeyError:
                             remaining = max(_ZERO, pos_qty - executed_qty)
                         try:
@@ -5669,7 +6503,54 @@ class OrderLifecycleManager:
                                 entry_price,
                             )
                             continue
-                        take_profit, stop_loss = self.risk_manager.compute_protection_levels(entry_price)
+                        entry_fee_usdt = _ZERO
+                        raw_fee_usdt = matched_buy.get("fee_usdt")
+                        if raw_fee_usdt is not None:
+                            entry_fee_usdt = max(_ZERO, _to_decimal(raw_fee_usdt))
+                        if entry_fee_usdt <= _ZERO:
+                            _b_asset, q_asset = self._get_symbol_assets(symbol)
+                            raw_comm = _to_decimal(matched_buy.get("commission"))
+                            comm_asset = str(
+                                matched_buy.get("commissionAsset")
+                                or matched_buy.get("commission_asset")
+                                or matched_buy.get("fee_asset")
+                                or ""
+                            ).strip().upper()
+                            if raw_comm > _ZERO:
+                                if not comm_asset or comm_asset == q_asset:
+                                    entry_fee_usdt = raw_comm
+                                else:
+                                    conv = self._commission_to_quote_usdt(
+                                        raw_comm, comm_asset, entry_price, _b_asset, q_asset, include_base=True
+                                    )
+                                    if conv > _ZERO:
+                                        entry_fee_usdt = conv
+                                    elif comm_asset == "BNB":
+                                        est_rate = _to_decimal(
+                                            getattr(self.config.risk, "estimated_fee_rate_pct", 0.1)
+                                        ) / Decimal("100")
+                                        entry_fee_usdt = (actual_balance * entry_price) * est_rate
+                            elif isinstance(matched_buy.get("fills"), list):
+                                for fill in matched_buy["fills"]:
+                                    if not isinstance(fill, dict):
+                                        continue
+                                    f_comm = _to_decimal(fill.get("commission"))
+                                    if f_comm <= _ZERO:
+                                        continue
+                                    f_asset = str(fill.get("commissionAsset", "")).strip().upper()
+                                    f_px = _to_decimal(fill.get("price"), default=entry_price)
+                                    conv = self._commission_to_quote_usdt(
+                                        f_comm, f_asset, f_px, _b_asset, q_asset, include_base=True
+                                    )
+                                    if conv > _ZERO:
+                                        entry_fee_usdt += conv
+                        atr_val = self._compute_symbol_atr(symbol)
+                        try:
+                            take_profit, stop_loss = self.risk_manager.compute_protection_levels(
+                                entry_price, atr_value=atr_val
+                            )
+                        except TypeError:
+                            take_profit, stop_loss = self.risk_manager.compute_protection_levels(entry_price)
                         try:
                             take_profit = self.filters.round_price(symbol, take_profit)
                             stop_loss = self.filters.round_price(symbol, stop_loss)
@@ -5679,6 +6560,7 @@ class OrderLifecycleManager:
                         entry_float = float(entry_price)
                         sl_float = float(stop_loss)
                         tp_float = float(take_profit)
+                        entry_fee_float = float(entry_fee_usdt)
                         opened_at_iso = datetime.now(timezone.utc).isoformat()
                         pos_id = self._create_position_record(
                             symbol=symbol,
@@ -5688,6 +6570,7 @@ class OrderLifecycleManager:
                             stop_loss_price=sl_float,
                             initial_stop_loss_price=sl_float,
                             take_profit_price=tp_float,
+                            entry_fee_usdt=entry_fee_float,
                         )
                         adopted_pos: dict[str, Any] = {
                             "id": pos_id,
@@ -5695,6 +6578,7 @@ class OrderLifecycleManager:
                             "side": "BUY",
                             "quantity": qty_float,
                             "entry_price": entry_float,
+                            "entry_fee_usdt": entry_fee_float,
                             "high_water_mark": entry_float,
                             "stop_loss_price": sl_float,
                             "initial_stop_loss_price": sl_float,
@@ -5707,24 +6591,33 @@ class OrderLifecycleManager:
                             with self._lock:
                                 self._last_hwm_persisted[int(pos_id)] = (entry_float, time.monotonic())
                         if self.config.risk.enable_exchange_stop_loss:
-                            try:
-                                oid = self._place_protective_stop(
-                                    symbol, actual_balance, stop_loss, entry_price
-                                )
-                                if oid is not None:
-                                    adopted_pos["protective_order_id"] = oid
-                                    if pos_id is not None:
-                                        self.db.update_position(
-                                            int(pos_id), protective_order_id=oid
-                                        )
-                                    with self._lock:
-                                        self.state.set_position(symbol, adopted_pos)
-                            except Exception as stop_exc:
+                            market_ref = self._get_market_ref_price(symbol, adopted_pos, fallback=entry_price)
+                            if market_ref > _ZERO and stop_loss >= market_ref:
                                 logger.warning(
-                                    "Failed to place protective stop for adopted orphan %s: %s",
+                                    "Skipping protective stop for adopted orphan %s: stop_loss=%s >= market_ref=%s (next tick will handle exit)",
                                     symbol,
-                                    stop_exc,
+                                    stop_loss,
+                                    market_ref,
                                 )
+                            else:
+                                try:
+                                    oid = self._place_protective_stop(
+                                        symbol, actual_balance, stop_loss, market_ref
+                                    )
+                                    if oid is not None:
+                                        adopted_pos["protective_order_id"] = oid
+                                        if pos_id is not None:
+                                            self.db.update_position(
+                                                int(pos_id), protective_order_id=oid
+                                            )
+                                        with self._lock:
+                                            self.state.set_position(symbol, adopted_pos)
+                                except Exception as stop_exc:
+                                    logger.warning(
+                                        "Failed to place protective stop for adopted orphan %s: %s",
+                                        symbol,
+                                        stop_exc,
+                                    )
                         adopted_orphans += 1
                         logger.info(
                             "Adopted orphan position %s (qty=%s, entry=%s) from bot order %s",
@@ -5775,7 +6668,7 @@ class OrderLifecycleManager:
             mid = _to_decimal(depth.get("mid_price")) if depth else _ZERO
             mid_dec = mid if mid > _ZERO else entry_dec
             try:
-                sell_qty = self.filters.round_qty(sym, raw_qty)
+                sell_qty = self._round_qty(sym, raw_qty, order_type="MARKET")
                 valid_exit, _reason = self.filters.is_valid_order(
                     sym, mid_dec, sell_qty, order_type="MARKET"
                 )
@@ -5786,7 +6679,7 @@ class OrderLifecycleManager:
             self._in_flight_symbols.add(sym)
         try:
             if is_dust:
-                self._close_dust_position(
+                settled_dust = self._close_dust_position(
                     sym,
                     pos,
                     int(position_id),
@@ -5795,6 +6688,15 @@ class OrderLifecycleManager:
                     mid_dec,
                     context_reason="manual",
                 )
+                if settled_dust is not None:
+                    return {
+                        "position_id": int(position_id),
+                        "symbol": sym,
+                        "status": "PARTIAL" if settled_dust.get("partial") else "CLOSED",
+                        "partial": bool(settled_dust.get("partial", False)),
+                        "realized_pnl": settled_dust["realized_pnl"],
+                        "order": settled_dust.get("order"),
+                    }
                 return {
                     "position_id": int(position_id),
                     "symbol": sym,
@@ -5860,13 +6762,26 @@ class OrderLifecycleManager:
                     except KeyError:
                         pass
             depth = self.state.get_depth(sym)
-            price = float(depth["mid_price"]) if depth and depth.get("mid_price", 0) > 0 else float(pos["entry_price"])
+            mid_px = (
+                float(depth["mid_price"])
+                if depth and float(depth.get("mid_price", 0) or 0) > 0
+                else 0.0
+            )
+            best_bid = (
+                float(depth["best_bid"])
+                if depth and float(depth.get("best_bid", 0) or 0) > 0
+                else 0.0
+            )
+            tp_ref = mid_px if mid_px > 0 else float(pos["entry_price"])
+            sl_ref = best_bid if best_bid > 0 else tp_ref
             prev_sl = float(pos["stop_loss_price"])
             prev_tp = float(pos["take_profit_price"])
             sl = updates.get("stop_loss_price", prev_sl)
             tp = updates.get("take_profit_price", prev_tp)
-            if not (sl < price < tp):
-                raise ValueError(f"Require stop_loss ({sl}) < price ({price}) < take_profit ({tp})")
+            if not (sl < sl_ref and tp_ref < tp):
+                raise ValueError(
+                    f"Require stop_loss ({sl}) < market_ref ({sl_ref}) and price ({tp_ref}) < take_profit ({tp})"
+                )
             self.db.update_position(int(position_id), **updates)
             state_pos = self.state.get_position(sym)
             if state_pos is not None and int(state_pos.get("id", -1)) == int(position_id):
@@ -5883,6 +6798,25 @@ class OrderLifecycleManager:
                 amend_outcome = self._amend_protective_stop(
                     sym, updates["stop_loss_price"], old_sl=prev_sl, already_in_flight=True
                 )
+                if amend_outcome == "filled":
+                    raise LookupError("Position already closed while updating stop-loss")
+                if amend_outcome == "unprotected":
+                    logger.critical(
+                        "CRITICAL: update_position_stops for %s (id=%s) left position UNPROTECTED (sl=%s prev_sl=%s)",
+                        sym,
+                        position_id,
+                        updates["stop_loss_price"],
+                        prev_sl,
+                    )
+                    self._notify(
+                        f"protective_stop_missing:{sym}",
+                        f"Unprotected position {sym}",
+                        f"Manual SL update to {updates['stop_loss_price']} could not re-arm exchange protective stop",
+                        level="CRITICAL",
+                    )
+                    raise RuntimeError(
+                        "Exchange protective stop could not be re-armed; position is unprotected"
+                    )
                 if amend_outcome in ("unchanged", "restored") and pos.get("protective_order_id") is not None:
                     # Rollback local SL change since existing/restored exchange protective order stays at prev_sl
                     with self._lock:

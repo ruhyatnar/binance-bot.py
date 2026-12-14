@@ -32,7 +32,7 @@ def _build_limit_setup(tmp_path: Path, **risk_overrides):
     risk_kwargs = {
         "order_quote_usdt": 100.0,
         "max_open_positions": 1,
-        "take_profit_pct": 3.0,
+        "take_profit_pct": 5.0,
         "stop_loss_pct": 1.5,
         "trailing_stop_pct": 1.0,
         "paper_trading": False,
@@ -377,3 +377,147 @@ def test_config_runtime_patch_validates_limit_fields(tmp_path: Path) -> None:
         validate_and_apply_runtime_patch(cfg, {"risk": {"entry_order_type": "STOP"}})
     with pytest.raises(ValueError, match="limit_order_timeout_action"):
         validate_and_apply_runtime_patch(cfg, {"risk": {"limit_order_timeout_action": "retry"}})
+
+
+def test_smart_cancel_triggers_early_before_timeout_and_blocks_market_fallback(tmp_path: Path) -> None:
+    # Case 1: Early smart-cancel fires BEFORE limit_order_timeout_seconds elapses, even when max_reprices == 0
+    executor, state, ws, _rest, _db, _cfg = _build_limit_setup(
+        tmp_path / "early",
+        paper_trading=True,
+        armed_for_live_orders=False,
+        limit_order_timeout_seconds=60,
+        limit_order_max_reprices=0,
+        limit_order_max_chase_pct=10.0,
+        limit_order_timeout_action="market_fallback",
+        pending_smart_cancel_enabled=True,
+        pending_max_runaway_atr=1.5,
+        pending_max_bars_ttl=50,
+    )
+    ws.limit_buy.return_value = {
+        "orderId": 9301,
+        "status": "NEW",
+        "type": "LIMIT",
+        "origQty": "1.0",
+        "executedQty": "0",
+        "cummulativeQuoteQty": "0",
+    }
+    executor.open_position("BTCUSDT", 100.0)
+    placed_at = executor._pending_entries["BTCUSDT"]["placed_at"]
+
+    # 20 candles with ATR=2.0 -> runaway threshold = 100 + 1.5*2 = 103.0
+    state.set_candles(
+        "BTCUSDT",
+        [
+            {"open_time": int((placed_at - 3000 + i * 60) * 1000), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0}
+            for i in range(20)
+        ],
+    )
+    state.update_depth("BTCUSDT", [["104.0", "5.0"]], [["104.2", "5.0"]])
+    ws.cancel_order.return_value = {"orderId": 9301, "status": "CANCELED", "executedQty": "0"}
+
+    # Only 2s elapsed (< 60s timeout), yet smart-cancel MUST fire immediately without market_fallback!
+    res = executor.check_pending_orders(now=placed_at + 2.0)
+    assert res["canceled"] == 1
+    ws.cancel_order.assert_called_once_with("BTCUSDT", 9301)
+    ws.market_buy.assert_not_called()
+    assert executor.has_pending_entries() is False
+
+    # Case 2: On final timeout with max_reprices == 0 and timeout_action == "market_fallback",
+    # signal reversal (last closed bar bearish >= 0.3% below EMA9) MUST block market_fallback!
+    executor2, state2, ws2, _rest2, _db2, _cfg2 = _build_limit_setup(
+        tmp_path / "rev",
+        paper_trading=True,
+        armed_for_live_orders=False,
+        limit_order_timeout_seconds=10,
+        limit_order_max_reprices=0,
+        limit_order_max_chase_pct=5.0,
+        limit_order_timeout_action="market_fallback",
+        pending_smart_cancel_enabled=True,
+        pending_max_runaway_atr=0.0,
+        pending_max_bars_ttl=50,
+    )
+    ws2.limit_buy.return_value = {
+        "orderId": 9302,
+        "status": "NEW",
+        "type": "LIMIT",
+        "origQty": "1.0",
+        "executedQty": "0",
+        "cummulativeQuoteQty": "0",
+    }
+    executor2.open_position("BTCUSDT", 100.0)
+    placed_at2 = executor2._pending_entries["BTCUSDT"]["placed_at"]
+
+    # 12 closed bars around 100 followed by sharp reversal bar (open 100 -> close 98.5 < EMA9, -1.5% >= 0.3%) + live bar
+    rev_candles = [
+        {"open_time": int((placed_at2 - 2000 + i * 60) * 1000), "open": 100.0, "high": 100.5, "low": 99.5, "close": 100.0}
+        for i in range(11)
+    ]
+    rev_candles.append(
+        {"open_time": int((placed_at2 - 2000 + 11 * 60) * 1000), "open": 100.0, "high": 100.1, "low": 98.4, "close": 98.5}
+    )
+    rev_candles.append(
+        {"open_time": int((placed_at2 - 2000 + 12 * 60) * 1000), "open": 98.5, "high": 98.6, "low": 98.4, "close": 98.5}
+    )
+    state2.set_candles("BTCUSDT", rev_candles)
+    state2.update_depth("BTCUSDT", [["98.5", "5.0"]], [["98.6", "5.0"]])
+    ws2.cancel_order.return_value = {"orderId": 9302, "status": "CANCELED", "executedQty": "0"}
+
+    res2 = executor2.check_pending_orders(now=placed_at2 + 12.0)
+    assert res2["canceled"] == 1
+    ws2.cancel_order.assert_called_once_with("BTCUSDT", 9302)
+    ws2.market_buy.assert_not_called()
+
+
+def test_settle_terminated_pending_rounds_rem_quote_to_quote_precision(tmp_path: Path) -> None:
+    executor, _state, ws, _rest, _db, _cfg = _build_limit_setup(
+        tmp_path / "prec",
+        paper_trading=True,
+        armed_for_live_orders=False,
+        limit_order_timeout_seconds=10,
+        limit_order_max_reprices=0,
+        limit_order_max_chase_pct=5.0,
+        limit_order_timeout_action="market_fallback",
+    )
+    # Set quote_precision=2 on BTCUSDT filter (matching real Binance USDT pairs preventing -1111)
+    old_flt = executor.filters.get_filters("BTCUSDT")
+    assert old_flt is not None
+    executor.filters._filters["BTCUSDT"] = SymbolFilters(
+        symbol=old_flt.symbol,
+        base_asset=old_flt.base_asset,
+        quote_asset=old_flt.quote_asset,
+        tick_size=old_flt.tick_size,
+        step_size=old_flt.step_size,
+        min_qty=old_flt.min_qty,
+        min_notional=old_flt.min_notional,
+        quote_precision=2,
+    )
+    ws.limit_buy.return_value = {
+        "orderId": 9401,
+        "status": "NEW",
+        "type": "LIMIT",
+        "origQty": "1.0",
+        "executedQty": "0",
+        "cummulativeQuoteQty": "0",
+    }
+    executor.open_position("BTCUSDT", 100.0)
+    placed_at = executor._pending_entries["BTCUSDT"]["placed_at"]
+    # Partial fill leaves unrounded remainder: 100 - 30.123456 = 69.876544 -> must round DOWN to "69.87"
+    ws.cancel_order.return_value = {
+        "orderId": 9401,
+        "status": "CANCELED",
+        "executedQty": "0.3",
+        "cummulativeQuoteQty": "30.123456",
+    }
+    ws.market_buy.return_value = {
+        "orderId": 9402,
+        "status": "FILLED",
+        "type": "MARKET",
+        "origQty": "0.69",
+        "executedQty": "0.69",
+        "cummulativeQuoteQty": "69.87",
+        "fills": [],
+    }
+
+    res = executor.check_pending_orders(now=placed_at + 12.0)
+    assert res["promoted"] == 1
+    ws.market_buy.assert_called_once_with("BTCUSDT", "69.87")

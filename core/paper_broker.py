@@ -68,6 +68,7 @@ class PaperExecutionBroker:
         taker_fee_pct: Decimal | float | None = None,
         latency_ms: int | None = None,
         on_execution_report: Optional[Callable[[dict[str, Any]], None]] = None,
+        buy_fee_in_base: bool = True,
     ) -> None:
         self.depth_engine = depth_engine
         self.filters = filters
@@ -75,6 +76,7 @@ class PaperExecutionBroker:
         self.state = state
         self.config = config
         self.testnet = bool(testnet)
+        self.buy_fee_in_base = bool(buy_fee_in_base)
 
         raw_init = (
             initial_usdt
@@ -229,9 +231,12 @@ class PaperExecutionBroker:
             return sym[:-4], "USDT"
         return sym, "USDT"
 
-    def _round_qty(self, symbol: str, qty: Decimal) -> Decimal:
+    def _round_qty(self, symbol: str, qty: Decimal, order_type: str = "LIMIT") -> Decimal:
         if self.filters is not None and self.filters.get_filters(symbol) is not None:
-            return self.filters.round_qty(symbol, qty)
+            try:
+                return self.filters.round_qty(symbol, qty, order_type=order_type)
+            except TypeError:
+                return self.filters.round_qty(symbol, qty)
         return qty.quantize(Decimal("0.00000001"), rounding=ROUND_DOWN)
 
     def _round_price(self, symbol: str, price: Decimal) -> Decimal:
@@ -320,7 +325,7 @@ class PaperExecutionBroker:
             total_quote += take_quote
             rem_quote -= take_quote
             legs.append((px, take_qty))
-        rounded_qty = self._round_qty(sym, total_qty)
+        rounded_qty = self._round_qty(sym, total_qty, order_type="MARKET")
         if rounded_qty <= _ZERO:
             return _ZERO, _ZERO, []
         if total_qty > _ZERO and rounded_qty < total_qty:
@@ -366,7 +371,12 @@ class PaperExecutionBroker:
         return rounded_qty, total_quote, legs
 
     def _walk_bids_for_qty(
-        self, sym: str, bids: tuple[Any, ...] | list[Any], target_qty: Decimal, min_price: Optional[Decimal] = None
+        self,
+        sym: str,
+        bids: tuple[Any, ...] | list[Any],
+        target_qty: Decimal,
+        min_price: Optional[Decimal] = None,
+        order_type: str = "LIMIT",
     ) -> tuple[Decimal, Decimal, list[tuple[Decimal, Decimal]]]:
         rem_qty = target_qty
         total_qty = _ZERO
@@ -386,7 +396,7 @@ class PaperExecutionBroker:
             total_quote += take_qty * px
             rem_qty -= take_qty
             legs.append((px, take_qty))
-        rounded_qty = self._round_qty(sym, total_qty)
+        rounded_qty = self._round_qty(sym, total_qty, order_type=order_type)
         if rounded_qty <= _ZERO:
             return _ZERO, _ZERO, []
         if total_qty > _ZERO and rounded_qty < total_qty:
@@ -421,27 +431,35 @@ class PaperExecutionBroker:
             if filled_qty <= _ZERO or spent_quote <= _ZERO:
                 raise PaperBrokerError(-2010, f"Insufficient ask depth for {sym}")
 
-            fee_usdt = spent_quote * self.taker_fee_rate
             quote_slot = self._ensure_asset_locked(quote_asset)
-            if quote_slot["free"] < (spent_quote + fee_usdt):
-                raise PaperBrokerError(-2010, f"Account has insufficient virtual {quote_asset} balance")
-
-            quote_slot["free"] -= spent_quote + fee_usdt
             base_slot = self._ensure_asset_locked(base_asset)
-            base_slot["free"] += filled_qty
+            if self.buy_fee_in_base:
+                total_comm = filled_qty * self.taker_fee_rate
+                comm_asset = base_asset
+                if quote_slot["free"] < spent_quote:
+                    raise PaperBrokerError(-2010, f"Account has insufficient virtual {quote_asset} balance")
+                quote_slot["free"] -= spent_quote
+                base_slot["free"] += max(_ZERO, filled_qty - total_comm)
+            else:
+                total_comm = spent_quote * self.taker_fee_rate
+                comm_asset = quote_asset
+                if quote_slot["free"] < (spent_quote + total_comm):
+                    raise PaperBrokerError(-2010, f"Account has insufficient virtual {quote_asset} balance")
+                quote_slot["free"] -= spent_quote + total_comm
+                base_slot["free"] += filled_qty
 
             oid, cid = self._gen_ids_locked("mb", new_client_order_id)
             fills: list[dict[str, Any]] = []
             for idx, (px, lq) in enumerate(legs):
-                leg_fee = fee_usdt * (lq / filled_qty) if idx < len(legs) - 1 else (
-                    fee_usdt - sum((_to_dec(f["commission"]) for f in fills), _ZERO)
+                leg_fee = total_comm * (lq / filled_qty) if idx < len(legs) - 1 else (
+                    total_comm - sum((_to_dec(f["commission"]) for f in fills), _ZERO)
                 )
                 fills.append(
                     {
                         "price": _fmt_dec(px),
                         "qty": _fmt_dec(lq),
                         "commission": _fmt_dec(max(_ZERO, leg_fee)),
-                        "commissionAsset": quote_asset,
+                        "commissionAsset": comm_asset,
                         "tradeId": self._next_tid_locked(),
                         "isMaker": False,
                         "time": now_ms,
@@ -482,7 +500,7 @@ class PaperExecutionBroker:
         t0 = time.perf_counter()
         self._simulate_latency()
         sym = symbol.strip().upper()
-        req_qty = self._round_qty(sym, _to_dec(quantity))
+        req_qty = self._round_qty(sym, _to_dec(quantity), order_type="MARKET")
         if req_qty <= _ZERO:
             raise PaperBrokerError(-1013, f"Invalid market sell quantity {quantity!r}")
 
@@ -498,7 +516,9 @@ class PaperExecutionBroker:
             if base_slot["free"] < req_qty:
                 raise PaperBrokerError(-2010, f"Account has insufficient virtual {base_asset} balance")
 
-            filled_qty, received_quote, legs = self._walk_bids_for_qty(sym, bids, req_qty)
+            filled_qty, received_quote, legs = self._walk_bids_for_qty(
+                sym, bids, req_qty, order_type="MARKET"
+            )
             if filled_qty <= _ZERO or received_quote <= _ZERO:
                 raise PaperBrokerError(-2010, f"Insufficient bid depth for {sym}")
 
@@ -550,22 +570,78 @@ class PaperExecutionBroker:
         self._record_latency((time.perf_counter() - t0) * 1000.0)
         return public_order
 
-    def _compute_queue_ahead(self, bids: tuple[Any, ...] | list[Any], limit_price: Decimal, default_qty: Decimal) -> tuple[Decimal, Decimal]:
-        """Return (queue_ahead_qty, last_bid_level_qty) at or matching limit_price."""
+    def _level_volume_at(
+        self,
+        levels: tuple[Any, ...] | list[Any],
+        limit_price: Decimal,
+    ) -> tuple[Decimal, bool]:
+        """Return (volume_at_exact_price, level_present_in_book)."""
         exact_vol = _ZERO
-        for lvl in bids:
+        found = False
+        for lvl in levels:
+            if len(lvl) < 2:
+                continue
+            px = _to_dec(lvl[0])
+            if px == limit_price:
+                exact_vol += _to_dec(lvl[1])
+                found = True
+        return exact_vol, found
+
+    def _compute_queue_ahead(
+        self,
+        levels: tuple[Any, ...] | list[Any],
+        limit_price: Decimal,
+        default_qty: Decimal,
+        *,
+        side: str = "BUY",
+    ) -> tuple[Decimal, Decimal]:
+        """Return (queue_ahead_qty, exact_level_vol) at limit_price."""
+        ahead_vol = _ZERO
+        exact_vol = _ZERO
+        is_sell = str(side).strip().upper() == "SELL"
+        for lvl in levels:
             if len(lvl) < 2:
                 continue
             px = _to_dec(lvl[0])
             qty = _to_dec(lvl[1])
             if px == limit_price:
                 exact_vol += qty
-            elif px > limit_price:
-                # Top bids better than our limit order must clear too
-                exact_vol += qty
-        if exact_vol > _ZERO:
-            return exact_vol, exact_vol
+                ahead_vol += qty
+            elif (px < limit_price) if is_sell else (px > limit_price):
+                # Better-priced levels ahead in the book must clear too
+                ahead_vol += qty
+        if ahead_vol > _ZERO:
+            return ahead_vol, exact_vol
         return default_qty, _ZERO
+
+    def _get_live_price_locked(self, sym: str) -> Decimal:
+        """Return live market reference price (best_bid, fallback mid/last/best_ask) for validation."""
+        bids: Any = ()
+        asks: Any = ()
+        if self.depth_engine is not None and callable(getattr(self.depth_engine, "get_orderbook", None)):
+            try:
+                bids, asks = self.depth_engine.get_orderbook(sym)
+            except Exception:
+                bids, asks = (), ()
+        if bids and len(bids[0]) >= 2:
+            best_bid = _to_dec(bids[0][0])
+            if best_bid > _ZERO:
+                return best_bid
+        if self.state is not None:
+            for attr in ("get_mid_price", "get_last_price", "get_price"):
+                fn = getattr(self.state, attr, None)
+                if callable(fn):
+                    try:
+                        px = _to_dec(fn(sym))
+                        if px > _ZERO:
+                            return px
+                    except Exception:
+                        pass
+        if asks and len(asks[0]) >= 2:
+            best_ask = _to_dec(asks[0][0])
+            if best_ask > _ZERO:
+                return best_ask
+        return _ZERO
 
     def _place_limit_buy_locked(
         self,
@@ -610,27 +686,38 @@ class PaperExecutionBroker:
         quote_slot = self._ensure_asset_locked(quote_asset)
         base_slot = self._ensure_asset_locked(base_asset)
 
-        max_reserve = (qty * price) * (_ONE + max(self.maker_fee_rate, self.taker_fee_rate))
+        max_reserve = (
+            qty * price
+            if self.buy_fee_in_base
+            else (qty * price) * (_ONE + max(self.maker_fee_rate, self.taker_fee_rate))
+        )
         if quote_slot["free"] < max_reserve:
             raise PaperBrokerError(-2010, f"Account has insufficient virtual {quote_asset} balance")
 
         if (not post_only) and best_ask is not None and best_ask > _ZERO and price >= best_ask:
             filled_qty, spent_quote, legs = self._walk_asks_for_qty(sym, asks, qty, max_price=price)
             if filled_qty > _ZERO:
-                fee_usdt = spent_quote * self.taker_fee_rate
-                quote_slot["free"] -= spent_quote + fee_usdt
-                base_slot["free"] += filled_qty
+                if self.buy_fee_in_base:
+                    total_comm = filled_qty * self.taker_fee_rate
+                    comm_asset = base_asset
+                    quote_slot["free"] -= spent_quote
+                    base_slot["free"] += max(_ZERO, filled_qty - total_comm)
+                else:
+                    total_comm = spent_quote * self.taker_fee_rate
+                    comm_asset = quote_asset
+                    quote_slot["free"] -= spent_quote + total_comm
+                    base_slot["free"] += filled_qty
                 self._orders_filled += 1
                 for idx, (px, lq) in enumerate(legs):
-                    leg_fee = fee_usdt * (lq / filled_qty) if idx < len(legs) - 1 else (
-                        fee_usdt - sum((_to_dec(f["commission"]) for f in fills), _ZERO)
+                    leg_fee = total_comm * (lq / filled_qty) if idx < len(legs) - 1 else (
+                        total_comm - sum((_to_dec(f["commission"]) for f in fills), _ZERO)
                     )
                     fills.append(
                         {
                             "price": _fmt_dec(px),
                             "qty": _fmt_dec(lq),
                             "commission": _fmt_dec(max(_ZERO, leg_fee)),
-                            "commissionAsset": quote_asset,
+                            "commissionAsset": comm_asset,
                             "tradeId": self._next_tid_locked(),
                             "isMaker": False,
                             "time": now_ms,
@@ -659,13 +746,18 @@ class PaperExecutionBroker:
             self._persist_wallet_locked()
             return self._to_public_order_dict(order_rec)
 
-        lock_amount = (rem_qty * price) * (_ONE + self.maker_fee_rate)
+        lock_amount = (
+            rem_qty * price
+            if self.buy_fee_in_base
+            else (rem_qty * price) * (_ONE + self.maker_fee_rate)
+        )
         if quote_slot["free"] < lock_amount:
             raise PaperBrokerError(-2010, f"Account has insufficient virtual {quote_asset} balance")
         quote_slot["free"] -= lock_amount
         quote_slot["locked"] += lock_amount
 
-        q_ahead, lvl_vol = self._compute_queue_ahead(bids, price, rem_qty)
+        q_ahead, exact_vol = self._compute_queue_ahead(bids, price, rem_qty, side="BUY")
+        _, level_present = self._level_volume_at(bids, price)
         status = "PARTIALLY_FILLED" if filled_qty > _ZERO else "NEW"
         order_rec = {
             "orderId": oid,
@@ -684,7 +776,7 @@ class PaperExecutionBroker:
             "fills": fills,
             "locked_quote_remaining": lock_amount,
             "queue_ahead_qty": q_ahead,
-            "last_level_vol": lvl_vol,
+            "last_level_vol": exact_vol if level_present else None,
         }
         self._open_orders[oid] = order_rec
         self._save_order_record_locked(order_rec)
@@ -733,6 +825,9 @@ class PaperExecutionBroker:
         *,
         new_client_order_id: Optional[str],
     ) -> dict[str, Any]:
+        live_price = self._get_live_price_locked(sym)
+        if live_price > _ZERO and stop_price >= live_price:
+            raise PaperBrokerError(-2010, "Stop price would trigger immediately.")
         base_asset, _quote_asset = self._asset_pair(sym)
         now_ms = int(time.time() * 1000)
         base_slot = self._ensure_asset_locked(base_asset)
@@ -849,50 +944,80 @@ class PaperExecutionBroker:
         bids, asks = self.depth_engine.get_orderbook(sym)
         base_asset, quote_asset = self._asset_pair(sym)
 
-        with self._lock:
-            old_rec = self._open_orders.get(int(cancel_order_id))
-            if old_rec is None or old_rec["symbol"] != sym:
-                if cancel_replace_mode.upper() == "STOP_ON_FAILURE":
+        cancel_succeeded = False
+        cancel_resp: dict[str, Any] = {}
+        new_resp: dict[str, Any] = {}
+        sync_assets: set[str] = set()
+        try:
+            with self._lock:
+                old_rec = self._open_orders.get(int(cancel_order_id))
+                if old_rec is None or old_rec["symbol"] != sym:
                     hist = self._order_history.get(int(cancel_order_id))
-                    return {
-                        "cancelResult": "FAILURE",
-                        "newOrderResult": "NOT_ATTEMPTED",
-                        "cancelResponse": self._to_public_order_dict(hist) if hist else {},
-                        "newOrderResponse": {},
-                    }
-                cancel_resp = {}
-            else:
-                cancel_resp = self._cancel_order_locked(sym, int(cancel_order_id))
-
-            try:
-                if norm_side == "BUY" and norm_type in ("LIMIT", "LIMIT_MAKER"):
-                    new_resp = self._place_limit_buy_locked(
-                        sym,
-                        qty_dec,
-                        px_dec,
-                        post_only=(norm_type == "LIMIT_MAKER"),
-                        new_client_order_id=new_client_order_id,
-                        bids=bids or (),
-                        asks=asks or (),
+                    hist_resp = (
+                        self._to_public_order_dict(hist)
+                        if (hist is not None and hist["symbol"] == sym)
+                        else {}
                     )
-                elif norm_side == "SELL" and norm_type == "STOP_LOSS_LIMIT":
-                    new_resp = self._place_stop_loss_limit_sell_locked(
-                        sym, qty_dec, stop_dec, px_dec, new_client_order_id=new_client_order_id
-                    )
+                    if cancel_replace_mode.upper() == "STOP_ON_FAILURE":
+                        return {
+                            "cancelResult": "FAILURE",
+                            "newOrderResult": "NOT_ATTEMPTED",
+                            "cancelResponse": hist_resp,
+                            "newOrderResponse": {},
+                        }
+                    cancel_resp = hist_resp
                 else:
-                    raise PaperBrokerError(-1102, f"Unsupported cancel_replace {norm_side}/{norm_type}")
-            except PaperBrokerError as exc:
-                self._sync_balances_to_state({base_asset, quote_asset})
-                raise PaperBrokerError(
-                    -2021 if exc.code != -2010 else -2010,
-                    str(exc),
-                    data={"cancelResult": "SUCCESS", "cancelResponse": cancel_resp},
-                ) from exc
+                    cancel_resp = self._cancel_order_locked(sym, int(cancel_order_id))
+                    cancel_succeeded = True
+                    sync_assets.update({base_asset, quote_asset})
 
-        self._sync_balances_to_state({base_asset, quote_asset})
+                try:
+                    if norm_side == "BUY" and norm_type in ("LIMIT", "LIMIT_MAKER"):
+                        new_resp = self._place_limit_buy_locked(
+                            sym,
+                            qty_dec,
+                            px_dec,
+                            post_only=(norm_type == "LIMIT_MAKER"),
+                            new_client_order_id=new_client_order_id,
+                            bids=bids or (),
+                            asks=asks or (),
+                        )
+                    elif norm_side == "SELL" and norm_type == "STOP_LOSS_LIMIT":
+                        new_resp = self._place_stop_loss_limit_sell_locked(
+                            sym, qty_dec, stop_dec, px_dec, new_client_order_id=new_client_order_id
+                        )
+                    else:
+                        raise PaperBrokerError(-1102, f"Unsupported cancel_replace {norm_side}/{norm_type}")
+                    sync_assets.update({base_asset, quote_asset})
+                except PaperBrokerError as exc:
+                    if cancel_succeeded:
+                        raise PaperBrokerError(
+                            -2021,
+                            "Order cancel-replace partially failed.",
+                            data={
+                                "cancelResult": "SUCCESS",
+                                "newOrderResult": "FAILURE",
+                                "cancelResponse": cancel_resp,
+                                "newOrderResponse": {"code": exc.code, "msg": str(exc)},
+                            },
+                        ) from exc
+                    raise PaperBrokerError(
+                        exc.code,
+                        str(exc),
+                        data={
+                            "cancelResult": "FAILURE",
+                            "newOrderResult": "FAILURE",
+                            "cancelResponse": cancel_resp,
+                            "newOrderResponse": {"code": exc.code, "msg": str(exc)},
+                        },
+                    ) from exc
+        finally:
+            if sync_assets:
+                self._sync_balances_to_state(sync_assets)
+
         self._record_latency((time.perf_counter() - t0) * 1000.0)
         return {
-            "cancelResult": "SUCCESS",
+            "cancelResult": "SUCCESS" if cancel_succeeded else "FAILURE",
             "newOrderResult": "SUCCESS",
             "cancelResponse": cancel_resp,
             "newOrderResponse": new_resp,
@@ -972,11 +1097,24 @@ class PaperExecutionBroker:
                     if best_ask < lim_px:
                         # Trade strictly through limit price -> fill full remaining qty at limit price
                         fill_qty = rem_qty
+                    elif best_ask > lim_px and best_bid > lim_px:
+                        # Resting bid is buried below a higher best_bid (or scrolled off top-10 bids):
+                        # never decrement queue_ahead or treat off-book absence as consumption.
+                        cur_vol, level_present = self._level_volume_at(bids, lim_px)
+                        rec["last_level_vol"] = cur_vol if level_present else None
+                        continue
                     else:
-                        _, cur_vol = self._compute_queue_ahead(bids, lim_px, _ZERO)
-                        prev_vol = _to_dec(rec.get("last_level_vol"), cur_vol)
-                        consumed = max(_ZERO, prev_vol - cur_vol)
-                        rec["last_level_vol"] = cur_vol
+                        # Either best_ask == lim_px (touching our bid) OR best_bid <= lim_px (top-of-book bid hit)
+                        cur_vol, level_present = self._level_volume_at(bids, lim_px)
+                        prev_raw = rec.get("last_level_vol")
+                        if prev_raw is None:
+                            consumed = _ZERO
+                        else:
+                            prev_vol = _to_dec(prev_raw, cur_vol)
+                            consumed = max(_ZERO, prev_vol - cur_vol)
+                        rec["last_level_vol"] = (
+                            cur_vol if level_present else (_ZERO if best_bid < lim_px else None)
+                        )
                         if best_ask == lim_px and consumed == _ZERO:
                             # Touching our bid level depletes queue using available top ask pressure
                             ask_top_qty = _to_dec(asks[0][1])
@@ -994,8 +1132,16 @@ class PaperExecutionBroker:
                         continue
 
                     fill_quote = fill_qty * lim_px
-                    fee_usdt = fill_quote * self.maker_fee_rate
-                    needed = fill_quote + fee_usdt
+                    if self.buy_fee_in_base:
+                        comm_val = fill_qty * self.maker_fee_rate
+                        comm_asset = base_asset
+                        needed = fill_quote
+                        base_credit = max(_ZERO, fill_qty - comm_val)
+                    else:
+                        comm_val = fill_quote * self.maker_fee_rate
+                        comm_asset = quote_asset
+                        needed = fill_quote + comm_val
+                        base_credit = fill_qty
                     locked_rem = _to_dec(rec.get("locked_quote_remaining"), _ZERO)
                     quote_slot = self._ensure_asset_locked(quote_asset)
                     base_slot = self._ensure_asset_locked(base_asset)
@@ -1006,7 +1152,98 @@ class PaperExecutionBroker:
                     shortfall = needed - spend_from_locked
                     if shortfall > _ZERO and quote_slot["free"] >= shortfall:
                         quote_slot["free"] -= shortfall
-                    base_slot["free"] += fill_qty
+                    base_slot["free"] += base_credit
+
+                    rec["executedQty"] += fill_qty
+                    rec["cummulativeQuoteQty"] += fill_quote
+                    rec["updateTime"] = now_ms
+                    tid = self._next_tid_locked()
+                    rec.setdefault("fills", []).append(
+                        {
+                            "price": _fmt_dec(lim_px),
+                            "qty": _fmt_dec(fill_qty),
+                            "commission": _fmt_dec(comm_val),
+                            "commissionAsset": comm_asset,
+                            "tradeId": tid,
+                            "isMaker": True,
+                            "time": now_ms,
+                        }
+                    )
+                    if (rec["origQty"] - rec["executedQty"]) <= _ZERO:
+                        rec["status"] = "FILLED"
+                        rem_locked = _to_dec(rec.pop("locked_quote_remaining", _ZERO))
+                        refund = min(rem_locked, quote_slot["locked"])
+                        quote_slot["locked"] -= refund
+                        quote_slot["free"] += refund
+                        self._open_orders.pop(oid, None)
+                        self._orders_filled += 1
+                    else:
+                        rec["status"] = "PARTIALLY_FILLED"
+
+                    self._save_order_record_locked(rec)
+                    self._persist_wallet_locked()
+                    changed_assets.update({base_asset, quote_asset})
+                    reports.append(
+                        self._build_exec_report(
+                            rec,
+                            exec_type="TRADE",
+                            last_qty=fill_qty,
+                            last_price=lim_px,
+                            commission=comm_val,
+                            commission_asset=comm_asset,
+                            trade_id=tid,
+                            ts_ms=now_ms,
+                            is_maker=True,
+                        )
+                    )
+
+                elif rec["side"] == "SELL" and rec["type"] in ("LIMIT", "LIMIT_MAKER"):
+                    lim_px = rec["price"]
+                    rem_qty = rec["origQty"] - rec["executedQty"]
+                    if rem_qty <= _ZERO:
+                        self._open_orders.pop(oid, None)
+                        continue
+
+                    fill_qty = _ZERO
+                    if best_bid > lim_px:
+                        fill_qty = rem_qty
+                    elif best_bid < lim_px and best_ask < lim_px:
+                        # Resting ask is buried above a cheaper best_ask (or scrolled off top-10 asks):
+                        # never decrement queue_ahead when price drops below lim_px.
+                        cur_vol, level_present = self._level_volume_at(asks, lim_px)
+                        rec["last_level_vol"] = cur_vol if level_present else None
+                        continue
+                    else:
+                        cur_vol, level_present = self._level_volume_at(asks, lim_px)
+                        prev_raw = rec.get("last_level_vol")
+                        if prev_raw is None:
+                            consumed = _ZERO
+                        else:
+                            prev_vol = _to_dec(prev_raw, cur_vol)
+                            consumed = max(_ZERO, prev_vol - cur_vol)
+                        rec["last_level_vol"] = (
+                            cur_vol if level_present else (_ZERO if best_ask > lim_px else None)
+                        )
+                        if best_bid == lim_px and consumed == _ZERO:
+                            consumed = _to_dec(bids[0][1])
+                        if consumed > _ZERO:
+                            q_ahead = _to_dec(rec.get("queue_ahead_qty"), _ZERO)
+                            if q_ahead >= consumed:
+                                rec["queue_ahead_qty"] = q_ahead - consumed
+                            else:
+                                overflow = consumed - q_ahead
+                                rec["queue_ahead_qty"] = _ZERO
+                                fill_qty = min(rem_qty, self._round_qty(sym, overflow))
+
+                    if fill_qty <= _ZERO:
+                        continue
+
+                    fill_quote = fill_qty * lim_px
+                    fee_usdt = fill_quote * self.maker_fee_rate
+                    base_slot = self._ensure_asset_locked(base_asset)
+                    quote_slot = self._ensure_asset_locked(quote_asset)
+                    base_slot["locked"] = max(_ZERO, base_slot["locked"] - fill_qty)
+                    quote_slot["free"] += max(_ZERO, fill_quote - fee_usdt)
 
                     rec["executedQty"] += fill_qty
                     rec["cummulativeQuoteQty"] += fill_quote
@@ -1025,10 +1262,6 @@ class PaperExecutionBroker:
                     )
                     if (rec["origQty"] - rec["executedQty"]) <= _ZERO:
                         rec["status"] = "FILLED"
-                        rem_locked = _to_dec(rec.pop("locked_quote_remaining", _ZERO))
-                        refund = min(rem_locked, quote_slot["locked"])
-                        quote_slot["locked"] -= refund
-                        quote_slot["free"] += refund
                         self._open_orders.pop(oid, None)
                         self._orders_filled += 1
                     else:
@@ -1210,7 +1443,8 @@ class PaperExecutionBroker:
             px = _to_dec(kwargs.get("price"), _ZERO)
             qty = _to_dec(kwargs.get("quantity"), _ZERO)
             if px > _ZERO and qty > _ZERO:
-                ok, reason = self.filters.is_valid_order(sym, px, qty)
+                otype = str(kwargs.get("order_type") or kwargs.get("type") or "LIMIT").upper()
+                ok, reason = self.filters.is_valid_order(sym, px, qty, order_type=otype)
                 if not ok:
                     raise PaperBrokerError(-1013, f"Filter failure: {reason}")
         return {}

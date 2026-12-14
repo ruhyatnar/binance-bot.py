@@ -470,3 +470,96 @@ def test_fixed_usdt_alias_respects_max_order_notional_and_executor_forwards_rsi_
     res = ex2.on_price_tick("BTCUSDT", 101.5)
     assert res is not None
     assert res["reason"] == "trailing_stop"
+
+
+def test_fixed_mode_free_usdt_precheck_and_insufficient_balance_backoff(tmp_path):
+    executor, state, rest, ws, _ = _make_executor(
+        tmp_path,
+        {
+            "paper_trading": True,
+            "sizing_mode": "fixed",
+            "order_quote_usdt": 50.0,
+            "enable_order_test_preflight": True,
+        },
+    )
+    # 1) Synced free USDT below order_quote_usdt blocks open BEFORE /order/test & sets backoff
+    state.update_balance("USDT", 12.0)
+    assert executor.open_position("BTCUSDT", 100.0) is None
+    rest.test_new_order.assert_not_called()
+    ws.market_buy.assert_not_called()
+    assert "USDT" in executor._insufficient_balance_until
+
+    # Even if another symbol ticks immediately during backoff, neither preflight nor order fires
+    assert executor.open_position("ETHUSDT", 100.0) is None
+    rest.test_new_order.assert_not_called()
+    ws.market_buy.assert_not_called()
+
+    # 2) Exchange -2010 insufficient balance during market_buy activates backoff preventing spam
+    executor._insufficient_balance_until.clear()
+    state.update_balance("USDT", 500.0)
+    ws.market_buy.side_effect = RuntimeError("-2010: Account has insufficient balance for requested action.")
+    try:
+        executor.open_position("BTCUSDT", 100.0)
+    except RuntimeError:
+        pass
+    assert rest.test_new_order.call_count == 1
+    assert ws.market_buy.call_count == 1
+
+    # Immediate retry must be suppressed by backoff (zero extra /order/test or market_buy calls)
+    assert executor.open_position("BTCUSDT", 100.0) is None
+    assert rest.test_new_order.call_count == 1
+    assert ws.market_buy.call_count == 1
+
+
+def test_market_sell_uses_market_lot_size_step(tmp_path):
+    from decimal import Decimal
+    from core.filters import SymbolFilterCache
+
+    executor, state, rest, ws, _ = _make_executor(
+        tmp_path,
+        {"paper_trading": True, "take_profit_pct": 2.0, "stop_loss_pct": 1.0, "trailing_stop_pct": 0.0},
+    )
+    cache = SymbolFilterCache()
+    cache.load_from_exchange_info(
+        {
+            "symbols": [
+                {
+                    "symbol": "SOLUSDT",
+                    "baseAsset": "SOL",
+                    "quoteAsset": "USDT",
+                    "filters": [
+                        {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                        {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "1000"},
+                        {"filterType": "MARKET_LOT_SIZE", "stepSize": "0.05", "minQty": "0.05", "maxQty": "500"},
+                        {"filterType": "NOTIONAL", "minNotional": "5.0"},
+                    ],
+                }
+            ]
+        }
+    )
+    executor.filters = cache
+    rest.get_account.return_value = {"balances": [{"asset": "SOL", "free": "1.234", "locked": "0.0"}]}
+    state.set_position(
+        "SOLUSDT",
+        {
+            "id": 77,
+            "symbol": "SOLUSDT",
+            "entry_price": 100.0,
+            "quantity": 1.234,
+            "high_water_mark": 100.0,
+            "stop_loss_price": 99.0,
+            "take_profit_price": 102.0,
+            "entry_fee_usdt": 0.0,
+        },
+    )
+    ws.market_sell.return_value = {
+        "orderId": 888,
+        "status": "FILLED",
+        "executedQty": "1.20",
+        "cummulativeQuoteQty": "123.60",
+        "fills": [],
+    }
+    res = executor.on_price_tick("SOLUSDT", 103.0)
+    assert res is not None
+    # Rounded down to MARKET_LOT_SIZE.stepSize (0.05) -> "1.2", NOT LOT_SIZE "1.234"
+    ws.market_sell.assert_called_once_with("SOLUSDT", "1.2")

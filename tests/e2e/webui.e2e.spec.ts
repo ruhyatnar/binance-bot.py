@@ -162,12 +162,12 @@ test.describe("WebUI E2E — full feature coverage", () => {
         Authorization: `Bearer ${ADMIN_TOKEN}`,
         "Content-Type": "application/json",
       },
-      data: { risk: { take_profit_pct: 4.5 } },
+      data: { risk: { take_profit_pct: 5.5 } },
     });
     expect(res.ok()).toBe(true);
     const body = await res.json();
     expect(body.status).toBe("updated");
-    expect(body.risk.take_profit_pct).toBe(4.5);
+    expect(body.risk.take_profit_pct).toBe(5.5);
   });
 
   test("screener refresh", async ({ page }) => {

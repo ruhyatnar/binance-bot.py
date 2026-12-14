@@ -559,7 +559,11 @@ def test_iter2_amend_restored_does_not_persist_higher_sl_and_panic_partial_sell_
             },
         )
         # -2021 cancels old stop (601), new_sl fails, fallback places old_sl (602) -> returns "restored"
-        ws.cancel_replace_order.side_effect = WsApiError(-2021, "Order cancel-replace partially failed.")
+        ws.cancel_replace_order.side_effect = WsApiError(
+            -2021,
+            "Order cancel-replace partially failed.",
+            data={"cancelResult": "SUCCESS", "newOrderResult": "FAILURE"},
+        )
         ws.stop_loss_limit_sell.return_value = {"orderId": 602, "status": "NEW"}
         outcome = ex._amend_protective_stop("BTCUSDT", 100.0, old_sl=98.0, ref_price=102.0)
         assert outcome == "restored"
@@ -603,5 +607,125 @@ def test_iter2_amend_restored_does_not_persist_higher_sl_and_panic_partial_sell_
         assert closed_rows[0]["exit_reason"] == "PANIC_CLOSE_PARTIAL"
         assert closed_rows[0]["realized_pnl"] == pytest.approx(0.8)
         assert rm._pending_partial_pnl["BTCUSDT"] == pytest.approx(0.8)
+    finally:
+        db.close()
+
+
+def test_close_dust_probes_2011_protective_fill_and_flushes_stranded_partial_pnl(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path, paper_trading=True, armed_for_live_orders=False, enable_exchange_stop_loss=True)
+    db = DatabaseManager(cfg.database.path)
+    try:
+        state = SystemState()
+        state.is_running = True
+        state.update_depth("BTCUSDT", [["98.0", "5.0"]], [["98.2", "5.0"]])
+        rm = RiskManager(cfg.risk, state, db=db)
+        rest = MagicMock()
+        ws = MagicMock()
+        ws.get_order = None
+        ex = OrderLifecycleManager(cfg, ws, rest, _make_filters(), db, rm, state)
+
+        # Case 1: -2011 on protective cancel during dust close -> probe confirms FILLED -> real PnL settled!
+        pid1 = db.create_position("BTCUSDT", 100.0, 0.5, 100.0, 98.0, 105.0)
+        db.update_position(pid1, protective_order_id=7101)
+        pos1 = {
+            "id": pid1,
+            "symbol": "BTCUSDT",
+            "entry_price": 100.0,
+            "quantity": 0.5,
+            "high_water_mark": 100.0,
+            "stop_loss_price": 98.0,
+            "take_profit_price": 105.0,
+            "protective_order_id": 7101,
+            "entry_fee_usdt": 0.0,
+            "status": "OPEN",
+        }
+        state.set_position("BTCUSDT", pos1)
+        rest.cancel_order.side_effect = RuntimeError("-2011: Unknown order sent.")
+        rest.get_order.return_value = {
+            "orderId": 7101,
+            "status": "FILLED",
+            "type": "STOP_LOSS_LIMIT",
+            "executedQty": "0.5",
+            "cummulativeQuoteQty": "49.0",
+            "price": "98.0",
+            "fills": [],
+        }
+        rest.get_my_trades.return_value = []
+        settled = ex._close_dust_position(
+            "BTCUSDT", pos1, pid1, Decimal("0.5"), Decimal("0"), Decimal("98.0"), context_reason="stop_loss"
+        )
+        assert settled is not None
+        assert settled["realized_pnl"] == pytest.approx(-1.0)
+        closed1 = db.get_closed_positions(10)
+        assert closed1[0]["status"] == "CLOSED"
+        assert closed1[0]["exit_reason"] == "exchange_stop"
+        assert closed1[0]["realized_pnl"] == pytest.approx(-1.0)
+
+        # Case 2: Genuine dust close flushes stranded _pending_partial_pnl into RiskManager accounting
+        rm.record_trade_result("ETHUSDT", Decimal("4.5"), is_partial=True, notional_usdt=50.0)
+        assert "ETHUSDT" in rm._pending_partial_pnl
+        pid2 = db.create_position("ETHUSDT", 100.0, 0.001, 100.0, 98.0, 105.0)
+        pos2 = {
+            "id": pid2,
+            "symbol": "ETHUSDT",
+            "entry_price": 100.0,
+            "quantity": 0.001,
+            "high_water_mark": 100.0,
+            "stop_loss_price": 98.0,
+            "take_profit_price": 105.0,
+            "entry_fee_usdt": 0.0,
+            "status": "OPEN",
+        }
+        state.set_position("ETHUSDT", pos2)
+        ex._close_dust_position(
+            "ETHUSDT", pos2, pid2, Decimal("0.001"), Decimal("0"), Decimal("100.0"), context_reason="stop_loss"
+        )
+        assert "ETHUSDT" not in rm._pending_partial_pnl
+        assert rm._rolling_pnl_history[-1] == pytest.approx(4.5)
+
+        # Case 3: _finalize_exit_order_fill includes probed_partial_qty in CUSUM notional
+        captured_notional: list[float] = []
+        orig_rec = rm.record_trade_result
+
+        def _spy(sym, pnl, **kw):
+            captured_notional.append(kw.get("notional_usdt"))
+            return orig_rec(sym, pnl, **kw)
+
+        rm.record_trade_result = _spy
+        pid3 = db.create_position("BTCUSDT", 100.0, 1.0, 100.0, 98.0, 105.0)
+        pos3 = {
+            "id": pid3,
+            "symbol": "BTCUSDT",
+            "entry_price": 100.0,
+            "quantity": 1.0,
+            "high_water_mark": 100.0,
+            "stop_loss_price": 98.0,
+            "take_profit_price": 105.0,
+            "entry_fee_usdt": 0.0,
+            "status": "OPEN",
+        }
+        state.set_position("BTCUSDT", pos3)
+        ex._finalize_exit_order_fill(
+            "BTCUSDT",
+            pos3,
+            {
+                "orderId": 7201,
+                "status": "FILLED",
+                "type": "MARKET",
+                "executedQty": "0.6",
+                "cummulativeQuoteQty": "61.2",
+                "fills": [],
+            },
+            Decimal("0.6"),
+            "take_profit",
+            Decimal("102.0"),
+            Decimal("100.0"),
+            pid3,
+            probed_partial_pnl=Decimal("0.4"),
+            probed_partial_fee=Decimal("0"),
+            probed_partial_qty=Decimal("0.4"),
+        )
+        # Notional MUST include both executed_qty (0.6) and probed_partial_qty (0.4) -> 100.0 * 1.0 = 100.0
+        assert captured_notional[-1] == pytest.approx(100.0)
     finally:
         db.close()

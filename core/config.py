@@ -161,10 +161,10 @@ class StrategyConfig:
 class RiskConfig:
     order_quote_usdt: float = 25.0
     max_open_positions: int = 2
-    take_profit_pct: float = 3.0
+    take_profit_pct: float = 5.0
     stop_loss_pct: float = 1.5
     trailing_stop_pct: float = 1.0
-    trailing_activation_pct: float = 0.0
+    trailing_activation_pct: float = 1.2
     trailing_rsi_exhaustion_threshold: float = 70.0
     trailing_rsi_tighten_factor: float = 0.55
     trailing_amend_step_pct: float = 0.3
@@ -451,11 +451,11 @@ def load_config(
     risk = RiskConfig(
         order_quote_usdt=_parse_float(rk_raw.get("order_quote_usdt"), 25.0, "risk.order_quote_usdt"),
         max_open_positions=_parse_int(rk_raw.get("max_open_positions"), 2, "risk.max_open_positions"),
-        take_profit_pct=_parse_float(rk_raw.get("take_profit_pct"), 3.0, "risk.take_profit_pct"),
+        take_profit_pct=_parse_float(rk_raw.get("take_profit_pct"), 5.0, "risk.take_profit_pct"),
         stop_loss_pct=_parse_float(rk_raw.get("stop_loss_pct"), 1.5, "risk.stop_loss_pct"),
         trailing_stop_pct=_parse_float(rk_raw.get("trailing_stop_pct"), 1.0, "risk.trailing_stop_pct"),
         trailing_activation_pct=_parse_float(
-            rk_raw.get("trailing_activation_pct"), 0.0, "risk.trailing_activation_pct"
+            rk_raw.get("trailing_activation_pct"), 1.2, "risk.trailing_activation_pct"
         ),
         trailing_rsi_exhaustion_threshold=_parse_float(
             rk_raw.get("trailing_rsi_exhaustion_threshold"), 70.0, "risk.trailing_rsi_exhaustion_threshold"
@@ -1110,6 +1110,74 @@ def _validate_risk_config(risk: RiskConfig) -> None:
             f"Config 'risk.stop_loss_pct' ({risk.stop_loss_pct}) must be < 'risk.take_profit_pct' ({risk.take_profit_pct})"
         )
     risk.grid_tp_steps = _normalize_grid_tp_steps(risk.grid_tp_steps)
+    _validate_risk_exit_geometry(
+        take_profit_pct=risk.take_profit_pct,
+        stop_loss_pct=risk.stop_loss_pct,
+        trailing_stop_pct=risk.trailing_stop_pct,
+        trailing_activation_pct=risk.trailing_activation_pct,
+        grid_tp_enabled=risk.grid_tp_enabled,
+        grid_tp_steps=risk.grid_tp_steps,
+        estimated_fee_rate_pct=risk.estimated_fee_rate_pct,
+        sl_mode=risk.sl_mode,
+        atr_tp_multiplier=risk.atr_tp_multiplier,
+        strict=False,
+    )
+
+
+_EXIT_GEOMETRY_RISK_FIELDS = frozenset(
+    {
+        "take_profit_pct",
+        "grid_tp_enabled",
+        "grid_tp_steps",
+        "estimated_fee_rate_pct",
+    }
+)
+
+
+def _validate_risk_exit_geometry(
+    *,
+    take_profit_pct: float,
+    stop_loss_pct: float,
+    trailing_stop_pct: float,
+    trailing_activation_pct: float,
+    grid_tp_enabled: bool,
+    grid_tp_steps: list[dict[str, float]],
+    estimated_fee_rate_pct: float,
+    sl_mode: str = "fixed_pct",
+    atr_tp_multiplier: float = 0.0,
+    strict: bool = False,
+) -> None:
+    """Validate coherence between Grid TP steps, outer Take Profit, and trailing stop activation."""
+    uses_dynamic_atr_tp = (
+        str(sl_mode or "fixed_pct").strip().lower() == "atr"
+        and float(atr_tp_multiplier) > 0.0
+    )
+    if (not uses_dynamic_atr_tp) and grid_tp_enabled and grid_tp_steps and take_profit_pct > 0:
+        max_step_target = max(float(s["target_pct"]) for s in grid_tp_steps)
+        round_trip_fee = 2.0 * float(estimated_fee_rate_pct)
+        max_gross_target = max_step_target + round_trip_fee
+        if max_gross_target > float(take_profit_pct) + 1e-9:
+            msg = (
+                f"Config 'risk.grid_tp_steps' max target ({max_step_target:.2f}% net + "
+                f"{round_trip_fee:.2f}% round-trip fee = {max_gross_target:.2f}% gross) exceeds "
+                f"'risk.take_profit_pct' ({take_profit_pct:.2f}%), making the highest Grid TP step unreachable; "
+                f"increase 'risk.take_profit_pct' to >= {max_gross_target:.2f} or adjust 'risk.grid_tp_steps'"
+            )
+            if strict:
+                raise ValueError(msg)
+            logger.warning("%s", msg)
+    if (
+        trailing_stop_pct > 0
+        and trailing_activation_pct == 0.0
+        and stop_loss_pct > 0
+        and trailing_stop_pct < stop_loss_pct
+    ):
+        logger.warning(
+            "Config 'risk.trailing_activation_pct' is 0.0 while 'risk.trailing_stop_pct' (%.2f%%) < "
+            "'risk.stop_loss_pct' (%.2f%%); trailing stop will activate after +1 tick and tighten initial SL prematurely",
+            trailing_stop_pct,
+            stop_loss_pct,
+        )
 
 
 def _coerce_and_validate_field(
@@ -1288,6 +1356,24 @@ def validate_and_apply_runtime_patch(
     if new_cusum_hard > 0 and new_cusum_hard < new_cusum_h:
         raise ValueError(
             f"Config 'risk.cusum_hard_threshold_h' ({new_cusum_hard}) must be >= 'risk.cusum_threshold_h' ({new_cusum_h})"
+        )
+    if staged["risk"]:
+        touches_exit_geometry = bool(set(staged["risk"]) & _EXIT_GEOMETRY_RISK_FIELDS)
+        _validate_risk_exit_geometry(
+            take_profit_pct=new_tp,
+            stop_loss_pct=new_sl,
+            trailing_stop_pct=staged["risk"].get("trailing_stop_pct", config.risk.trailing_stop_pct),
+            trailing_activation_pct=staged["risk"].get(
+                "trailing_activation_pct", config.risk.trailing_activation_pct
+            ),
+            grid_tp_enabled=staged["risk"].get("grid_tp_enabled", config.risk.grid_tp_enabled),
+            grid_tp_steps=staged["risk"].get("grid_tp_steps", config.risk.grid_tp_steps),
+            estimated_fee_rate_pct=staged["risk"].get(
+                "estimated_fee_rate_pct", config.risk.estimated_fee_rate_pct
+            ),
+            sl_mode=new_sl_mode,
+            atr_tp_multiplier=new_atr_tp,
+            strict=touches_exit_geometry,
         )
 
     new_min_rsi = staged["screener"].get("min_rsi", config.screener.min_rsi)

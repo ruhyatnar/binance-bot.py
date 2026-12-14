@@ -564,10 +564,22 @@ class SpeedExecutionEngine:
         try:
             probed_new = self.rest_client.get_order(sym, orig_client_order_id=cid)
             if _extract_valid_order_response(probed_new) is not None:
+                cancel_resp: dict[str, Any] = {}
+                try:
+                    probed_old_after = self.rest_client.get_order(sym, order_id=oid)
+                    if isinstance(probed_old_after, dict):
+                        cancel_resp = probed_old_after
+                except Exception as old_exc:
+                    logger.debug(
+                        "Best-effort probe of canceled order %s/%s failed after ambiguous cancel_replace: %s",
+                        sym,
+                        oid,
+                        old_exc,
+                    )
                 return {
                     "cancelResult": "SUCCESS",
                     "newOrderResult": "SUCCESS",
-                    "cancelResponse": {},
+                    "cancelResponse": cancel_resp,
                     "newOrderResponse": probed_new,
                 }
         except Exception as probe_exc:

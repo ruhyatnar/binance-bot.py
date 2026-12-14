@@ -19,7 +19,7 @@ def _make_state() -> MagicMock:
     return state
 
 
-def test_btc_crash_guard_blocks_and_fails_open_when_stale() -> None:
+def test_btc_crash_guard_blocks_and_fails_closed_when_unavailable_or_stale() -> None:
     cfg = RiskConfig(
         btc_crash_drop_pct=3.0,
         btc_crash_window_seconds=900,
@@ -28,22 +28,42 @@ def test_btc_crash_guard_blocks_and_fails_open_when_stale() -> None:
     rm = RiskManager(cfg, _make_state())
     t0 = 1_700_000_000.0
 
-    # No BTC feed yet -> fail-open
+    # No BTC feed yet -> fail-closed while btc_crash_active stays truthful (False)
     allowed, reason = rm.can_open_position("ETHUSDT", now=t0)
+    assert allowed is False
+    assert reason == "btc_feed_unavailable"
+    status_unavail = rm.get_runtime_status(now=t0)
+    assert status_unavail["btc_crash_active"] is False
+    assert status_unavail["btc_feed_stale"] is True
+    assert status_unavail["btc_feed_reason"] == "btc_feed_unavailable"
+
+    # Fresh healthy BTC feed -> allow
+    rm.update_btc_price(50000.0, now=t0)
+    allowed, reason = rm.can_open_position("ETHUSDT", now=t0 + 10.0)
     assert allowed is True
     assert reason == "ok"
+    status_ok = rm.get_runtime_status(now=t0 + 10.0)
+    assert status_ok["btc_crash_active"] is False
+    assert status_ok["btc_feed_stale"] is False
+    assert status_ok["btc_feed_reason"] is None
 
-    # BTC drops 4% within 15m -> block
-    rm.update_btc_price(50000.0, now=t0)
+    # BTC drops 4% within 15m -> block with btc_crash_guard
     rm.update_btc_price(48000.0, now=t0 + 60.0)
     allowed, reason = rm.can_open_position("ETHUSDT", now=t0 + 70.0)
     assert allowed is False
     assert reason == "btc_crash_guard"
+    status_crash = rm.get_runtime_status(now=t0 + 70.0)
+    assert status_crash["btc_crash_active"] is True
+    assert status_crash["btc_feed_stale"] is False
 
-    # Feed becomes stale (> 120s since last update) -> fail-open
+    # Feed becomes stale (> 120s since last update) -> fail-closed with btc_feed_stale
     allowed, reason = rm.can_open_position("ETHUSDT", now=t0 + 200.0)
-    assert allowed is True
-    assert reason == "ok"
+    assert allowed is False
+    assert reason == "btc_feed_stale"
+    status_stale = rm.get_runtime_status(now=t0 + 200.0)
+    assert status_stale["btc_crash_active"] is False
+    assert status_stale["btc_feed_stale"] is True
+    assert status_stale["btc_feed_reason"] == "btc_feed_stale"
 
 
 def test_per_pair_daily_quarantine_persists_and_rolls_over_utc(tmp_path) -> None:

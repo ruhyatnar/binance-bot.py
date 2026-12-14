@@ -938,3 +938,165 @@ def test_iter2_setup_test_connection_saved_creds_and_mtf_override_validation(
         assert res_empty.status_code == 200
         assert res_empty.json()["ok"] is False
         assert "api_key" in res_empty.json()["error"]
+
+
+def test_w1_1_stale_depth_recovers_pinned_btc_and_paused_bot() -> None:
+    cfg = AppConfig(
+        exchange=ExchangeConfig(symbols=["ETHUSDT"], ws_stale_seconds=5.0, engine_poll_interval_seconds=0.05),
+        strategy=StrategyConfig(enable_mtf_regime=False),
+        risk=RiskConfig(btc_crash_drop_pct=3.0),
+        server=ServerConfig(),
+        database=DatabaseConfig(path=":memory:"),
+    )
+    state = SystemState()
+    # Bot is PAUSED and has_creds=False; SOLUSDT is a pinned open position outside entry_set; BTCUSDT is outside entry_set
+    state.is_running = False
+    state.set_symbol_sets(
+        entry_symbols=["ETHUSDT"],
+        pinned_symbols=["SOLUSDT", "BTCUSDT"],
+        monitored_symbols=["ETHUSDT", "SOLUSDT", "BTCUSDT"],
+    )
+    state.set_position("SOLUSDT", {"id": 1, "symbol": "SOLUSDT", "quantity": 1.0, "entry_price": 100.0, "status": "OPEN"})
+
+    resubscribed: list[str] = []
+
+    class _FakeStaleDepth:
+        def __init__(self) -> None:
+            self.resubscribe_symbol = self._resubscribe
+
+        def _resubscribe(self, sym: str) -> bool:
+            resubscribed.append(sym)
+            return True
+
+        def get_orderbook(self, sym: str):
+            return [[100.0, 1.0]], [[100.5, 1.0]]
+
+        def is_stale(self, sym: str, max_age_seconds: float) -> bool:
+            return sym in ("SOLUSDT", "BTCUSDT", "ETHUSDT")
+
+        def force_restart(self) -> None:
+            pass
+
+    scanner = MagicMock()
+    executor = MagicMock()
+    executor.state = state
+    executor.risk_manager = RiskManager(cfg.risk, state)
+    executor.has_pending_entries.return_value = False
+
+    async def _run() -> None:
+        shut = asyncio.Event()
+
+        async def _stop() -> None:
+            for _ in range(50):
+                if {"SOLUSDT", "BTCUSDT", "ETHUSDT"} <= set(resubscribed):
+                    break
+                await asyncio.sleep(0.01)
+            shut.set()
+
+        await asyncio.gather(
+            main_module.trading_engine_loop(
+                config=cfg,
+                depth_engine=_FakeStaleDepth(),  # type: ignore[arg-type]
+                rest_client=MagicMock(),
+                scanner=scanner,
+                executor=executor,
+                state=state,
+                shutdown_event=shut,
+                has_creds=False,
+                external_kline_refresh=True,
+            ),
+            _stop(),
+        )
+
+    asyncio.run(_run())
+    assert {"SOLUSDT", "BTCUSDT", "ETHUSDT"} <= set(resubscribed)
+    # Paused & stale -> no new entry opened or scanned
+    scanner.evaluate.assert_not_called()
+    executor.open_position.assert_not_called()
+
+
+def test_w1_4_external_kline_refresh_preserves_htf_cache_on_hot_reload_and_locks_volume_stats() -> None:
+    cfg = AppConfig(
+        exchange=ExchangeConfig(symbols=["BTCUSDT"], engine_poll_interval_seconds=0.05),
+        strategy=StrategyConfig(enable_mtf_regime=True, mtf_kline_interval="15m", kline_interval="1m"),
+        risk=RiskConfig(),
+        server=ServerConfig(),
+        database=DatabaseConfig(path=":memory:"),
+    )
+    state = SystemState()
+    state.is_running = False
+    state.set_symbol_sets(["BTCUSDT"], [], ["BTCUSDT"])
+
+    htf_lock = threading.Lock()
+    vol_lock = threading.Lock()
+    htf_cache: dict[str, list[Decimal]] = {"BTCUSDT": [Decimal("50000")] * 60}
+    htf_last_ts: dict[tuple[str, str], int] = {("BTCUSDT", "15m"): 1_700_000_900_000}
+    vol_cache: dict[str, tuple[float, float]] = {"BTCUSDT": (12.0, 6.0)}
+    cfg_event = asyncio.Event()
+    cfg_event.set()
+
+    seen_eval = threading.Event()
+    depth = MagicMock()
+    depth.get_orderbook.return_value = ([[50000.0, 1.0]], [[50001.0, 1.0]])
+    depth.is_stale.return_value = False
+    scanner = MagicMock()
+
+    def _eval(**kwargs):
+        seen_eval.set()
+        return False, {"reason": "ok", "gain_pct": 0.0, "volume_ratio": 0.0, "spread_pct": 0.0, "checks": []}
+
+    scanner.evaluate.side_effect = _eval
+    executor = MagicMock()
+    executor.state = state
+    executor.has_pending_entries.return_value = False
+
+    async def _run() -> None:
+        shut = asyncio.Event()
+
+        async def _stop() -> None:
+            for _ in range(50):
+                if seen_eval.is_set() and not cfg_event.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            shut.set()
+
+        await asyncio.gather(
+            main_module.trading_engine_loop(
+                config=cfg,
+                depth_engine=depth,
+                rest_client=MagicMock(),
+                scanner=scanner,
+                executor=executor,
+                state=state,
+                shutdown_event=shut,
+                has_creds=False,
+                volume_stats_cache=vol_cache,
+                config_refresh_event=cfg_event,
+                external_kline_refresh=True,
+                htf_closes_cache=htf_cache,
+                htf_lock=htf_lock,
+                htf_last_open_ts=htf_last_ts,
+                volume_stats_lock=vol_lock,
+            ),
+            _stop(),
+        )
+
+    asyncio.run(_run())
+    # Single owner rule: trading_engine_loop MUST NOT wipe htf_closes_cache when external_kline_refresh=True
+    assert not cfg_event.is_set()
+    assert len(htf_cache["BTCUSDT"]) == 60
+    assert htf_last_ts[("BTCUSDT", "15m")] == 1_700_000_900_000
+
+    # Verify WS kline handler updates volume_stats_cache under volume_stats_lock without error
+    on_kline = main_module._make_ws_kline_handler(
+        cfg,
+        state,
+        vol_cache,
+        htf_cache,
+        htf_lock=htf_lock,
+        htf_last_open_ts=htf_last_ts,
+        volume_stats_lock=vol_lock,
+    )
+    on_kline("BTCUSDT", "1m", {"open_time": 1_700_000_000_000, "close": 50000.0, "volume": 25.0}, True)
+    with vol_lock:
+        assert "BTCUSDT" in vol_cache

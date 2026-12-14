@@ -126,8 +126,16 @@ def test_kline_refresh_loop_skips_rest_when_ws_healthy_and_falls_back_when_stale
     )
     state = SystemState()
     state.set_symbol_sets(["BTCUSDT", "ETHUSDT"], [], ["BTCUSDT", "ETHUSDT"])
-    state.set_candles("BTCUSDT", [{"open_time": 1_700_000_000_000, "close": 50000.0, "volume": 10.0}])
-    state.set_candles("ETHUSDT", [{"open_time": 1_700_000_000_000, "close": 3000.0, "volume": 20.0}])
+    warm_btc = [
+        {"open_time": 1_700_000_000_000 + i * 300_000, "close": 50000.0 + i, "volume": 10.0}
+        for i in range(25)
+    ]
+    warm_eth = [
+        {"open_time": 1_700_000_000_000 + i * 300_000, "close": 3000.0 + i, "volume": 20.0}
+        for i in range(25)
+    ]
+    state.set_candles("BTCUSDT", warm_btc)
+    state.set_candles("ETHUSDT", warm_eth)
 
     rest = MagicMock()
     rest.get_klines.return_value = [[1_700_000_300_000, "3000", "3010", "2990", "3005", "15", 1_700_000_599_999]]
@@ -389,3 +397,141 @@ def test_compute_atr_bracket_and_backtest_parity() -> None:
         )
     res = run_backtest(candles, cfg, fee_rate=Decimal("0"))
     assert res["total_trades"] >= 1
+
+
+def test_kline_refresh_loop_backfills_1bar_ws_stub_bar_gap_and_htf_stub(monkeypatch) -> None:
+    import time as _time
+
+    monkeypatch.setattr(main_module, "_KLINE_REFRESH_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(main_module, "_HTF_REFRESH_INTERVAL_SECONDS", 0.01)
+
+    cfg = AppConfig(
+        exchange=ExchangeConfig(symbols=["BTCUSDT", "ETHUSDT", "SOLUSDT"], enable_ws_klines=True),
+        strategy=StrategyConfig(
+            kline_interval="5m",
+            kline_limit=100,
+            enable_mtf_regime=True,
+            mtf_kline_interval="15m",
+            mtf_ema_period=20,
+            mtf_slope_bars=2,
+        ),
+        risk=RiskConfig(),
+        server=ServerConfig(),
+        database=DatabaseConfig(path=":memory:"),
+    )
+    state = SystemState()
+    syms = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+    state.set_symbol_sets(syms, [], syms)
+
+    # BTCUSDT: 25 clean primary bars + 25 HTF bars (warm) -> MUST skip REST
+    state.set_candles(
+        "BTCUSDT",
+        [{"open_time": 1_700_000_000_000 + i * 300_000, "close": 50000.0, "volume": 10.0} for i in range(25)],
+    )
+    # ETHUSDT: only 1-bar WS stub on primary + 1-bar stub on HTF -> MUST trigger REST backfill for both!
+    state.set_candles("ETHUSDT", [{"open_time": 1_700_000_000_000, "close": 3000.0, "volume": 5.0}])
+    # SOLUSDT: 25 primary bars BUT last bar has has_bar_gap=True + 25 HTF bars -> MUST trigger primary REST backfill only!
+    sol_candles = [
+        {"open_time": 1_700_000_000_000 + i * 300_000, "close": 100.0, "volume": 10.0} for i in range(25)
+    ]
+    sol_candles[-1]["has_bar_gap"] = True
+    state.set_candles("SOLUSDT", sol_candles)
+
+    htf_cache = {
+        "BTCUSDT": [Decimal("50000")] * 25,
+        "ETHUSDT": [Decimal("3000")],  # 1-bar HTF stub (< 20 + 2 + 1 = 23)
+        "SOLUSDT": [Decimal("100")] * 25,
+    }
+
+    rest = MagicMock()
+    rest.get_klines.return_value = [
+        [1_700_000_000_000 + i * 300_000, "100", "101", "99", "100.5", "10", 1_700_000_299_999 + i * 300_000]
+        for i in range(30)
+    ]
+
+    depth_engine = DepthCacheEngine(syms, testnet=True, kline_intervals=["5m", "15m"])
+    depth_engine._conn = MagicMock()
+    depth_engine._loop = MagicMock()
+    depth_engine._started_at = 1.0
+    now_m = _time.monotonic()
+    for s in syms:
+        for iv in ("5m", "15m"):
+            depth_engine._kline_handles[(s, iv)] = MagicMock()
+            depth_engine._last_kline_ts[(s, iv)] = now_m
+
+    async def _run() -> None:
+        shutdown = asyncio.Event()
+
+        async def _stop() -> None:
+            await asyncio.sleep(0.05)
+            shutdown.set()
+
+        await asyncio.gather(
+            main_module.kline_refresh_loop(
+                config=cfg,
+                rest_client=rest,
+                state=state,
+                shutdown_event=shutdown,
+                volume_stats_cache={},
+                htf_closes_cache=htf_cache,
+                depth_engine=depth_engine,
+            ),
+            _stop(),
+        )
+
+    asyncio.run(_run())
+    primary_calls = [c.kwargs.get("symbol") for c in rest.get_klines.call_args_list if c.kwargs.get("interval") == "5m"]
+    htf_calls = [c.kwargs.get("symbol") for c in rest.get_klines.call_args_list if c.kwargs.get("interval") == "15m"]
+
+    assert "BTCUSDT" not in primary_calls
+    assert "ETHUSDT" in primary_calls
+    assert "SOLUSDT" in primary_calls
+    assert "BTCUSDT" not in htf_calls
+    assert "SOLUSDT" not in htf_calls
+    assert "ETHUSDT" in htf_calls
+
+
+def test_upsert_candle_preserves_has_bar_gap_across_intra_bar_updates() -> None:
+    state = SystemState()
+    state.set_candles(
+        "BTCUSDT",
+        [
+            {"open_time": 60_000, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5},
+            {
+                "open_time": 180_000,
+                "open": 101.0,
+                "high": 102.0,
+                "low": 100.5,
+                "close": 101.2,
+                "has_bar_gap": True,
+                "bar_gap_ratio": 2.0,
+            },
+        ],
+    )
+    # Intra-bar tick omitting has_bar_gap
+    appended = state.upsert_candle(
+        "BTCUSDT",
+        {"open_time": 180_000, "open": 101.0, "high": 102.5, "low": 100.5, "close": 102.0},
+    )
+    assert appended is False
+    latest = state.get_candles("BTCUSDT")[-1]
+    assert latest["close"] == 102.0
+    assert latest["has_bar_gap"] is True
+    assert latest["bar_gap_ratio"] == 2.0
+
+    # Intra-bar tick explicitly passing has_bar_gap=False still preserves True
+    state.upsert_candle(
+        "BTCUSDT",
+        {"open_time": 180_000, "open": 101.0, "high": 103.0, "low": 100.5, "close": 102.8, "has_bar_gap": False},
+    )
+    latest2 = state.get_candles("BTCUSDT")[-1]
+    assert latest2["has_bar_gap"] is True
+    assert latest2["bar_gap_ratio"] == 2.0
+
+    # New rolled bar starts clean
+    appended_new = state.upsert_candle(
+        "BTCUSDT",
+        {"open_time": 240_000, "open": 102.8, "high": 103.2, "low": 102.5, "close": 103.0, "has_bar_gap": False},
+    )
+    assert appended_new is True
+    assert state.get_candles("BTCUSDT")[-1]["has_bar_gap"] is False

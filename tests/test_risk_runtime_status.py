@@ -47,6 +47,8 @@ def test_runtime_status_defaults() -> None:
         "pair_quarantined": [],
         "active_cooldowns": {},
         "btc_crash_active": False,
+        "btc_feed_stale": False,
+        "btc_feed_reason": None,
         "in_utc_session": True,
         "circuit_breaker_active": False,
         "active_breakers": [],
@@ -143,3 +145,34 @@ def test_runtime_status_daily_loss_rolling_dd_and_max_trades_breakers() -> None:
     assert after["max_trades_reached"] is False
     assert after["circuit_breaker_active"] is False
     assert after["active_breakers"] == []
+
+
+def test_runtime_status_btc_feed_unavailable_and_stale_fail_closed() -> None:
+    cfg = RiskConfig(
+        btc_crash_drop_pct=2.5,
+        btc_crash_window_seconds=300,
+        btc_crash_stale_seconds=60,
+    )
+    rm = RiskManager(cfg, SystemState())
+    base_ts = 1_700_000_000.0
+
+    st_unavail = rm.get_runtime_status(now=base_ts)
+    assert st_unavail["btc_crash_active"] is False
+    assert st_unavail["btc_feed_stale"] is True
+    assert st_unavail["btc_feed_reason"] == "btc_feed_unavailable"
+    assert st_unavail["circuit_breaker_active"] is True
+    assert {b["code"] for b in st_unavail["active_breakers"]} == {"btc_feed_unavailable"}
+
+    rm.update_btc_price(60000.0, now=base_ts)
+    st_fresh = rm.get_runtime_status(now=base_ts + 10.0)
+    assert st_fresh["btc_crash_active"] is False
+    assert st_fresh["btc_feed_stale"] is False
+    assert st_fresh["btc_feed_reason"] is None
+    assert st_fresh["circuit_breaker_active"] is False
+
+    st_stale = rm.get_runtime_status(now=base_ts + 75.0)
+    assert st_stale["btc_crash_active"] is False
+    assert st_stale["btc_feed_stale"] is True
+    assert st_stale["btc_feed_reason"] == "btc_feed_stale"
+    assert st_stale["circuit_breaker_active"] is True
+    assert {b["code"] for b in st_stale["active_breakers"]} == {"btc_feed_stale"}

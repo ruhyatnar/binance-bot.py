@@ -229,16 +229,18 @@ class SymbolFilterCache:
             return rounded
         return self.round_price(symbol, clamped)
 
-    def round_qty(self, symbol: str, qty: Decimal) -> Decimal:
+    def round_qty(self, symbol: str, qty: Decimal, order_type: str = "LIMIT") -> Decimal:
         flt = self.get_filters(symbol)
         if flt is None:
             raise KeyError(f"Unknown symbol: {symbol}")
         d_qty = _to_decimal(qty)
         if not d_qty.is_finite() or d_qty < 0:
             return Decimal("0")
-        if flt.step_size <= 0:
+        is_mkt = str(order_type or "").upper() == "MARKET"
+        step = flt.market_step_size if (is_mkt and flt.market_step_size > 0) else flt.step_size
+        if step <= 0:
             return d_qty
-        return (d_qty / flt.step_size).to_integral_value(rounding=ROUND_DOWN) * flt.step_size
+        return (d_qty / step).to_integral_value(rounding=ROUND_DOWN) * step
 
     def round_quote_qty(self, symbol: str, quote_qty: Decimal) -> Decimal:
         """Round quoteOrderQty down to exchange quoteAssetPrecision to prevent -1111 errors."""
@@ -291,10 +293,13 @@ class SymbolFilterCache:
         is_mkt = str(order_type or "").upper() == "MARKET"
         eff_min_qty = flt.market_min_qty if (is_mkt and flt.market_min_qty > 0) else flt.min_qty
         eff_max_qty = flt.market_max_qty if (is_mkt and flt.market_max_qty > 0) else flt.max_qty
+        eff_step = flt.market_step_size if (is_mkt and flt.market_step_size > 0) else flt.step_size
         if d_qty < eff_min_qty or d_qty <= 0:
             return False, f"Quantity {d_qty} is below min_qty {eff_min_qty}"
         if eff_max_qty > 0 and d_qty > eff_max_qty:
             return False, f"Quantity {d_qty} exceeds max_qty {eff_max_qty}"
+        if is_mkt and eff_step > 0 and (d_qty % eff_step) != 0:
+            return False, f"Quantity {d_qty} is not aligned to market_step_size {eff_step}"
 
         notional = d_price * d_qty
         if notional < flt.min_notional:

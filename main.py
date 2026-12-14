@@ -9,6 +9,7 @@ from dataclasses import asdict
 from decimal import Decimal
 import inspect
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -303,8 +304,10 @@ def _refresh_klines_for_symbols(
     state: SystemState,
     volume_stats_cache: dict[str, tuple[float, float]] | None = None,
     symbols: list[str] | None = None,
+    volume_stats_lock: Optional[threading.Lock] = None,
 ) -> None:
     target_symbols = list(symbols) if symbols else list(config.exchange.symbols)
+    vol_lock_ctx = volume_stats_lock if volume_stats_lock is not None else nullcontext()
     strategy_cfg = getattr(config, "strategy", None)
     raw_interval = getattr(strategy_cfg, "kline_interval", "1m")
     interval = raw_interval if isinstance(raw_interval, str) and raw_interval.strip() else "1m"
@@ -352,7 +355,9 @@ def _refresh_klines_for_symbols(
                         if isinstance(raw_lb, (int, float)) and not isinstance(raw_lb, bool)
                         else 20
                     )
-                    volume_stats_cache[sym] = _compute_volume_stats(candles, lookback_bars=lb)
+                    stats = _compute_volume_stats(candles, lookback_bars=lb)
+                    with vol_lock_ctx:
+                        volume_stats_cache[sym] = stats
         except Exception as exc:
             logger.warning("Failed to refresh klines for %s: %s", sym, exc)
 
@@ -430,6 +435,60 @@ async def _wait_or_shutdown(shutdown_event: asyncio.Event, timeout: float) -> No
         await asyncio.wait_for(shutdown_event.wait(), timeout=timeout)
     except asyncio.TimeoutError:
         pass
+
+
+def _candle_ts_seconds(candle: dict[str, Any]) -> Optional[float]:
+    raw = candle.get("open_time", candle.get("time"))
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return val / 1000.0 if val > 1e12 else val
+
+
+def _compute_candle_high_24h(
+    candles: Any,
+    *,
+    min_span_seconds: float = 12.0 * 3600.0,
+) -> Optional[Decimal]:
+    """Compute 24h high fallback from closed candles (excluding live candles[-1]).
+
+    Returns None when fewer than 2 closed bars exist or their timestamp span is
+    shorter than ``min_span_seconds`` so short windows never masquerade as 24h high.
+    """
+    if not candles or len(candles) < 2:
+        return None
+    closed = candles[:-1]
+    if len(closed) < 2:
+        return None
+    first_ts: Optional[float] = None
+    last_ts: Optional[float] = None
+    for c in closed:
+        if isinstance(c, dict):
+            ts = _candle_ts_seconds(c)
+            if ts is not None:
+                first_ts = ts
+                break
+    for c in reversed(closed):
+        if isinstance(c, dict):
+            ts = _candle_ts_seconds(c)
+            if ts is not None:
+                last_ts = ts
+                break
+    if first_ts is None or last_ts is None or (last_ts - first_ts) < min_span_seconds:
+        return None
+    return max(
+        (
+            Decimal(str(c.get("high")))
+            for c in closed
+            if isinstance(c, dict) and c.get("high") is not None
+        ),
+        default=None,
+    )
 
 
 def _get_screener_high_24h(state: Any, symbol: str) -> Optional[Decimal]:
@@ -510,10 +569,9 @@ def _refresh_htf_closes(
             )
             or "15m"
         ).strip()
-        limit = max(
-            60,
-            int(getattr(eff_strat, "mtf_ema_period", getattr(config.strategy, "mtf_ema_period", 50))) + 15,
-        )
+        mtf_ema_p = int(getattr(eff_strat, "mtf_ema_period", getattr(config.strategy, "mtf_ema_period", 50)))
+        mtf_slope_b = int(getattr(eff_strat, "mtf_slope_bars", getattr(config.strategy, "mtf_slope_bars", 2)))
+        limit = max(60, mtf_ema_p + mtf_slope_b + 15)
         try:
             raw = rest_client.get_klines(symbol=sym, interval=mtf_interval, limit=limit)
             candles = _parse_klines(raw or [])
@@ -553,6 +611,26 @@ def _resolve_ws_kline_intervals(config: AppConfig) -> list[str]:
     return intervals
 
 
+def _required_primary_bars(strategy_cfg: Any, symbol: str) -> int:
+    """Minimum contiguous primary candles needed before WS klines can skip REST backfill."""
+    eff = get_effective_strategy(strategy_cfg, symbol) if strategy_cfg is not None else None
+    raw_limit = getattr(strategy_cfg, "kline_limit", 100)
+    kline_limit = int(raw_limit) if isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool) else 100
+    atr_p = int(getattr(eff, "atr_period", getattr(strategy_cfg, "atr_period", 14)) or 14)
+    rsi_p = int(getattr(eff, "rsi_period", getattr(strategy_cfg, "rsi_period", 14)) or 14)
+    vol_lb = int(getattr(eff, "volume_lookback_bars", getattr(strategy_cfg, "volume_lookback_bars", 20)) or 20)
+    needed = max(20, atr_p + 2, rsi_p + 2, vol_lb + 2)
+    return max(2, min(max(2, kline_limit), needed))
+
+
+def _required_htf_bars(strategy_cfg: Any, symbol: str) -> int:
+    """Minimum closed HTF bars needed before WS HTF klines can skip REST backfill."""
+    eff = get_effective_strategy(strategy_cfg, symbol) if strategy_cfg is not None else None
+    mtf_ema_p = int(getattr(eff, "mtf_ema_period", getattr(strategy_cfg, "mtf_ema_period", 50)) or 50)
+    mtf_slope_b = int(getattr(eff, "mtf_slope_bars", getattr(strategy_cfg, "mtf_slope_bars", 2)) or 2)
+    return max(2, mtf_ema_p + mtf_slope_b + 1)
+
+
 def _make_ws_kline_handler(
     config: AppConfig,
     state: SystemState,
@@ -560,12 +638,15 @@ def _make_ws_kline_handler(
     htf_closes_cache: dict[str, list[Decimal]],
     htf_lock: Optional[threading.Lock] = None,
     htf_last_open_ts: Optional[dict[tuple[str, str], int]] = None,
+    volume_stats_lock: Optional[threading.Lock] = None,
 ) -> Any:
     """Create a thread-safe callback that routes WS kline updates into SystemState and caches."""
     if htf_lock is None:
         htf_lock = threading.Lock()
     if htf_last_open_ts is None:
         htf_last_open_ts = {}
+    if volume_stats_lock is None:
+        volume_stats_lock = threading.Lock()
 
     def _on_ws_kline(sym: str, interval: str, candle: dict[str, Any], is_closed: bool) -> None:
         strategy = getattr(config, "strategy", None)
@@ -577,7 +658,9 @@ def _make_ws_kline_handler(
         ).strip()
         if interval == primary_iv:
             appended = state.upsert_candle(sym, candle) if hasattr(state, "upsert_candle") else False
-            if is_closed or appended or sym not in volume_stats_cache:
+            with volume_stats_lock:
+                missing_vol_stats = sym not in volume_stats_cache
+            if is_closed or appended or missing_vol_stats:
                 candles = state.get_candles(sym)
                 if candles:
                     raw_lb = getattr(eff_strat, "volume_lookback_bars", 20)
@@ -586,7 +669,9 @@ def _make_ws_kline_handler(
                         if isinstance(raw_lb, (int, float)) and not isinstance(raw_lb, bool)
                         else 20
                     )
-                    volume_stats_cache[sym] = _compute_volume_stats(candles, lookback_bars=lb)
+                    stats = _compute_volume_stats(candles, lookback_bars=lb)
+                    with volume_stats_lock:
+                        volume_stats_cache[sym] = stats
         elif interval == mtf_iv and is_closed:
             open_ts = int(candle.get("open_time") or 0)
             close_val = candle.get("close")
@@ -595,7 +680,8 @@ def _make_ws_kline_handler(
             close_dec = Decimal(str(close_val))
             key = (sym, interval)
             mtf_ema_p = int(getattr(eff_strat, "mtf_ema_period", getattr(strategy, "mtf_ema_period", 50)))
-            max_keep = max(80, mtf_ema_p + 20)
+            mtf_slope_b = int(getattr(eff_strat, "mtf_slope_bars", getattr(strategy, "mtf_slope_bars", 2)))
+            max_keep = max(80, mtf_ema_p + mtf_slope_b + 20)
             with htf_lock:
                 cur_buf = htf_closes_cache.get(sym)
                 new_buf = list(cur_buf) if cur_buf else []
@@ -623,11 +709,13 @@ async def kline_refresh_loop(
     depth_engine: Optional[DepthCacheEngine] = None,
     htf_lock: Optional[threading.Lock] = None,
     htf_last_open_ts: Optional[dict[tuple[str, str], int]] = None,
+    volume_stats_lock: Optional[threading.Lock] = None,
 ) -> None:
     """Refresh primary and HTF kline caches in the background without blocking trading ticks."""
     last_kline_refresh = time.monotonic()
     last_htf_refresh = 0.0
     lock_ctx = htf_lock if htf_lock is not None else nullcontext()
+    vol_lock_ctx = volume_stats_lock if volume_stats_lock is not None else nullcontext()
     supports_ws_kline_health = depth_engine is not None and (
         (isinstance(DepthCacheEngine, type) and isinstance(depth_engine, DepthCacheEngine))
         or "is_kline_stream_healthy" in getattr(depth_engine, "__dict__", {})
@@ -676,9 +764,10 @@ async def kline_refresh_loop(
             )
             keep_monitored = {s.upper() for s in monitored_symbols}
             keep_entry = {s.upper() for s in entry_symbols}
-            for stale_sym in list(volume_stats_cache.keys()):
-                if stale_sym not in keep_monitored:
-                    volume_stats_cache.pop(stale_sym, None)
+            with vol_lock_ctx:
+                for stale_sym in list(volume_stats_cache.keys()):
+                    if stale_sym not in keep_monitored:
+                        volume_stats_cache.pop(stale_sym, None)
             with lock_ctx:
                 for stale_sym in list(htf_closes_cache.keys()):
                     if stale_sym not in keep_entry:
@@ -697,14 +786,21 @@ async def kline_refresh_loop(
             if force_reload or (now_mono - last_kline_refresh) >= kline_refresh_sec:
                 if enable_ws_klines and supports_ws_kline_health and not force_reload:
                     healthy_age = max(90.0, kline_refresh_sec * 3.0)
-                    primary_needed = [
-                        s
-                        for s in monitored_symbols
-                        if not (
-                            state.get_candles(s)
-                            and depth_engine.is_kline_stream_healthy(s, primary_iv, max_age_seconds=healthy_age) is True
+                    primary_needed: list[str] = []
+                    for s in monitored_symbols:
+                        candles_s = state.get_candles(s)
+                        req_bars = _required_primary_bars(config.strategy, s)
+                        has_gap = bool(
+                            candles_s
+                            and isinstance(candles_s[-1], dict)
+                            and candles_s[-1].get("has_bar_gap")
                         )
-                    ]
+                        if not (
+                            len(candles_s) >= req_bars
+                            and not has_gap
+                            and depth_engine.is_kline_stream_healthy(s, primary_iv, max_age_seconds=healthy_age) is True
+                        ):
+                            primary_needed.append(s)
                 else:
                     primary_needed = monitored_symbols
                 if primary_needed:
@@ -715,6 +811,7 @@ async def kline_refresh_loop(
                         state,
                         volume_stats_cache,
                         primary_needed,
+                        volume_stats_lock,
                     )
                 last_kline_refresh = now_mono
 
@@ -738,12 +835,12 @@ async def kline_refresh_loop(
                 if enable_ws_klines and supports_ws_kline_health and not force_reload:
                     htf_age = max(120.0, htf_refresh_sec * 3.0)
                     with lock_ctx:
-                        cached_syms = {s for s, vals in htf_closes_cache.items() if vals}
+                        cached_lens = {s: len(vals) for s, vals in htf_closes_cache.items() if vals}
                     htf_needed = [
                         s
                         for s, s_mtf_iv in htf_candidates
                         if not (
-                            s in cached_syms
+                            cached_lens.get(s, 0) >= _required_htf_bars(config.strategy, s)
                             and depth_engine.is_kline_stream_healthy(s, s_mtf_iv, max_age_seconds=htf_age) is True
                         )
                     ]
@@ -782,6 +879,7 @@ async def trading_engine_loop(
     htf_closes_cache: dict[str, list[Decimal]] | None = None,
     htf_lock: Optional[threading.Lock] = None,
     htf_last_open_ts: Optional[dict[tuple[str, str], int]] = None,
+    volume_stats_lock: Optional[threading.Lock] = None,
 ) -> None:
     """Continuously poll depth cache, refresh klines, evaluate signals, and manage positions."""
     if volume_stats_cache is None:
@@ -791,6 +889,7 @@ async def trading_engine_loop(
     if htf_closes_cache is None:
         htf_closes_cache = {}
     htf_lock_ctx = htf_lock if htf_lock is not None else nullcontext()
+    vol_lock_ctx = volume_stats_lock if volume_stats_lock is not None else nullcontext()
     last_depth_restart: Optional[float] = None
     last_symbol_recover: dict[str, float] = {}
     last_depth_stale_warning: dict[str, float] = {}
@@ -829,10 +928,11 @@ async def trading_engine_loop(
             if config_refresh_event is not None and config_refresh_event.is_set():
                 config_refresh_event.clear()
                 candle_metrics_cache.clear()
-                with htf_lock_ctx:
-                    htf_closes_cache.clear()
-                    if htf_last_open_ts is not None:
-                        htf_last_open_ts.clear()
+                if not external_kline_refresh:
+                    with htf_lock_ctx:
+                        htf_closes_cache.clear()
+                        if htf_last_open_ts is not None:
+                            htf_last_open_ts.clear()
                 force_kline_reload = True
 
             raw_monitored = (
@@ -897,6 +997,7 @@ async def trading_engine_loop(
                         state,
                         volume_stats_cache,
                         monitored_symbols,
+                        volume_stats_lock,
                     )
                     last_kline_refresh = now_mono
 
@@ -983,6 +1084,44 @@ async def trading_engine_loop(
                     if has_pos:
                         await asyncio.to_thread(executor.on_price_tick, sym, mid_price, best_bid)
 
+                if depth_stale:
+                    now_rec = time.monotonic()
+                    previous_warning = last_depth_stale_warning.get(sym)
+                    if previous_warning is None or now_rec - previous_warning >= 30.0:
+                        logger.warning("Depth stream stale for %s; triggering recovery", sym)
+                        last_depth_stale_warning[sym] = now_rec
+                    supports_per_sym = (
+                        (isinstance(DepthCacheEngine, type) and isinstance(depth_engine, DepthCacheEngine))
+                        or "resubscribe_symbol" in getattr(depth_engine, "__dict__", {})
+                    )
+                    if not supports_per_sym:
+                        if last_depth_restart is None or (now_rec - last_depth_restart) >= 60.0:
+                            last_depth_restart = now_rec
+                            try:
+                                await asyncio.to_thread(depth_engine.force_restart)
+                            except Exception as rec_exc:
+                                logger.warning("Depth force_restart failed for %s: %s", sym, rec_exc)
+                            last_depth_restart = time.monotonic()
+                    else:
+                        prev_sym_rec = last_symbol_recover.get(sym)
+                        if prev_sym_rec is None or (now_rec - prev_sym_rec) >= 30.0:
+                            last_symbol_recover[sym] = now_rec
+                            ok: Any = False
+                            try:
+                                ok = await asyncio.to_thread(depth_engine.resubscribe_symbol, sym)
+                            except Exception as rec_exc:
+                                logger.warning("Depth resubscribe failed for %s: %s", sym, rec_exc)
+                            last_symbol_recover[sym] = time.monotonic()
+                            if ok is not True and (
+                                last_depth_restart is None or (time.monotonic() - last_depth_restart) >= 60.0
+                            ):
+                                last_depth_restart = time.monotonic()
+                                try:
+                                    await asyncio.to_thread(depth_engine.force_restart)
+                                except Exception as rec_exc:
+                                    logger.warning("Depth force_restart failed for %s: %s", sym, rec_exc)
+                                last_depth_restart = time.monotonic()
+
                 if sym.upper() not in entry_set:
                     return
 
@@ -993,37 +1132,10 @@ async def trading_engine_loop(
                             "stale" if depth_stale else "waiting",
                         )
                     last_diag_sent.pop(sym, None)
-
-                    if state.is_running and has_creds:
-                        if depth_stale:
-                            now_rec = time.monotonic()
-                            previous_warning = last_depth_stale_warning.get(sym)
-                            if previous_warning is None or now_rec - previous_warning >= 30.0:
-                                logger.warning("Depth stream stale for %s; skipping new entry", sym)
-                                last_depth_stale_warning[sym] = now_rec
-                            supports_per_sym = (
-                                (isinstance(DepthCacheEngine, type) and isinstance(depth_engine, DepthCacheEngine))
-                                or "resubscribe_symbol" in getattr(depth_engine, "__dict__", {})
-                            )
-                            if not supports_per_sym:
-                                if last_depth_restart is None or (now_rec - last_depth_restart) >= 60.0:
-                                    await asyncio.to_thread(depth_engine.force_restart)
-                                    last_depth_restart = time.monotonic()
-                            else:
-                                prev_sym_rec = last_symbol_recover.get(sym)
-                                if prev_sym_rec is None or (now_rec - prev_sym_rec) >= 30.0:
-                                    ok = await asyncio.to_thread(depth_engine.resubscribe_symbol, sym)
-                                    last_symbol_recover[sym] = time.monotonic()
-                                    if ok is not True and (
-                                        last_depth_restart is None or (time.monotonic() - last_depth_restart) >= 60.0
-                                    ):
-                                        await asyncio.to_thread(depth_engine.force_restart)
-                                        last_depth_restart = time.monotonic()
-                    return
-                if not has_book:
                     return
 
-                latest_vol, avg_vol = volume_stats_cache.get(sym, (0.0, 0.0))
+                with vol_lock_ctx:
+                    latest_vol, avg_vol = volume_stats_cache.get(sym, (0.0, 0.0))
                 eff_strat = get_effective_strategy(strategy_cfg, sym)
                 raw_knife_lb = getattr(eff_strat, "knife_guard_lookback_bars", 20)
                 knife_lb = (
@@ -1055,14 +1167,7 @@ async def trading_engine_loop(
                             if isinstance(c, dict) and c.get("close") is not None
                         ]
                         completed_closes = completed_closes_list if completed_closes_list else None
-                        high_24h = max(
-                            (
-                                Decimal(str(c.get("high")))
-                                for c in candles
-                                if isinstance(c, dict) and c.get("high") is not None
-                            ),
-                            default=None,
-                        )
+                        high_24h = _compute_candle_high_24h(candles)
                         recent_high = max(
                             (
                                 Decimal(str(c.get("high")))
@@ -1175,12 +1280,22 @@ async def trading_engine_loop(
                             corr_blocked = False
                             corr_detail = ""
                             open_positions = executor.state.get_positions()
-                            if corr_enabled and open_positions and candles:
+                            pending_syms: set[str] = set()
+                            get_pending_syms = getattr(executor, "get_pending_entry_symbols", None)
+                            if callable(get_pending_syms):
+                                raw_pending = get_pending_syms()
+                                if isinstance(raw_pending, (set, list, tuple)):
+                                    pending_syms = {str(s).strip().upper() for s in raw_pending if s}
+                            exposure_syms = {
+                                str(open_pos.get("symbol", "")).strip().upper()
+                                for open_pos in (open_positions or ())
+                                if isinstance(open_pos, dict) and open_pos.get("symbol")
+                            } | pending_syms
+                            exposure_syms.discard("")
+                            exposure_syms.discard(sym)
+                            if corr_enabled and exposure_syms and candles:
                                 open_closes_map: dict[str, list[tuple[int, float]]] = {}
-                                for open_pos in open_positions:
-                                    open_sym = str(open_pos.get("symbol", "")).upper()
-                                    if not open_sym or open_sym == sym:
-                                        continue
+                                for open_sym in sorted(exposure_syms):
                                     open_c = state.get_candles(open_sym) or []
                                     closed_open = open_c[:-1] if len(open_c) > 1 else open_c
                                     if closed_open:
@@ -1452,6 +1567,7 @@ async def run_bot() -> int:
         )
         filters = SymbolFilterCache(rest_client=raw_rest_client)
         volume_stats_cache: dict[str, tuple[float, float]] = {}
+        volume_stats_lock = threading.Lock()
         htf_closes_cache: dict[str, list[Decimal]] = {}
         htf_lock = threading.Lock()
         htf_last_open_ts: dict[tuple[str, str], int] = {}
@@ -1464,6 +1580,7 @@ async def run_bot() -> int:
                 htf_closes_cache,
                 htf_lock=htf_lock,
                 htf_last_open_ts=htf_last_open_ts,
+                volume_stats_lock=volume_stats_lock,
             )
             if enable_ws_klines
             else None
@@ -1794,6 +1911,7 @@ async def run_bot() -> int:
                 system_state,
                 volume_stats_cache,
                 initial_monitored,
+                volume_stats_lock,
             )
         except Exception as exc:
             logger.warning("Failed to load initial klines: %s", exc)
@@ -1908,6 +2026,7 @@ async def run_bot() -> int:
                 depth_engine=depth_engine,
                 htf_lock=htf_lock,
                 htf_last_open_ts=htf_last_open_ts,
+                volume_stats_lock=volume_stats_lock,
             ),
             name="kline_refresh_loop",
         )
@@ -1928,6 +2047,7 @@ async def run_bot() -> int:
                 htf_closes_cache=htf_closes_cache,
                 htf_lock=htf_lock,
                 htf_last_open_ts=htf_last_open_ts,
+                volume_stats_lock=volume_stats_lock,
             ),
             name="trading_engine_loop",
         )

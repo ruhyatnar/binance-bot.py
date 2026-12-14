@@ -62,6 +62,8 @@ class CusumDriftMonitor:
             self.hard_threshold_h = max(0.0, float(hard_threshold_h))
             norm_act = str(action or "throttle").strip().lower()
             self.action = norm_act if norm_act in _VALID_ACTIONS else "throttle"
+            if self.action == "alert_only":
+                self._latched_paused = False
             self._status = self._evaluate_status_locked()
 
     @staticmethod
@@ -77,6 +79,12 @@ class CusumDriftMonitor:
 
     def _evaluate_status_locked(self) -> str:
         if not self.enabled:
+            return "NORMAL"
+        if self.action == "alert_only":
+            if (self.hard_threshold_h > 0.0 and self._cusum_stat >= self.hard_threshold_h) or (
+                self._cusum_stat >= self.threshold_h
+            ):
+                return "ALERT"
             return "NORMAL"
         if self._latched_paused:
             return "PAUSED"
@@ -157,7 +165,7 @@ class CusumDriftMonitor:
 
     def is_paused(self) -> bool:
         with self._lock:
-            return self.enabled and self._status == "PAUSED"
+            return self.enabled and self.action != "alert_only" and self._status == "PAUSED"
 
     def reset(self, now: Optional[float] = None) -> dict[str, Any]:
         ts = time.time() if now is None else float(now)

@@ -101,10 +101,10 @@ def test_htf_non_lookahead_ignores_unclosed_htf_candle() -> None:
     res_bull = run_backtest(base, cfg, fee_rate=Decimal("0"), htf_candles=htf_bull_only)
     res_crash = run_backtest(base, cfg, fee_rate=Decimal("0"), htf_candles=htf_crash_later)
 
-    # First trade opens at idx=9 using only completed H0..H2 -> identical entry in both!
+    # First trade opens at idx=9 close using only completed H0..H2 -> identical entry in both!
     assert len(res_bull["trades"]) >= 1
     assert len(res_crash["trades"]) >= 1
-    assert res_bull["trades"][0]["entry_time"] == res_crash["trades"][0]["entry_time"] == t0 + 9 * m5
+    assert res_bull["trades"][0]["entry_time"] == res_crash["trades"][0]["entry_time"] == t0 + 10 * m5 - 1
 
     # Conversely, if H2 itself hasn't closed by idx=9, idx=9 cannot peek into H2 either:
     htf_delayed = [
@@ -250,6 +250,7 @@ def test_quant_validation_erfinv_dsr_monte_carlo_and_wfo(tmp_path, capsys) -> No
     cfile.write_text(json.dumps(candles), encoding="utf-8")
     rc = backtest_cli_main([
         "--symbol", "BTCUSDT",
+        "--config", "config/config.example.yaml",
         "--input", str(cfile),
         "--wfo", "3",
         "--monte-carlo", "100",
@@ -317,3 +318,131 @@ def test_strategy_cold_start_guard_and_chase_breakout_option() -> None:
     ok_breakout, _ = check_chase_guard(Decimal("101"), Decimal("100"), Decimal("1.0"), allow_breakout=True)
     assert ok_legacy is False
     assert ok_breakout is True
+
+
+def test_w3_4_wfo_embargo_zero_blocks_warmup_trade_contamination() -> None:
+    """Even with embargo_ms=0, spikes in prepended warmup bars must never open trades or poison OOS state."""
+    t0 = 1_700_000_000_000
+    m5 = 300_000
+    # 120 bars with is_ratio=0.5, n_windows=2 -> step=40, is_len=40 (Fold 1: IS [0:40], OOS [40:80])
+    candles = [_bar(t0 + i * m5, "100.0", "100.1", "99.9", "100.0") for i in range(120)]
+    # IS spike so IS finds trades cleanly
+    candles[10] = _bar(t0 + 10 * m5, "100.0", "103.5", "100.0", "103.0")
+    candles[11] = _bar(t0 + 11 * m5, "103.0", "108.5", "103.0", "108.0")
+    candles[12] = _bar(t0 + 12 * m5, "108.0", "108.0", "100.0", "100.0")
+    # Warmup spike RIGHT BEFORE Fold 1 OOS start (bar 38->39): would open a position & stay open across bar 40
+    # if warmup entries were not gated by entry_start_ts_ms!
+    candles[38] = _bar(t0 + 38 * m5, "100.0", "100.1", "99.9", "100.0")
+    candles[39] = _bar(t0 + 39 * m5, "100.0", "104.0", "100.0", "103.5")
+    # OOS Fold 1 immediate breakout right at bar 40->41 -> TP at bar 42!
+    candles[40] = _bar(t0 + 40 * m5, "103.5", "103.6", "103.4", "103.5")
+    candles[41] = _bar(t0 + 41 * m5, "103.5", "107.0", "103.5", "106.5")  # +2.9% inside OOS!
+    candles[42] = _bar(t0 + 42 * m5, "106.5", "113.0", "106.5", "112.0")  # hits +4% TP!
+    candles[43] = _bar(t0 + 43 * m5, "112.0", "112.0", "100.0", "100.0")
+
+    cfg = _base_config(gain_threshold_pct=2.0, window_seconds=300)
+    cfg.risk.symbol_cooldown_seconds = 3600  # Long cooldown would block bar 41 if warmup bar 39 entered!
+
+    wfo = run_walk_forward_optimization(
+        candles,
+        cfg,
+        param_grid=[{"gain_threshold_pct": 2.0}],
+        n_windows=2,
+        is_ratio=0.5,
+        warmup_bars=10,
+        embargo_ms=0,
+        monte_carlo_runs=20,
+    )
+    assert wfo["status"] == "ok"
+    fold1 = wfo["windows"][0]
+    assert fold1["oos_start_ms"] == t0 + 40 * m5
+    # Bar 39's warmup spike did NOT hold a position across bar 40, so bar 41's genuine OOS entry executed & won!
+    assert fold1["oos_trades"] == 1
+    assert fold1["oos_wins"] == 1
+    assert fold1["oos_net_pnl"] > 0.0
+
+
+def test_w3_4_wfo_annualized_wfe_calmar_invariant_to_fold_duration_ratio(monkeypatch) -> None:
+    """Annualized WFE Calmar is invariant to IS/OOS fold duration ratio for equal daily return & drawdown."""
+    import strategy.validation as val_mod
+
+    t0 = 1_700_000_000_000
+    day_ms = 86_400_000
+    # 200 daily candles
+    candles = [_bar(t0 + i * day_ms, "100", "101", "99", "100") for i in range(200)]
+    cfg = _base_config(gain_threshold_pct=2.0, window_seconds=300)
+
+    def _constant_daily_return_bt(slice_candles, _cfg, **kwargs):
+        # Emit identical daily return rate (+0.2 USDT/day on 100 USDT base) & fixed 2.0 USDT drawdown
+        # over the active slice span (after entry_start_ts_ms if provided).
+        start_ms = kwargs.get("entry_start_ts_ms")
+        active = [c for c in slice_candles if start_ms is None or int(c["open_time"]) >= start_ms]
+        n_days = max(1, len(active))
+        total_net = 0.2 * n_days
+        # Trade sequence: +total_net/2 + 2, -2 (exact 2.0 DD), +total_net/2 -> net == total_net, max_dd == 2.0
+        entry_ts = int(active[0]["open_time"])
+        exit_ts = int(active[-1]["open_time"])
+        trades = [
+            {"entry_time": entry_ts, "exit_time": exit_ts, "pnl": total_net * 0.5 + 2.0},
+            {"entry_time": entry_ts, "exit_time": exit_ts, "pnl": -2.0},
+            {"entry_time": entry_ts, "exit_time": exit_ts, "pnl": total_net * 0.5},
+        ]
+        return {
+            "total_trades": len(trades),
+            "net_pnl": total_net,
+            "trades": trades,
+            "trade_returns": [t["pnl"] / 100.0 for t in trades],
+        }
+
+    monkeypatch.setattr(val_mod, "run_backtest", _constant_daily_return_bt)
+
+    # 1:1 IS:OOS ratio (is_ratio=0.5) vs 3:1 IS:OOS ratio (is_ratio=0.75)
+    wfo_50 = val_mod.run_walk_forward_optimization(
+        candles, cfg, param_grid=[{}], n_windows=2, is_ratio=0.5, warmup_bars=10, monte_carlo_runs=10
+    )
+    wfo_75 = val_mod.run_walk_forward_optimization(
+        candles, cfg, param_grid=[{}], n_windows=2, is_ratio=0.75, warmup_bars=10, monte_carlo_runs=10
+    )
+    assert wfo_50["wfe"] == pytest.approx(1.0, abs=1e-3)
+    assert wfo_75["wfe"] == pytest.approx(1.0, abs=1e-3)
+
+    # Zero-drawdown constant daily return -> still invariant (wfe == 1.0)
+    def _zero_dd_bt(slice_candles, _cfg, **kwargs):
+        start_ms = kwargs.get("entry_start_ts_ms")
+        active = [c for c in slice_candles if start_ms is None or int(c["open_time"]) >= start_ms]
+        n_days = max(1, len(active))
+        entry_ts = int(active[0]["open_time"])
+        exit_ts = int(active[-1]["open_time"])
+        pnl = 0.2 * n_days
+        return {
+            "total_trades": 1,
+            "net_pnl": pnl,
+            "trades": [{"entry_time": entry_ts, "exit_time": exit_ts, "pnl": pnl}],
+            "trade_returns": [pnl / 100.0],
+        }
+
+    monkeypatch.setattr(val_mod, "run_backtest", _zero_dd_bt)
+    wfo_zero_dd = val_mod.run_walk_forward_optimization(
+        candles, cfg, param_grid=[{}], n_windows=2, is_ratio=0.75, warmup_bars=10, monte_carlo_runs=10
+    )
+    assert wfo_zero_dd["wfe"] == pytest.approx(1.0, abs=1e-3)
+
+    # Non-positive IS Calmar -> wfe cleanly returns 0.0 (no division-by-negative sign inversion)
+    def _neg_is_bt(slice_candles, _cfg, **kwargs):
+        start_ms = kwargs.get("entry_start_ts_ms")
+        active = [c for c in slice_candles if start_ms is None or int(c["open_time"]) >= start_ms]
+        entry_ts = int(active[0]["open_time"])
+        exit_ts = int(active[-1]["open_time"])
+        return {
+            "total_trades": 1,
+            "net_pnl": -5.0,
+            "trades": [{"entry_time": entry_ts, "exit_time": exit_ts, "pnl": -5.0}],
+            "trade_returns": [-0.05],
+        }
+
+    monkeypatch.setattr(val_mod, "run_backtest", _neg_is_bt)
+    wfo_neg = val_mod.run_walk_forward_optimization(
+        candles, cfg, param_grid=[{}], n_windows=2, is_ratio=0.75, warmup_bars=10, monte_carlo_runs=10
+    )
+    assert wfo_neg["wfe"] == 0.0
+

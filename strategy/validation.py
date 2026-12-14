@@ -285,6 +285,33 @@ def _score_trades(
     return (net / dd_denom) * sample_factor
 
 
+def _annualized_calmar(
+    trades: list[dict[str, Any]],
+    base_capital: float,
+    span_ms: int,
+) -> float:
+    """Compute annualized Calmar ratio over exact chronological fold span in years."""
+    if not trades:
+        return 0.0
+    pnls = [float(t.get("pnl", 0.0)) for t in trades]
+    net = sum(pnls)
+    base = max(1e-6, float(base_capital))
+    span_years = max(float(max(0, span_ms)) / (365.0 * 86_400_000.0), 1.0 / 365.0)
+    ann_return_rate = (net / base) / span_years
+    eq = base
+    peak = base
+    max_dd = 0.0
+    for p in pnls:
+        eq += p
+        if eq > peak:
+            peak = eq
+        dd = peak - eq
+        if dd > max_dd:
+            max_dd = dd
+    dd_rate = max(max_dd / base, 0.005)
+    return ann_return_rate / dd_rate
+
+
 def _default_param_grid(config: AppConfig) -> list[dict[str, Any]]:
     base_gain = float(config.strategy.gain_threshold_pct)
     base_tp = float(config.risk.take_profit_pct)
@@ -379,8 +406,8 @@ def run_walk_forward_optimization(
         {"time": int(candles[is_len]["open_time"]) // 1000, "equity": 0.0}
     ]
     trial_sharpes: list[float] = []
-    is_scores: list[float] = []
-    oos_scores: list[float] = []
+    is_calmars: list[float] = []
+    oos_calmars: list[float] = []
     fold_plateau_scores: list[float] = []
 
     for k in range(folds):
@@ -390,10 +417,10 @@ def run_walk_forward_optimization(
         oos_end = (oos_start + step) if k < folds - 1 else n
 
         is_slice = candles[is_start:is_end]
-        oos_cutoff_ms = int(candles[is_end]["open_time"])
+        oos_start_ms = int(candles[is_end]["open_time"])
         is_entry_filter = entry_filter
         if embargo_ms:
-            is_entry_filter = lambda timestamp, cutoff=oos_cutoff_ms: (
+            is_entry_filter = lambda timestamp, cutoff=oos_start_ms: (
                 timestamp < cutoff - embargo_ms
                 and (entry_filter is None or entry_filter(timestamp))
             )
@@ -407,6 +434,8 @@ def run_walk_forward_optimization(
         best_is_score = -1e18
         best_is_pnl = 0.0
         best_is_trades = 0
+        best_is_trade_list: list[dict[str, Any]] = []
+        best_is_quote = quote_usdt
         positive_in_fold = 0
 
         for combo in combos:
@@ -437,15 +466,17 @@ def run_walk_forward_optimization(
                 best_combo = combo
                 best_is_pnl = float(res_is["net_pnl"])
                 best_is_trades = int(res_is["total_trades"])
+                best_is_trade_list = list(res_is["trades"])
+                best_is_quote = float(cand_cfg.risk.order_quote_usdt)
 
         fold_plateau_scores.append((positive_in_fold / len(combos)) * 100.0)
 
         warm_start = max(0, oos_start - max(0, int(warmup_bars)))
         oos_slice = candles[warm_start:oos_end]
-        oos_cutoff_ms = int(candles[oos_start]["open_time"])
+        oos_cutoff_ms = oos_start_ms + max(0, embargo_ms)
         oos_entry_filter = entry_filter
         if embargo_ms:
-            oos_entry_filter = lambda timestamp, cutoff=oos_cutoff_ms: (
+            oos_entry_filter = lambda timestamp, cutoff=oos_start_ms: (
                 timestamp >= cutoff + embargo_ms + max_decision_offset_ms
                 and (entry_filter is None or entry_filter(timestamp))
             )
@@ -466,11 +497,12 @@ def run_walk_forward_optimization(
             simulate_grid_tp=simulate_grid_tp,
             simulate_limit_entry=simulate_limit_entry,
             entry_filter=oos_entry_filter,
+            entry_start_ts_ms=oos_cutoff_ms,
         )
         oos_trades = [
             t
             for t in res_oos_full["trades"]
-            if int(t["entry_time"]) >= oos_cutoff_ms + embargo_ms
+            if int(t["entry_time"]) >= oos_cutoff_ms
         ]
         oos_pnls = [float(t["pnl"]) for t in oos_trades]
         oos_net = sum(oos_pnls)
@@ -482,6 +514,18 @@ def run_walk_forward_optimization(
             empty_score=0.0,
         )
 
+        is_span_ms = max(
+            main_step_ms,
+            (int(candles[is_end - 1]["open_time"]) + main_step_ms - max(0, embargo_ms))
+            - int(candles[is_start]["open_time"]),
+        )
+        oos_span_ms = max(
+            main_step_ms,
+            (int(candles[oos_end - 1]["open_time"]) + main_step_ms) - oos_cutoff_ms,
+        )
+        is_calmar = _annualized_calmar(best_is_trade_list, best_is_quote, is_span_ms) if best_is_trades > 0 else 0.0
+        oos_calmar = _annualized_calmar(oos_trades, float(frozen_cfg.risk.order_quote_usdt), oos_span_ms)
+
         for t in oos_trades:
             stitched_trades.append(t)
             stitched_equity += float(t["pnl"])
@@ -492,21 +536,23 @@ def run_walk_forward_optimization(
             else:
                 stitched_curve.append({"time": t_sec, "equity": eq_val})
 
-        is_scores.append(best_is_score if best_is_trades > 0 else 0.0)
-        oos_scores.append(oos_score)
+        is_calmars.append(is_calmar)
+        oos_calmars.append(oos_calmar)
         windows_report.append({
             "window": k + 1,
             "is_start_ms": int(candles[is_start]["open_time"]),
-            "oos_start_ms": oos_cutoff_ms,
+            "oos_start_ms": oos_start_ms,
             "oos_end_ms": int(candles[oos_end - 1]["open_time"]),
             "best_params": best_combo,
             "is_trades": best_is_trades,
             "is_score": round(best_is_score, 4),
+            "is_calmar": round(is_calmar, 4),
             "is_net_pnl": round(best_is_pnl, 4),
             "oos_trades": len(oos_trades),
             "oos_wins": oos_wins,
             "oos_win_rate_pct": round((oos_wins / len(oos_trades) * 100.0) if oos_trades else 0.0, 2),
             "oos_score": round(oos_score, 4),
+            "oos_calmar": round(oos_calmar, 4),
             "oos_net_pnl": round(oos_net, 4),
         })
 
@@ -535,8 +581,8 @@ def run_walk_forward_optimization(
     gross_losses = abs(sum(p for p in oos_pnls_all if p < 0))
     pf = round(gross_wins / gross_losses, 3) if gross_losses > 0 else (None if gross_wins > 0 else 0.0)
 
-    mean_is = sum(is_scores) / len(is_scores) if is_scores else 0.0
-    mean_oos = sum(oos_scores) / len(oos_scores) if oos_scores else 0.0
+    mean_is = sum(is_calmars) / len(is_calmars) if is_calmars else 0.0
+    mean_oos = sum(oos_calmars) / len(oos_calmars) if oos_calmars else 0.0
     wfe = round((mean_oos / mean_is), 4) if mean_is > 1e-9 else 0.0
 
     _, _, _, _ = _sample_moments(trial_sharpes)

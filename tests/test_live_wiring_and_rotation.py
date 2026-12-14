@@ -156,7 +156,7 @@ def test_trading_engine_loop_wires_filters_and_btc_price(monkeypatch):
     assert scanner.evaluate.called
     kwargs = scanner.evaluate.call_args.kwargs
     assert kwargs["completed_closes"] == [Decimal("49000"), Decimal("49500")]
-    assert kwargs["high_24h"] == Decimal("50200")
+    assert kwargs["high_24h"] is None
     assert kwargs["recent_high"] == Decimal("50200")
 
 
@@ -283,7 +283,7 @@ def test_trading_engine_loop_handles_malformed_candles_without_keyerror(monkeypa
     assert scanner.evaluate.called
     kwargs = scanner.evaluate.call_args.kwargs
     assert kwargs["completed_closes"] == [Decimal("2010")]
-    assert kwargs["high_24h"] == Decimal("2060")
+    assert kwargs["high_24h"] is None
     assert kwargs["recent_high"] == Decimal("2060")
 
 

@@ -91,6 +91,7 @@ def _evaluate_bar_exit(
     exact_trigger_fills: bool = True,
     grid_tp_cb: Callable[[Decimal, Decimal | None, int], bool] | None = None,
     trailing_amend_step_pct: Decimal = Decimal("0"),
+    close_ts_ms: int | None = None,
 ) -> tuple[bool, str, Decimal, Decimal, Decimal]:
     """Evaluate intrabar low -> grid_tp -> high -> close consistently.
 
@@ -150,7 +151,7 @@ def _evaluate_bar_exit(
         high_water_mark=hwm,
         sl_price=sl_price,
         opened_at_ts=entry_ts_ms / 1000.0,
-        now_ts=bar_ts_ms / 1000.0,
+        now_ts=(close_ts_ms if close_ts_ms is not None else bar_ts_ms) / 1000.0,
         time_stop_seconds=time_stop_seconds,
         **common,
     )
@@ -189,6 +190,8 @@ def run_backtest(
     exact_trigger_fills: bool = True,
     simulate_limit_entry: bool = False,
     entry_filter: Callable[[int], bool] | None = None,
+    entry_start_ts_ms: int | None = None,
+    initial_capital: float | Decimal | None = None,
 ) -> dict[str, Any]:
     """Replay historical candles deterministically and compute performance metrics."""
     if not candles:
@@ -212,6 +215,9 @@ def run_backtest(
             "avg_hold_seconds": 0.0,
             "exposure_pct": 0.0,
             "total_fees_paid": _ZERO,
+            "window_clamped": False,
+            "effective_window_seconds": float(config.strategy.window_seconds),
+            "equity_depleted": False,
             "trade_returns": [],
             "trades": [],
             "equity_curve": [],
@@ -234,12 +240,13 @@ def run_backtest(
     ]
     positive_deltas = [d for d in deltas if d > 0]
     bar_interval_ms = min(positive_deltas) if positive_deltas else 0
-    effective_window_ms = max(window_ms, bar_interval_ms * 2)
-    if effective_window_ms > window_ms:
+    effective_window_ms = max(window_ms, bar_interval_ms)
+    window_clamped = bar_interval_ms > 0 and window_ms < bar_interval_ms
+    if window_clamped:
         logger.debug(
-            "Backtest window_ms (%d) < 2x bar_interval_ms (%d); using effective_window_ms=%d",
+            "Backtest window_ms (%d) < bar_interval_ms (%d); using effective_window_ms=%d",
             window_ms,
-            bar_interval_ms * 2,
+            bar_interval_ms,
             effective_window_ms,
         )
     quote_usdt = _to_decimal(risk.order_quote_usdt)
@@ -317,7 +324,22 @@ def run_backtest(
         {"time": int(candles[0]["open_time"]) // 1000, "equity": 0.0}
     ]
     bar_period_returns: list[float] = []
-    equity_base = quote_usdt if quote_usdt > _ZERO else Decimal("100")
+    if initial_capital is not None:
+        if isinstance(initial_capital, bool):
+            raise ValueError(f"initial_capital must be > 0, got {initial_capital!r}")
+        cap_dec = _to_decimal(initial_capital)
+        if not cap_dec.is_finite() or cap_dec <= _ZERO:
+            raise ValueError(f"initial_capital must be > 0, got {initial_capital!r}")
+        equity_base = cap_dec
+    else:
+        equity_base = quote_usdt if quote_usdt > _ZERO else Decimal("100")
+    equity_depleted = False
+
+    max_bars_24h = max(1, int(86_400_000 // bar_interval_ms)) if bar_interval_ms > 0 else 1
+    knife_lb = max(1, int(getattr(strat, "knife_guard_lookback_bars", 20) or 20))
+    chase_high_dq: deque[tuple[int, Decimal]] = deque()
+    knife_high_dq: deque[tuple[int, Decimal]] = deque()
+    prior_24h_start = 0
 
     min_vol_mult = _to_decimal(getattr(strat, "min_volume_multiplier", 0.0))
     max_fee_pct = _to_decimal(getattr(strat, "max_fee_to_target_pct", 0.0))
@@ -538,6 +560,29 @@ def run_backtest(
                 d_end += 1
             d_cursor = d_end
 
+        if idx >= 1:
+            prev_idx = idx - 1
+            prev_high = all_highs[prev_idx]
+            if strat.chase_guard_pct > 0:
+                while chase_high_dq and chase_high_dq[-1][1] <= prev_high:
+                    chase_high_dq.pop()
+                chase_high_dq.append((prev_idx, prev_high))
+                min_24h_idx = max(0, idx - max_bars_24h)
+                if prior_24h_start < min_24h_idx:
+                    prior_24h_start = min_24h_idx
+                if bar_interval_ms > 0:
+                    while prior_24h_start < prev_idx and (ts - all_ts[prior_24h_start]) > 86_400_000:
+                        prior_24h_start += 1
+                while chase_high_dq and chase_high_dq[0][0] < prior_24h_start:
+                    chase_high_dq.popleft()
+            if strat.knife_guard_pct > 0:
+                while knife_high_dq and knife_high_dq[-1][1] <= prev_high:
+                    knife_high_dq.pop()
+                knife_high_dq.append((prev_idx, prev_high))
+                min_knife_idx = max(0, idx - knife_lb)
+                while knife_high_dq and knife_high_dq[0][0] < min_knife_idx:
+                    knife_high_dq.popleft()
+
         window_prices.append((ts, close_price))
         cutoff = ts - effective_window_ms
         while window_prices and window_prices[0][0] < cutoff:
@@ -569,7 +614,7 @@ def run_backtest(
                         atr_val_fb = all_atrs[atr_idx_fb] if 0 <= atr_idx_fb < len(all_atrs) else None
                         _open_simulated_position(
                             close_price * (Decimal("1") + slippage_rate),
-                            ts,
+                            bar_close_ts,
                             fee_rate,
                             atr_val=atr_val_fb,
                         )
@@ -584,8 +629,15 @@ def run_backtest(
                         pending_limit["limit_price"] = reprice_px
 
         def _append_bar_return() -> None:
-            denom = equity_base + bar_eq_before
-            bar_period_returns.append(float((current_equity - bar_eq_before) / denom) if denom > _ZERO else 0.0)
+            nonlocal equity_depleted
+            total_eq_before = max(_ZERO, equity_base + bar_eq_before)
+            total_eq_after = max(_ZERO, equity_base + current_equity)
+            if total_eq_after <= _ZERO:
+                equity_depleted = True
+            if total_eq_before <= _ZERO:
+                bar_period_returns.append(0.0)
+            else:
+                bar_period_returns.append(float((total_eq_after - total_eq_before) / total_eq_before))
 
         if in_position:
             bars_in_position += 1
@@ -658,17 +710,25 @@ def run_backtest(
                     exact_trigger_fills=exact_trigger_fills,
                     grid_tp_cb=_try_grid_tp if grid_steps else None,
                     trailing_amend_step_pct=trailing_amend_step_pct,
+                    close_ts_ms=bar_close_ts,
                 )
                 if should_exit and reason != "__GRID_FINAL__":
-                    _record_exit(exit_price, ts, reason)
+                    _record_exit(exit_price, bar_close_ts if reason == "time_stop" else ts, reason)
             _append_bar_return()
             continue
 
-        if pending_limit is not None or idx == last_idx or ts - last_exit_ts < cooldown_ms or len(window_prices) < 2:
+        if (
+            pending_limit is not None
+            or idx == last_idx
+            or (cooldown_ms > 0 and (bar_close_ts - last_exit_ts) < cooldown_ms)
+            or len(window_prices) < 2
+        ):
             _append_bar_return()
             continue
 
         if min_vol_mult > _ZERO and idx >= 1:
+            # At bar `idx` close, `volume` is the latest closed bar (aligned with live
+            # `main._compute_volume_stats` comparing latest closed bar against prior `vol_lb` closed bars).
             prev_vols = all_volumes[max(0, idx - vol_lb):idx]
             avg_vol = sum(prev_vols, _ZERO) / Decimal(len(prev_vols))
             if avg_vol <= _ZERO or (volume / avg_vol) < min_vol_mult:
@@ -706,10 +766,14 @@ def run_backtest(
                     continue
 
         if strat.chase_guard_pct > 0:
-            recent_high = max(p for _, p in window_prices)
+            prior_span_ms = (all_ts[idx - 1] - all_ts[prior_24h_start]) if (idx - 1) > prior_24h_start else 0
+            high_24h = chase_high_dq[0][1] if (chase_high_dq and prior_span_ms >= 12 * 3_600_000) else None
+            if high_24h is None:
+                _append_bar_return()
+                continue
             ok, _ = check_chase_guard(
                 close_price,
-                max(recent_high, high_price),
+                high_24h,
                 _to_decimal(strat.chase_guard_pct),
                 allow_breakout=chase_allow_breakout,
             )
@@ -718,7 +782,10 @@ def run_backtest(
                 continue
 
         if strat.knife_guard_pct > 0:
-            recent_high = max(p for _, p in window_prices)
+            if not knife_high_dq:
+                _append_bar_return()
+                continue
+            recent_high = knife_high_dq[0][1]
             ok, _ = check_knife_guard(close_price, recent_high, _to_decimal(strat.knife_guard_pct))
             if not ok:
                 _append_bar_return()
@@ -768,6 +835,10 @@ def run_backtest(
                 _append_bar_return()
                 continue
 
+        if entry_start_ts_ms is not None and bar_close_ts < entry_start_ts_ms:
+            _append_bar_return()
+            continue
+
         if entry_filter is not None and not entry_filter(bar_close_ts):
             _append_bar_return()
             continue
@@ -783,7 +854,7 @@ def run_backtest(
             atr_val_cur = all_atrs[atr_idx_cur] if 0 <= atr_idx_cur < len(all_atrs) else None
             _open_simulated_position(
                 close_price * (Decimal("1") + slippage_rate),
-                ts,
+                bar_close_ts,
                 fee_rate,
                 atr_val=atr_val_cur,
             )
@@ -791,10 +862,14 @@ def run_backtest(
 
     if in_position:
         eq_before_eod = current_equity
-        _record_exit(all_closes[-1], all_ts[-1], "end_of_data")
+        _record_exit(all_closes[-1], all_close_ts[-1], "end_of_data")
         if bar_period_returns:
-            denom = equity_base + eq_before_eod
-            bar_period_returns[-1] += float((current_equity - eq_before_eod) / denom) if denom > _ZERO else 0.0
+            eod_before = max(_ZERO, equity_base + eq_before_eod)
+            eod_after = max(_ZERO, equity_base + current_equity)
+            if eod_after <= _ZERO:
+                equity_depleted = True
+            if eod_before > _ZERO:
+                bar_period_returns[-1] += float((eod_after - eod_before) / eod_before)
 
     total_trades = len(trades_net)
     wins = sum(1 for pnl in trades_net if pnl > _ZERO)
@@ -802,7 +877,7 @@ def run_backtest(
     win_rate_pct = (Decimal(wins) / Decimal(total_trades) * _HUNDRED) if total_trades > 0 else _ZERO
     gross_pnl = sum(trades_gross, _ZERO)
     net_pnl = sum(trades_net, _ZERO)
-    return_pct = (net_pnl / quote_usdt * _HUNDRED) if quote_usdt > _ZERO else _ZERO
+    return_pct = (net_pnl / equity_base * _HUNDRED) if equity_base > _ZERO else _ZERO
 
     equity = _ZERO
     peak = _ZERO
@@ -812,14 +887,17 @@ def run_backtest(
     max_consecutive_losses = 0
     for pnl in trades_net:
         equity += pnl
+        clamped_total = max(_ZERO, equity_base + equity)
+        if clamped_total <= _ZERO:
+            equity_depleted = True
         if equity > peak:
             peak = equity
-        dd = peak - equity
+        peak_eq = max(_ZERO, equity_base + peak)
+        dd = peak_eq - clamped_total
         if dd > max_drawdown:
             max_drawdown = dd
-        peak_eq = equity_base + peak
         if peak_eq > _ZERO:
-            dd_pct = (dd / peak_eq) * _HUNDRED
+            dd_pct = min(_HUNDRED, (dd / peak_eq) * _HUNDRED)
             if dd_pct > max_drawdown_pct:
                 max_drawdown_pct = dd_pct
         if pnl < _ZERO:
@@ -853,7 +931,7 @@ def run_backtest(
         calmar_ratio = 0.0
 
     trade_returns = [
-        float(pnl / quote_usdt) if quote_usdt > _ZERO else 0.0
+        float(pnl / equity_base) if equity_base > _ZERO else 0.0
         for pnl in trades_net
     ]
     avg_hold_seconds = round(sum(hold_durations_sec) / len(hold_durations_sec), 2) if hold_durations_sec else 0.0
@@ -897,6 +975,9 @@ def run_backtest(
         "avg_hold_seconds": avg_hold_seconds,
         "exposure_pct": exposure_pct,
         "total_fees_paid": total_fees_paid,
+        "window_clamped": window_clamped,
+        "effective_window_seconds": effective_window_ms / 1000.0,
+        "equity_depleted": equity_depleted,
         "trade_returns": trade_returns,
         "trades": trades,
         "equity_curve": equity_curve,

@@ -147,8 +147,10 @@ def test_scanner_skips_out_of_order_timestamps():
     detector.evaluate("BTCUSDT", 99.9, 100.1, 10.0, 5.0, timestamp=1000.0)
     detector.evaluate("BTCUSDT", 101.9, 102.1, 10.0, 5.0, timestamp=1005.0)
 
-    # Out-of-order sample (1002.0 < 1005.0) must be skipped
-    _, metrics = detector.evaluate("BTCUSDT", 89.9, 90.1, 10.0, 5.0, timestamp=1002.0)
+    # Out-of-order sample (1002.0 < 1005.0) must be rejected immediately without firing a stale signal
+    triggered, metrics = detector.evaluate("BTCUSDT", 109.9, 110.1, 10.0, 5.0, timestamp=1002.0)
+    assert triggered is False
+    assert metrics["reason"] == "out_of_order_tick"
     samples = list(detector._samples["BTCUSDT"])
     assert [ts for ts, _ in samples] == [1000.0, 1005.0]
     assert metrics["sample_count"] == 2
@@ -444,3 +446,52 @@ def test_scanner_applies_symbol_overrides_and_custom_indicator_periods():
     )
     assert trig_eth is False
     assert met_eth["reason"] == "gain_below_threshold"
+
+
+def test_scanner_rsi_does_not_fallback_to_htf_closes_and_populates_regime() -> None:
+    # 1) max_rsi MUST fail closed when primary candles are absent even if HTF completed_closes are supplied
+    cfg_rsi = StrategyConfig(
+        window_seconds=60,
+        gain_threshold_pct=1.0,
+        min_volume_multiplier=1.0,
+        max_spread_pct=0.5,
+        max_rsi=80.0,
+        rsi_period=14,
+        enable_mtf_regime=True,
+        mtf_ema_period=5,
+        mtf_slope_bars=1,
+    )
+    det_rsi = VolatilityDetector(cfg_rsi)
+    htf_uptrend = [Decimal(str(100 + i)) for i in range(30)]
+    det_rsi.evaluate("BTCUSDT", 99.9, 100.1, 10.0, 5.0, timestamp=1000.0, completed_closes=htf_uptrend)
+    trig, met = det_rsi.evaluate(
+        "BTCUSDT", 101.9, 102.1, 10.0, 5.0, timestamp=1001.0, completed_closes=htf_uptrend, candles=None
+    )
+    assert trig is False
+    assert met["reason"] == "rsi: insufficient history"
+    assert met["regime"] == "mtf_uptrend"
+    assert met["mtf_regime"] == "mtf_uptrend"
+
+    # 2) MTF downtrend sets regime="mtf_downtrend"
+    htf_downtrend = [Decimal(str(200 - i)) for i in range(30)]
+    trig_dn, met_dn = det_rsi.evaluate(
+        "BTCUSDT", 102.9, 103.1, 10.0, 5.0, timestamp=1002.0, completed_closes=htf_downtrend, candles=None
+    )
+    assert trig_dn is False
+    assert met_dn["regime"] == "mtf_downtrend"
+    assert met_dn["mtf_regime"] == "mtf_downtrend"
+
+    # 3) MTF disabled sets regime="unfiltered"
+    cfg_unfilt = StrategyConfig(
+        window_seconds=60,
+        gain_threshold_pct=1.0,
+        min_volume_multiplier=1.0,
+        max_spread_pct=0.5,
+        enable_mtf_regime=False,
+    )
+    det_unfilt = VolatilityDetector(cfg_unfilt)
+    det_unfilt.evaluate("ETHUSDT", 99.9, 100.1, 10.0, 5.0, timestamp=1000.0)
+    trig_u, met_u = det_unfilt.evaluate("ETHUSDT", 101.9, 102.1, 10.0, 5.0, timestamp=1001.0)
+    assert trig_u is True
+    assert met_u["regime"] == "unfiltered"
+    assert met_u["mtf_regime"] == "unfiltered"

@@ -32,7 +32,7 @@ def _make_cfg(token: str = "test-admin-token-123", push_interval: float = 0.25) 
     return AppConfig(
         exchange=ExchangeConfig(testnet=True, symbols=["BTCUSDT", "SOLUSDT"]),
         strategy=StrategyConfig(),
-        risk=RiskConfig(paper_trading=True, stop_loss_pct=1.5, take_profit_pct=3.0),
+        risk=RiskConfig(paper_trading=True, stop_loss_pct=1.5, take_profit_pct=5.0),
         server=ServerConfig(host="127.0.0.1", port=8000, ws_push_interval_seconds=push_interval),
         database=DatabaseConfig(path=":memory:"),
         screener=ScreenerConfig(),
@@ -183,7 +183,7 @@ def test_ws_stream_delta_mode_full_compat_and_instant_config_wake(tmp_path: Path
         resp = client.patch(
             "/api/v1/config",
             headers=headers,
-            json={"strategy": {"kline_interval": "5m"}, "risk": {"take_profit_pct": 4.2}},
+            json={"strategy": {"kline_interval": "5m"}, "risk": {"take_profit_pct": 5.2}},
         )
         assert resp.status_code == 200
         body = resp.json()
@@ -197,7 +197,7 @@ def test_ws_stream_delta_mode_full_compat_and_instant_config_wake(tmp_path: Path
         assert frame2["config_version"] == 2
         assert frame2["kline_interval"] == "5m"
         assert frame2["config"]["strategy"]["kline_interval"] == "5m"
-        assert frame2["config"]["risk"]["take_profit_pct"] == 4.2
+        assert frame2["config"]["risk"]["take_profit_pct"] == 5.2
         assert "logs" not in frame2
 
 

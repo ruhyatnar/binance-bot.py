@@ -277,3 +277,90 @@ def test_mode_scoped_instance_lock_custom_shadow_scope(tmp_path: Path):
         )
         with pytest.raises(RuntimeError, match="already holding lock"):
             lock_dup.acquire()
+
+
+def test_correlation_guard_checks_pending_entry_symbols(tmp_path: Path, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(main_module, "_ENGINE_POLL_INTERVAL_SECONDS", 0.01)
+
+    cfg = AppConfig(
+        exchange=ExchangeConfig(testnet=True, symbols=["BTCUSDT", "ETHUSDT"]),
+        strategy=StrategyConfig(
+            correlation_guard_enabled=True,
+            max_portfolio_correlation=0.85,
+            correlation_lookback_bars=36,
+        ),
+        risk=RiskConfig(paper_trading=True, max_open_positions=3),
+        server=ServerConfig(),
+        database=DatabaseConfig(path=str(tmp_path / "corr_pending.db")),
+    )
+    db = DatabaseManager(cfg.database.path)
+    try:
+        state = SystemState()
+        state.is_running = True
+        state.set_symbol_sets(["ETHUSDT"], [], ["ETHUSDT"])
+
+        # Perfectly correlated 45-bar candle series on BTCUSDT (pending) and ETHUSDT (candidate)
+        xs = [100.0 * (1.01 ** i) if i % 2 == 0 else 100.0 * (1.01 ** i) * 0.995 for i in range(45)]
+        btc_candles = [
+            {"open_time": 1_700_000_000_000 + i * 60_000, "open": x, "high": x * 1.01, "low": x * 0.99, "close": x}
+            for i, x in enumerate(xs)
+        ]
+        eth_candles = [
+            {"open_time": 1_700_000_000_000 + i * 60_000, "open": x * 2, "high": x * 2.02, "low": x * 1.98, "close": x * 2}
+            for i, x in enumerate(xs)
+        ]
+        state.set_candles("BTCUSDT", btc_candles)
+        state.set_candles("ETHUSDT", eth_candles)
+
+        filters = SymbolFilterCache()
+        rm = RiskManager(cfg.risk, state, db=db)
+        ex = OrderLifecycleManager(cfg, MagicMock(), MagicMock(), filters, db, rm, state)
+        # No open positions yet, ONLY a pending LIMIT entry on BTCUSDT!
+        ex._pending_entries["BTCUSDT"] = {
+            "order_id": 1001,
+            "symbol": "BTCUSDT",
+            "limit_price": Decimal("100.0"),
+            "placed_at": 9_999_999_999.0,
+        }
+        assert ex.get_pending_entry_symbols() == {"BTCUSDT"}
+        ex.open_position = MagicMock()
+
+        depth_engine = MagicMock()
+        depth_engine.get_orderbook.return_value = ([["200.0", "5.0"]], [["200.1", "5.0"]])
+        depth_engine.is_stale.return_value = False
+
+        scanner = MagicMock()
+        scanner.evaluate.return_value = (True, {"reason": "signal_triggered", "checks": [], "regime": "unfiltered"})
+
+        async def _run():
+            shutdown = asyncio.Event()
+
+            async def _stop():
+                await asyncio.sleep(0.05)
+                shutdown.set()
+
+            await asyncio.gather(
+                main_module.trading_engine_loop(
+                    config=cfg,
+                    depth_engine=depth_engine,
+                    rest_client=MagicMock(),
+                    scanner=scanner,
+                    executor=ex,
+                    state=state,
+                    shutdown_event=shutdown,
+                    has_creds=True,
+                    volume_stats_cache={"ETHUSDT": (10.0, 5.0)},
+                ),
+                _stop(),
+            )
+
+        asyncio.run(_run())
+        # Correlated ETHUSDT entry MUST be blocked by pending BTCUSDT exposure!
+        ex.open_position.assert_not_called()
+        diag = state.signal_diagnostics.get("ETHUSDT")
+        assert diag is not None
+        assert "portfolio_correlation(BTCUSDT" in str(diag.get("reason", ""))
+    finally:
+        db.close()

@@ -43,6 +43,8 @@ def test_config_example_is_complete_and_credential_free() -> None:
     config = load_config(str(config_path), env_path=None)
     assert config.risk.paper_trading is True
     assert config.risk.armed_for_live_orders is False
+    assert config.risk.take_profit_pct == 5.0
+    assert config.risk.trailing_activation_pct == 1.2
     assert config.notifications.cooldown_seconds == 30.0
 
 
@@ -50,7 +52,7 @@ def _make_config(token: str = "test-admin-token") -> AppConfig:
     return AppConfig(
         exchange=ExchangeConfig(),
         strategy=StrategyConfig(),
-        risk=RiskConfig(take_profit_pct=3.0, stop_loss_pct=1.5),
+        risk=RiskConfig(take_profit_pct=5.0, stop_loss_pct=1.5),
         server=ServerConfig(),
         database=DatabaseConfig(path=":memory:"),
         bot_admin_token=token,
@@ -59,7 +61,7 @@ def _make_config(token: str = "test-admin-token") -> AppConfig:
 
 def test_patch_config_rejects_disallowed_or_invalid_fields(tmp_path: Path) -> None:
     yaml_path = tmp_path / "config.yaml"
-    yaml_path.write_text("risk:\n  take_profit_pct: 3.0\n  stop_loss_pct: 1.5\n", encoding="utf-8")
+    yaml_path.write_text("risk:\n  take_profit_pct: 5.0\n  stop_loss_pct: 1.5\n", encoding="utf-8")
 
     cfg = _make_config()
     state = SystemState()
@@ -90,7 +92,7 @@ def test_patch_config_rejects_disallowed_or_invalid_fields(tmp_path: Path) -> No
 
 def test_patch_config_updates_runtime_and_writes_yaml_atomically(tmp_path: Path) -> None:
     yaml_path = tmp_path / "config.yaml"
-    yaml_path.write_text("risk:\n  take_profit_pct: 3.0\n  stop_loss_pct: 1.5\n", encoding="utf-8")
+    yaml_path.write_text("risk:\n  take_profit_pct: 5.0\n  stop_loss_pct: 1.5\n", encoding="utf-8")
 
     cfg = _make_config()
     state = SystemState()
@@ -115,11 +117,11 @@ def test_patch_config_updates_runtime_and_writes_yaml_atomically(tmp_path: Path)
     # PATCH /api/v1/config updates runtime and writes YAML atomically
     patch_resp = client.patch(
         "/api/v1/config",
-        json={"risk": {"take_profit_pct": 4.0}},
+        json={"risk": {"take_profit_pct": 6.0}},
         headers=headers,
     )
     assert patch_resp.status_code == 200
-    assert cfg.risk.take_profit_pct == 4.0
+    assert cfg.risk.take_profit_pct == 6.0
 
     live_patch = {"risk": {"paper_trading": False, "armed_for_live_orders": True}}
     needs_confirmation = client.patch("/api/v1/config", json=live_patch, headers=headers)
@@ -152,7 +154,7 @@ def test_patch_config_updates_runtime_and_writes_yaml_atomically(tmp_path: Path)
     }
 
     persisted = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-    assert persisted["risk"]["take_profit_pct"] == 4.0
+    assert persisted["risk"]["take_profit_pct"] == 6.0
     assert persisted["exchange"]["symbols"] == ["ETHUSDT"]
     assert persisted["server"]["port"] == 8001
     assert persisted["notifications"] == {"cooldown_seconds": 12.5}
@@ -188,7 +190,7 @@ def test_patch_config_offloads_save_to_worker_thread(
 
     resp = client.patch(
         "/api/v1/config",
-        json={"risk": {"take_profit_pct": 4.5}},
+        json={"risk": {"take_profit_pct": 5.5}},
         headers=headers,
     )
     assert resp.status_code == 200
@@ -590,6 +592,168 @@ def test_phase2_config_fields_and_bounds(tmp_path: Path) -> None:
     )
     assert cfg.risk.sizing_mode == "volatility_targeted"
     assert cfg.risk.target_volatility_pct == 1.5
+
+
+def test_patch_config_marks_risk_paper_trading_restart_required(tmp_path: Path) -> None:
+    yaml_path = tmp_path / "config.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump({"exchange": {"symbols": ["BTCUSDT"]}, "risk": {"paper_trading": True}}),
+        encoding="utf-8",
+    )
+    cfg = _make_config()
+    cfg.risk.paper_trading = True
+    cfg.risk.armed_for_live_orders = False
+    app = create_app(config=cfg, state=SystemState(), config_path=str(yaml_path))
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer test-admin-token"}
+
+    # Switching paper_trading True -> False (disarmed) marks risk.paper_trading as restart_required
+    resp = client.patch(
+        "/api/v1/config",
+        json={"risk": {"paper_trading": False}},
+        headers=headers,
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "risk.paper_trading" in body["restart_required"]
+    assert cfg.risk.paper_trading is False
+
+    # Switching back False -> True also marks risk.paper_trading as restart_required
+    resp2 = client.patch(
+        "/api/v1/config",
+        json={"risk": {"paper_trading": True}},
+        headers=headers,
+    )
+    assert resp2.status_code == 200
+    assert "risk.paper_trading" in resp2.json()["restart_required"]
+    assert cfg.risk.paper_trading is True
+
+    # Unchanged paper_trading does NOT emit spurious restart_required
+    resp3 = client.patch(
+        "/api/v1/config",
+        json={"risk": {"paper_trading": True}},
+        headers=headers,
+    )
+    assert resp3.status_code == 200
+    assert "risk.paper_trading" not in resp3.json()["restart_required"]
+
+
+def test_w3_1_grid_tp_reachability_and_trailing_activation_validation(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Legacy unreachable Grid TP warns on load_config; runtime patches touching exit geometry raise ValueError."""
+    # Default RiskConfig & config.example.yaml are coherent and disarmed
+    defaults = RiskConfig()
+    assert defaults.take_profit_pct == 5.0
+    assert defaults.trailing_activation_pct == 1.2
+    assert defaults.armed_for_live_orders is False
+
+    # Legacy config with unreachable Grid TP (4.5% net + 0.2% round-trip fee = 4.7% gross > 4.5% TP):
+    # load_config boots cleanly (non-fatal) while emitting a loud warning!
+    legacy_yaml = tmp_path / "legacy_grid.yaml"
+    legacy_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "exchange": {"symbols": ["BTCUSDT"]},
+                "risk": {
+                    "take_profit_pct": 4.5,
+                    "stop_loss_pct": 1.5,
+                    "grid_tp_enabled": True,
+                    "estimated_fee_rate_pct": 0.1,
+                    "grid_tp_steps": [
+                        {"target_pct": 2.2, "sell_share_pct": 50.0},
+                        {"target_pct": 4.5, "sell_share_pct": 50.0},
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="core.config"):
+        legacy_cfg = load_config(str(legacy_yaml), env_path=None)
+    assert legacy_cfg.risk.take_profit_pct == 4.5
+    assert any("grid_tp_steps" in rec.message and "unreachable" in rec.message for rec in caplog.records)
+
+    # Unrelated runtime patch on a legacy unreachable config still succeeds (emitting warning, not HTTP 400)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="core.config"):
+        unrelated = validate_and_apply_runtime_patch(legacy_cfg, {"risk": {"max_open_positions": 3}})
+    assert unrelated["risk"]["max_open_positions"] == 3
+    assert any("grid_tp_steps" in rec.message and "unreachable" in rec.message for rec in caplog.records)
+
+    # Runtime patches explicitly touching exit-geometry keys MUST reject unreachable Grid TP combos
+    cfg = _make_config()
+    with pytest.raises(ValueError, match="grid_tp_steps.*unreachable"):
+        validate_and_apply_runtime_patch(cfg, {"risk": {"take_profit_pct": 4.0}})
+    with pytest.raises(ValueError, match="grid_tp_steps.*unreachable"):
+        validate_and_apply_runtime_patch(
+            cfg,
+            {
+                "risk": {
+                    "grid_tp_steps": [
+                        {"target_pct": 2.5, "sell_share_pct": 50.0},
+                        {"target_pct": 4.9, "sell_share_pct": 50.0},
+                    ]
+                }
+            },
+        )
+    with pytest.raises(ValueError, match="grid_tp_steps.*unreachable"):
+        validate_and_apply_runtime_patch(cfg, {"risk": {"estimated_fee_rate_pct": 0.5}})
+
+    # Dynamic ATR TP (sl_mode="atr" with atr_tp_multiplier > 0) bypasses static take_profit_pct -> allowed cleanly!
+    atr_yaml = tmp_path / "atr_grid.yaml"
+    atr_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "exchange": {"symbols": ["BTCUSDT"]},
+                "risk": {
+                    "sl_mode": "atr",
+                    "atr_sl_multiplier": 1.5,
+                    "atr_tp_multiplier": 3.0,
+                    "take_profit_pct": 4.5,
+                    "stop_loss_pct": 1.5,
+                    "grid_tp_enabled": True,
+                    "estimated_fee_rate_pct": 0.1,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="core.config"):
+        atr_cfg = load_config(str(atr_yaml), env_path=None)
+    assert atr_cfg.risk.sl_mode == "atr"
+    assert not any("grid_tp_steps" in rec.message for rec in caplog.records)
+
+    # Disabling grid_tp_enabled allows lower take_profit_pct cleanly
+    patched = validate_and_apply_runtime_patch(
+        cfg, {"risk": {"grid_tp_enabled": False, "take_profit_pct": 3.0}}
+    )
+    assert patched["risk"]["take_profit_pct"] == 3.0
+
+    # trailing_activation_pct == 0.0 with trailing_stop_pct < stop_loss_pct warns without raising
+    warn_yaml = tmp_path / "warn_trail.yaml"
+    warn_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "exchange": {"symbols": ["BTCUSDT"]},
+                "risk": {
+                    "take_profit_pct": 5.0,
+                    "stop_loss_pct": 1.5,
+                    "trailing_stop_pct": 1.0,
+                    "trailing_activation_pct": 0.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="core.config"):
+        loaded = load_config(str(warn_yaml), env_path=None)
+    assert loaded.risk.trailing_activation_pct == 0.0
+    assert any("trailing_activation_pct" in rec.message for rec in caplog.records)
+
 
 
 

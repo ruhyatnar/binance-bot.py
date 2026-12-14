@@ -190,11 +190,35 @@ class VolatilityDetector:
                 now,
                 samples[-1][0],
             )
-        else:
-            cutoff = now - cfg.window_seconds
-            while samples and samples[0][0] < cutoff:
-                samples.popleft()
-            samples.append((now, mid_price))
+            oldest_price = samples[0][1]
+            spread_pct = ((best_ask - best_bid) / best_bid) * 100.0
+            volume_ratio = (latest_volume / avg_volume) if avg_volume > 0 else 0.0
+            gain_pct = (
+                ((mid_price - oldest_price) / oldest_price) * 100.0
+                if oldest_price > 0
+                else 0.0
+            )
+            return False, {
+                "symbol": sym,
+                "timestamp": now,
+                "best_bid": best_bid,
+                "best_ask": best_ask,
+                "mid_price": mid_price,
+                "oldest_price": oldest_price,
+                "spread_pct": spread_pct,
+                "latest_volume": latest_volume,
+                "avg_volume": avg_volume,
+                "volume_ratio": volume_ratio,
+                "gain_pct": gain_pct,
+                "sample_count": len(samples),
+                "reason": "out_of_order_tick",
+                "checks": [{"label": "timestamp", "ok": False, "detail": "out_of_order_tick"}],
+            }
+
+        cutoff = now - cfg.window_seconds
+        while samples and samples[0][0] < cutoff:
+            samples.popleft()
+        samples.append((now, mid_price))
 
         oldest_price = samples[0][1]
         spread_pct = ((best_ask - best_bid) / best_bid) * 100.0
@@ -272,6 +296,8 @@ class VolatilityDetector:
         if getattr(cfg, "enable_mtf_regime", False):
             if not completed_closes:
                 reason = "mtf_unavailable"
+                metrics["mtf_regime"] = "mtf_unavailable"
+                metrics["regime"] = "mtf_unavailable"
                 checks.append({"label": "mtf_regime", "ok": False, "detail": reason})
                 metrics["reason"] = reason
                 return False, metrics
@@ -295,10 +321,20 @@ class VolatilityDetector:
                     completed_closes, ema_period=ema_period, slope_bars=slope_bars
                 )
                 self._mtf_cache[sym] = (cache_key, (ok, reason))
+            regime_label = (
+                "mtf_uptrend"
+                if ok
+                else ("mtf_insufficient" if "insufficient" in reason else "mtf_downtrend")
+            )
+            metrics["mtf_regime"] = regime_label
+            metrics["regime"] = regime_label
             checks.append({"label": "mtf_regime", "ok": ok, "detail": reason})
             if not ok:
                 metrics["reason"] = reason
                 return False, metrics
+        else:
+            metrics["mtf_regime"] = "unfiltered"
+            metrics["regime"] = "unfiltered"
 
         chase_pct = Decimal(str(getattr(cfg, "chase_guard_pct", 0.0)))
         if chase_pct > Decimal("0"):
@@ -442,8 +478,7 @@ class VolatilityDetector:
                     return False, metrics
 
             if max_rsi_val > Decimal("0"):
-                rsi_closes = closes if closes else (completed_closes or [])
-                rsis = wilder_rsi(rsi_closes, period=rsi_period) if rsi_closes else []
+                rsis = wilder_rsi(closes, period=rsi_period) if closes else []
                 if not rsis:
                     reason = "rsi: insufficient history"
                     checks.append({"label": "rsi", "ok": False, "detail": reason})

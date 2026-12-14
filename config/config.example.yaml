@@ -50,10 +50,10 @@ strategy:
 risk:
   order_quote_usdt: 25.0
   max_open_positions: 2
-  take_profit_pct: 3.0
+  take_profit_pct: 5.0
   stop_loss_pct: 1.5
   trailing_stop_pct: 1.0
-  trailing_activation_pct: 0.0
+  trailing_activation_pct: 1.2
   trailing_rsi_exhaustion_threshold: 70.0
   trailing_rsi_tighten_factor: 0.55
   trailing_amend_step_pct: 0.3

@@ -209,3 +209,94 @@ def test_p2_backtest_grid_tp_and_json_nan_and_instance_db_lock_and_readiness(tmp
     res = run_backtest(candles, cfg, fee_rate=Decimal("0"), simulate_grid_tp=True)
     assert "return_pct" in res
     assert res["total_trades"] >= 1
+
+
+def test_candle_high_24h_fallback_excludes_live_bar_and_short_windows_and_wires_regime_tag(
+    monkeypatch,
+) -> None:
+    import asyncio
+    from unittest.mock import MagicMock
+    import main as main_module
+    from core.state import SystemState
+    from strategy.scanner import VolatilityDetector
+
+    # 1) Short 100m of 1m bars (< 12h span) returns None (never masquerades as 24h high)
+    t0 = 1_700_000_000_000
+    short_1m = [
+        {"open_time": t0 + i * 60_000, "high": str(100 + i), "close": str(100 + i)}
+        for i in range(100)
+    ]
+    assert main_module._compute_candle_high_24h(short_1m) is None
+
+    # 2) >= 12h span of closed hourly bars returns max closed high, EXCLUDING live candles[-1]
+    long_1h = [
+        {"open_time": t0 + i * 3_600_000, "high": "105.0", "close": "104.0"}
+        for i in range(14)
+    ]
+    long_1h[5]["high"] = "112.5"
+    long_1h.append({"open_time": t0 + 14 * 3_600_000, "high": "999.0", "close": "105.0"})  # live unclosed bar!
+    assert main_module._compute_candle_high_24h(long_1h) == Decimal("112.5")
+
+    # 3) End-to-end regime_tag wiring from VolatilityDetector -> trading_engine_loop -> executor.open_position
+    monkeypatch.setattr(main_module, "_ENGINE_POLL_INTERVAL_SECONDS", 0.01)
+    cfg = AppConfig(
+        exchange=ExchangeConfig(testnet=True, symbols=["BTCUSDT"]),
+        strategy=StrategyConfig(
+            gain_threshold_pct=1.0,
+            window_seconds=60,
+            min_volume_multiplier=1.0,
+            max_spread_pct=1.0,
+            enable_mtf_regime=True,
+            mtf_kline_interval="15m",
+            mtf_ema_period=5,
+            mtf_slope_bars=1,
+            kline_interval="1m",
+            correlation_guard_enabled=False,
+        ),
+        risk=RiskConfig(paper_trading=True),
+        server=ServerConfig(),
+        database=DatabaseConfig(path=":memory:"),
+    )
+    scanner = VolatilityDetector(cfg.strategy)
+    # Seed baseline sample so next tick triggers
+    scanner.evaluate("BTCUSDT", 99.9, 100.1, 10.0, 5.0)
+    state = SystemState()
+    state.is_running = True
+    state.set_symbol_sets(["BTCUSDT"], [], ["BTCUSDT"])
+    depth_engine = MagicMock()
+    depth_engine.get_orderbook.return_value = ([["102.0", "5.0"]], [["102.1", "5.0"]])
+    depth_engine.is_stale.return_value = False
+    executor = MagicMock()
+    executor.state = state
+    executor.pending_entry_count.return_value = 0
+    executor.get_pending_entry_symbols.return_value = set()
+    executor.risk_manager.can_open_position.return_value = (True, "ok")
+    executor.open_position.return_value = {"id": 1}
+    htf_uptrend = [Decimal(str(100 + i)) for i in range(25)]
+
+    async def _run():
+        shutdown = asyncio.Event()
+
+        async def _stop():
+            await asyncio.sleep(0.05)
+            shutdown.set()
+
+        await asyncio.gather(
+            main_module.trading_engine_loop(
+                config=cfg,
+                depth_engine=depth_engine,
+                rest_client=MagicMock(),
+                scanner=scanner,
+                executor=executor,
+                state=state,
+                shutdown_event=shutdown,
+                has_creds=True,
+                volume_stats_cache={"BTCUSDT": (10.0, 5.0)},
+                htf_closes_cache={"BTCUSDT": htf_uptrend},
+            ),
+            _stop(),
+        )
+
+    asyncio.run(_run())
+    assert executor.open_position.called
+    assert executor.open_position.call_args.kwargs["regime_tag"] == "mtf_uptrend"

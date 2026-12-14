@@ -141,8 +141,7 @@ def evaluate_exit(
         hit_reason = (
             "trailing_stop"
             if (
-                trailing_amend_step_pct > _ZERO
-                and trailing_stop_pct > _ZERO
+                trailing_stop_pct > _ZERO
                 and trailing_activated
                 and updated_sl > initial_floor_ref
                 and updated_sl > breakeven_sl_ref
@@ -174,11 +173,18 @@ def evaluate_exit(
             and prev_rsi >= rsi_exhaustion_threshold
             and rsi < prev_rsi
         )
-        if in_one_r_profit and rsi_exhausted_turning_down and _ZERO < tighten_factor < Decimal("1"):
+        rsi_tightened = (
+            in_one_r_profit
+            and rsi_exhausted_turning_down
+            and _ZERO < tighten_factor < Decimal("1")
+        )
+        if rsi_tightened:
             effective_trailing_pct = trailing_stop_pct * tighten_factor
 
         trailing_trigger = updated_hwm * (Decimal("1") - effective_trailing_pct / _HUNDRED)
         if current_price <= trailing_trigger:
+            if rsi_tightened and trailing_amend_step_pct == _ZERO and trailing_trigger > updated_sl:
+                updated_sl = trailing_trigger
             return ExitDecision(
                 should_exit=True,
                 reason="trailing_stop",
@@ -186,14 +192,17 @@ def evaluate_exit(
                 updated_sl=updated_sl,
                 trigger_price=trailing_trigger,
             )
-        if trailing_amend_step_pct > _ZERO and trailing_trigger > updated_sl:
-            step_pct = (
-                ((trailing_trigger - updated_sl) / updated_sl) * _HUNDRED
-                if updated_sl > _ZERO
-                else _HUNDRED
-            )
-            if step_pct >= trailing_amend_step_pct:
-                updated_sl = trailing_trigger
+        if trailing_amend_step_pct > _ZERO:
+            if trailing_trigger > updated_sl:
+                step_pct = (
+                    ((trailing_trigger - updated_sl) / updated_sl) * _HUNDRED
+                    if updated_sl > _ZERO
+                    else _HUNDRED
+                )
+                if step_pct >= trailing_amend_step_pct:
+                    updated_sl = trailing_trigger
+        elif rsi_tightened and trailing_trigger > updated_sl:
+            updated_sl = trailing_trigger
 
     if tp_price > _ZERO and current_price >= tp_price:
         return ExitDecision(

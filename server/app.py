@@ -873,6 +873,7 @@ def create_app(
                     in {"exchange", "server", "database", "notifications"}
                     or key
                     in {
+                        "risk.paper_trading",
                         "risk.shadow_db_path",
                         "risk.local_paper_broker_on_testnet",
                         "risk.shadow_initial_usdt",
@@ -950,7 +951,8 @@ def create_app(
             except LookupError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
             except RuntimeError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+                code = 409 if "in flight" in str(exc).lower() else 502
+                raise HTTPException(status_code=code, detail=str(exc)) from exc
             except ValueError as exc:
                 code = 404 if "not found" in str(exc).lower() else 400
                 raise HTTPException(status_code=code, detail=str(exc)) from exc
@@ -976,6 +978,11 @@ def create_app(
                     res = await asyncio.to_thread(executor.cancel_order_manual, sym, order_id)
                 except LookupError as exc:
                     raise HTTPException(status_code=404, detail=str(exc)) from exc
+                except RuntimeError as exc:
+                    if "in flight" in str(exc).lower():
+                        raise HTTPException(status_code=409, detail=str(exc)) from exc
+                    logger.warning("cancel_order_manual failed for %s/%s: %s", sym, order_id, exc)
+                    raise HTTPException(status_code=502, detail="Exchange error while canceling order") from exc
                 except HTTPException:
                     raise
                 except Exception as exc:
@@ -1888,6 +1895,7 @@ def create_app(
             presets = [
                 (
                     "Volatility Breakout",
+                    "Short-window upward momentum breakout with volume confirmation and moderate RSI cap",
                     {
                         "gain_threshold_pct": 0.3,
                         "anti_chase_max_atr_dist": 2.5,
@@ -1898,6 +1906,7 @@ def create_app(
                 ),
                 (
                     "EMA Trend Rider",
+                    "Higher-timeframe EMA uptrend continuation breakout with wide ATR allowance",
                     {
                         "gain_threshold_pct": 0.15,
                         "anti_chase_max_atr_dist": 3.5,
@@ -1907,19 +1916,26 @@ def create_app(
                     },
                 ),
                 (
-                    "Mean Reversion Dip",
+                    "Low-RSI Breakout",
+                    "Early upward momentum breakout filtered to non-overbought RSI <= 55",
                     {
-                        "gain_threshold_pct": 0.5,
+                        "gain_threshold_pct": 1.0,
                         "anti_chase_max_atr_dist": 1.5,
                         "min_volume_multiplier": 1.2,
                         "enable_mtf_regime": False,
-                        "max_rsi": 50.0,
+                        "max_rsi": 55.0,
                     },
                 ),
             ]
             comparisons: list[dict[str, Any]] = []
-            for name, st_patch in presets:
+            sym_upper = str(symbol).strip().upper()
+            for name, description, st_patch in presets:
                 cfg_clone = copy.deepcopy(config)
+                cfg_clone.strategy.symbol_overrides = {
+                    k: v
+                    for k, v in (cfg_clone.strategy.symbol_overrides or {}).items()
+                    if str(k).strip().upper() != sym_upper
+                }
                 for k, v in st_patch.items():
                     if hasattr(cfg_clone.strategy, k):
                         setattr(cfg_clone.strategy, k, v)
@@ -1930,7 +1946,14 @@ def create_app(
                     for k, v in raw_res.items()
                     if k not in ("trades", "equity_curve", "trade_returns")
                 }
-                comparisons.append({"preset": name, "params": st_patch, "metrics": clean_res})
+                comparisons.append(
+                    {
+                        "preset": name,
+                        "description": description,
+                        "params": st_patch,
+                        "metrics": clean_res,
+                    }
+                )
 
             def _cmp_sort_key(item: dict[str, Any]) -> tuple[float, float]:
                 m = item["metrics"]

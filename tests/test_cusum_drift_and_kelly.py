@@ -330,3 +330,45 @@ def test_cusum_api_reset_and_telegram_rpc(tmp_path: Path) -> None:
     assert rm.cusum_monitor.is_paused() is False
     db.close()
 
+
+def test_cusum_hot_switch_to_alert_only_clears_paused_latch() -> None:
+    mon = CusumDriftMonitor(
+        enabled=True,
+        min_trades=5,
+        slack_k=0.5,
+        threshold_h=2.0,
+        hard_threshold_h=3.5,
+        action="pause",
+    )
+    for _ in range(10):
+        mon.record_trade(-0.04)
+    assert mon.is_paused() is True
+    assert mon.get_status()["status"] == "PAUSED"
+    assert mon.get_size_multiplier() == 0.0
+
+    # Hot-switching to alert_only MUST clear latch and unblock trading immediately
+    mon.sync_config(
+        enabled=True,
+        min_trades=5,
+        slack_k=0.5,
+        threshold_h=2.0,
+        hard_threshold_h=3.5,
+        action="alert_only",
+    )
+    assert mon.is_paused() is False
+    assert mon.get_status()["status"] == "ALERT"
+    assert mon.get_size_multiplier() == 1.0
+
+    # Raising threshold above current stat transitions cleanly to NORMAL
+    mon.sync_config(
+        enabled=True,
+        min_trades=5,
+        slack_k=0.5,
+        threshold_h=999.0,
+        hard_threshold_h=1500.0,
+        action="alert_only",
+    )
+    assert mon.is_paused() is False
+    assert mon.get_status()["status"] == "NORMAL"
+
+
