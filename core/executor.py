@@ -2996,6 +2996,9 @@ class OrderLifecycleManager:
         status = str(order.get("status", "FILLED")).upper()
         ex_otype = str(order.get("type", "MARKET")).upper()
         ex_fills = order.get("fills") or []
+        if ex_otype.startswith("STOP_LOSS"):
+            # The exchange protective stop filled before our software exit; don't mislabel it.
+            exit_reason = "exchange_stop"
         ex_fill_ms = (
             int(order.get("transactTime") or order.get("updateTime") or int(time.time() * 1000))
             if executed_qty > _ZERO
