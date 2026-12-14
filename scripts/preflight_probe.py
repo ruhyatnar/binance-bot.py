@@ -46,16 +46,16 @@ def run_preflight_probe(
         )
         return 1
 
-    client = BinanceRestClient(
-        api_key=api_key,
-        api_secret=api_secret,
-        private_key_path=private_key_path or None,
-        testnet=cfg.exchange.testnet,
-        timeout_ms=int(float(getattr(cfg.exchange, "request_timeout_sec", 3.0)) * 1000),
-        recv_window_ms=cfg.exchange.recv_window_ms,
-    )
-
+    client: BinanceRestClient | None = None
     try:
+        client = BinanceRestClient(
+            api_key=api_key,
+            api_secret=api_secret,
+            private_key_path=private_key_path or None,
+            testnet=cfg.exchange.testnet,
+            timeout_ms=int(float(getattr(cfg.exchange, "request_timeout_sec", 3.0)) * 1000),
+            recv_window_ms=cfg.exchange.recv_window_ms,
+        )
         local_ms = int(time.time() * 1000)
         server_time_resp = client.get_server_time()
         server_time_ms = (
@@ -90,7 +90,8 @@ def run_preflight_probe(
         print(f"PREFLIGHT_FAIL: {detail}", file=sys.stderr)
         return 1
     finally:
-        client.close()
+        if client is not None:
+            client.close()
 
 
 def main(argv: list[str] | None = None) -> int:

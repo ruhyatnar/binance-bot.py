@@ -20,6 +20,8 @@ def generate_ed25519_keypair(
 
     Returns (private_key_path, public_key_path, sha256_fingerprint).
     """
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise ValueError(f"Invalid key name: {name!r}")
     target_dir = Path(out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 

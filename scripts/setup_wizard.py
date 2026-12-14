@@ -185,15 +185,24 @@ def save_setup_config_atomic(
         if isinstance(loaded, dict):
             data = loaded
 
-    exchange = data.setdefault("exchange", {})
+    exchange = data.get("exchange")
+    if not isinstance(exchange, dict):
+        exchange = {}
+        data["exchange"] = exchange
     exchange["testnet"] = bool(testnet)
 
-    risk = data.setdefault("risk", {})
+    risk = data.get("risk")
+    if not isinstance(risk, dict):
+        risk = {}
+        data["risk"] = risk
     risk["paper_trading"] = bool(paper_trading)
     risk["armed_for_live_orders"] = False
 
     if host is not None or port is not None:
-        server = data.setdefault("server", {})
+        server = data.get("server")
+        if not isinstance(server, dict):
+            server = {}
+            data["server"] = server
         if host is not None:
             server["host"] = host
         if port is not None:

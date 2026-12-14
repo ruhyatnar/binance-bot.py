@@ -49,9 +49,13 @@ async def run_agy(prompt: str) -> str:
         )
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout=TIMEOUT_SECONDS)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
             raise
     if proc.returncode != 0:
         raise RuntimeError((err or b"").decode(errors="replace")[:300] or f"agy exited {proc.returncode}")

@@ -45,6 +45,8 @@ def _rsi2(c: list[float]) -> list[float | None]:
 
 def trades(strategy: str, candles: list[dict]) -> list[tuple[int, float]]:
     """Return (entry_open_time_ms, gross_return) for each completed long trade."""
+    if not candles:
+        return []
     o = [float(c["open"]) for c in candles]
     h = [float(c["high"]) for c in candles]
     lo = [float(c["low"]) for c in candles]
@@ -91,6 +93,9 @@ def evaluate(data: dict[str, list[dict]], slippage_bps: float = 5.0) -> dict:
     for strat in ("donchian_55_20", "ema100_trend", "rsi2_pullback"):
         per: dict = {}
         for sym, candles in data.items():
+            if not candles:
+                per[sym] = {"holdout_trades": 0, "passes": False}
+                continue
             cut = int(candles[0]["open_time"]) + 0.7 * (int(candles[-1]["open_time"]) - int(candles[0]["open_time"]))
             hold = [r - cost for ts, r in trades(strat, candles) if ts >= cut]
             row = {"holdout_trades": len(hold)}

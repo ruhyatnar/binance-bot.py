@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.parse
 from collections import OrderedDict
+from contextlib import nullcontext
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -45,6 +46,7 @@ _PLACEHOLDER_MARKERS = ("your_", "placeholder", "changeme", "xxx")
 _ALLOWED_CHART_INTERVALS = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M"}
 _PAIR_LOCK_RE = re.compile(r"^(?:\*|[A-Z0-9]{2,20})$")
 _MAX_KEY_FILE_BYTES = 65536
+_EDITABLE_SECTIONS = ("exchange", "strategy", "risk", "server", "database", "notifications", "screener")
 
 
 def _resolve_safe_key_path(raw_path: Any, *, must_exist: bool = True) -> str:
@@ -102,7 +104,7 @@ def _mask_api_key(api_key: str | None) -> str:
 def _redact_secrets(message: str, *secrets: str | None) -> str:
     redacted = message
     for secret in secrets:
-        if secret:
+        if secret and len(secret) >= 4:
             redacted = redacted.replace(secret, "[REDACTED]")
     return redacted
 
@@ -372,6 +374,7 @@ def create_app(
                     getattr(config, "binance_api_secret", None),
                     getattr(notifs, "telegram_bot_token", None) if notifs else None,
                     getattr(notifs, "discord_webhook_url", None) if notifs else None,
+                    getattr(notifs, "alert_webhook_url", None) if notifs else None,
                 )
                 return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "output": safe_out}
             try:
@@ -594,7 +597,7 @@ def create_app(
         bt_rest_client = rest_client or (getattr(executor, "rest_client", None) if executor is not None else None)
         if target_interval == strategy_interval:
             candles = _normalize_klines(state.get_candles(norm_symbol))
-            if not candles and bt_rest_client is not None:
+            if not candles and bt_rest_client is not None and hasattr(bt_rest_client, "get_klines"):
                 try:
                     raw_klines = await asyncio.to_thread(
                         bt_rest_client.get_klines,
@@ -722,7 +725,18 @@ def create_app(
             except Exception as exc:
                 logger.warning("AI analysis failed: %s", exc)
                 raise HTTPException(status_code=502, detail="AI analysis failed")
-        return {"analysis": _redact_secrets(text, config.bot_admin_token, config.binance_api_key, config.binance_api_secret)}
+        notifs = getattr(config, "notifications", None)
+        return {
+            "analysis": _redact_secrets(
+                text,
+                config.bot_admin_token,
+                config.binance_api_key,
+                config.binance_api_secret,
+                getattr(notifs, "telegram_bot_token", None) if notifs else None,
+                getattr(notifs, "discord_webhook_url", None) if notifs else None,
+                getattr(notifs, "alert_webhook_url", None) if notifs else None,
+            )
+        }
 
     @app.get("/api/v1/tca")
     async def tca_endpoint(
@@ -769,36 +783,39 @@ def create_app(
         risk_patch = payload.get("risk", {})
         if not isinstance(risk_patch, dict):
             raise HTTPException(status_code=400, detail="Section 'risk' must be an object")
-        will_enable_live_trading = (
-            risk_patch.get("paper_trading", config.risk.paper_trading) is False
-            and risk_patch.get("armed_for_live_orders", config.risk.armed_for_live_orders) is True
-        )
-        changes_live_switch = bool(
-            {"paper_trading", "armed_for_live_orders"} & risk_patch.keys()
-        )
-        exch_patch = payload.get("exchange", {})
-        loosens_live_guard = (
-            isinstance(exch_patch, dict) and exch_patch.get("testnet") is False
-        ) or risk_patch.get("enforce_readiness_arming_gate") is False
-        if (
-            (will_enable_live_trading and changes_live_switch) or loosens_live_guard
-        ) and not confirm_live_trading:
-            raise HTTPException(
-                status_code=400,
-                detail="Explicit confirmation is required to enable live orders",
-            )
 
         async def _do() -> dict[str, Any]:
             async with config_lock:
+                will_enable_live_trading = (
+                    risk_patch.get("paper_trading", config.risk.paper_trading) is False
+                    and risk_patch.get("armed_for_live_orders", config.risk.armed_for_live_orders) is True
+                )
+                changes_live_switch = bool(
+                    {"paper_trading", "armed_for_live_orders"} & risk_patch.keys()
+                )
+                exch_patch = payload.get("exchange", {})
+                loosens_live_guard = (
+                    isinstance(exch_patch, dict) and exch_patch.get("testnet") is False
+                ) or risk_patch.get("enforce_readiness_arming_gate") is False
+                if (
+                    (will_enable_live_trading and changes_live_switch) or loosens_live_guard
+                ) and not confirm_live_trading:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Explicit confirmation is required to enable live orders",
+                    )
+
                 before_vals: dict[tuple[str, str], Any] = {}
-                for sec, sec_patch in payload.items():
+                for sec in _EDITABLE_SECTIONS:
+                    sec_patch = payload.get(sec)
                     if not isinstance(sec_patch, dict):
                         continue
                     sec_obj = getattr(config, sec, None)
                     if sec_obj is None:
                         continue
                     for k in sec_patch:
-                        before_vals[(sec, k)] = copy.deepcopy(getattr(sec_obj, k, None))
+                        if hasattr(sec_obj, k):
+                            before_vals[(sec, k)] = copy.deepcopy(getattr(sec_obj, k))
                 try:
                     updated = validate_and_apply_runtime_patch(config, payload)
                 except ValueError as exc:
@@ -808,7 +825,7 @@ def create_app(
                 except Exception as exc:
                     for (sec, k), old_val in before_vals.items():
                         sec_obj = getattr(config, sec, None)
-                        if sec_obj is not None and old_val is not None:
+                        if sec_obj is not None:
                             setattr(sec_obj, k, old_val)
                     logger.warning("Failed to save updated config atomically: %s", exc)
                     raise HTTPException(status_code=500, detail="Failed to persist configuration") from exc
@@ -885,6 +902,15 @@ def create_app(
             raise HTTPException(status_code=503, detail="Executor not available")
         sl = _finite("stop_loss_price", payload.get("stop_loss_price"))
         tp = _finite("take_profit_price", payload.get("take_profit_price"))
+        if sl is None and tp is None:
+            raise HTTPException(
+                status_code=400,
+                detail="At least one of stop_loss_price or take_profit_price must be provided",
+            )
+        if sl is not None and sl <= 0:
+            raise HTTPException(status_code=400, detail="stop_loss_price must be > 0")
+        if tp is not None and tp <= 0:
+            raise HTTPException(status_code=400, detail="take_profit_price must be > 0")
 
         async def _do() -> dict[str, Any]:
             try:
@@ -1015,7 +1041,15 @@ def create_app(
                 "INFO",
             )
             if not sent:
+                notifs = getattr(config, "notifications", None)
                 detail = errors[0] if errors else "No notification providers configured"
+                detail = _redact_secrets(
+                    detail,
+                    getattr(config, "bot_admin_token", None),
+                    getattr(notifs, "telegram_bot_token", None) if notifs else None,
+                    getattr(notifs, "discord_webhook_url", None) if notifs else None,
+                    getattr(notifs, "alert_webhook_url", None) if notifs else None,
+                )
                 return {"sent": False, "detail": detail}
             return {"sent": True, "detail": "Test notification dispatched"}
         await asyncio.to_thread(
@@ -1079,10 +1113,24 @@ def create_app(
         _token: str = Depends(require_auth),
     ) -> dict[str, Any]:
         if "mode" in body and body["mode"] is not None:
-            testnet = str(body["mode"]).strip() == "testnet_paper"
+            testnet = str(body["mode"]).strip() in {"testnet_paper", "testnet_live"}
         else:
-            testnet = bool(body.get("testnet", True))
+            raw_testnet = body.get("testnet", True)
+            testnet = (
+                raw_testnet
+                if isinstance(raw_testnet, bool)
+                else str(raw_testnet).strip().lower() not in {"0", "false", "no", ""}
+            )
         auth_method = str(body.get("auth_method") or "hmac").strip().lower()
+        if auth_method not in {"hmac", "ed25519"}:
+            return {
+                "ok": False,
+                "clock_offset_ms": None,
+                "can_trade": False,
+                "usdt_balance": None,
+                "error": "Invalid auth_method",
+                "message": "Invalid auth_method",
+            }
         api_key = str(body.get("api_key") or "").strip()
         api_secret = str(body.get("api_secret") or "").strip()
         private_key_path = body.get("private_key_path")
@@ -1158,7 +1206,7 @@ def create_app(
         try:
             return await asyncio.to_thread(_probe)
         except Exception as exc:
-            err_msg = _redact_secrets(str(exc), api_key, api_secret)
+            err_msg = _redact_secrets(str(exc), api_key, api_secret, config.bot_admin_token)
             return {
                 "ok": False,
                 "clock_offset_ms": None,
@@ -1245,7 +1293,7 @@ def create_app(
                         continue
                     if optional_key == "discord_webhook_url":
                         try:
-                            cleaned_val = validate_webhook_url(cleaned_val)
+                            cleaned_val = await asyncio.to_thread(validate_webhook_url, cleaned_val)
                         except ValueError as exc:
                             raise HTTPException(status_code=400, detail=str(exc)) from exc
                     env_updates[env_name] = cleaned_val
@@ -1740,7 +1788,8 @@ def create_app(
                 active_syms.update(str(s).upper() for s in (state.get_monitored_symbols() or []))
             if hasattr(state, "get_positions"):
                 active_syms.update(str(p.get("symbol", "")).upper() for p in (state.get_positions() or []) if p.get("symbol"))
-            with flt_cache._lock:
+            flt_lock = getattr(flt_cache, "_lock", None)
+            with (flt_lock if flt_lock is not None else nullcontext()):
                 filters_cached_count = len(flt_cache._filters)
                 selected = (
                     [(sym, flt_cache._filters[sym]) for sym in sorted(active_syms) if sym in flt_cache._filters]
@@ -1784,12 +1833,11 @@ def create_app(
 
         use_cache = bool(payload.get("use_cache", False))
         raw_limit = payload.get("limit", 500)
-        if isinstance(raw_limit, bool):
+        if raw_limit is None:
+            raw_limit = 500
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
             raise HTTPException(status_code=400, detail="limit must be an integer")
-        try:
-            limit = int(raw_limit)
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail="limit must be an integer") from exc
+        limit = raw_limit
         if not use_cache and not (50 <= limit <= 1000):
             raise HTTPException(status_code=400, detail="limit must be between 50 and 1000")
 
@@ -1948,7 +1996,7 @@ def create_app(
             host_hdr = (websocket.headers.get("host") or "").strip().lower()
             parsed_origin = urllib.parse.urlparse(origin)
             origin_host = parsed_origin.netloc.lower()
-            if not origin_host or (host_hdr and origin_host != host_hdr):
+            if not origin_host or not host_hdr or origin_host != host_hdr:
                 await websocket.close(code=1008)
                 return
         limited, _ = auth_limiter.is_limited(client_ip)
@@ -2028,6 +2076,8 @@ def create_app(
                     return
                 except Exception:
                     return
+                finally:
+                    wake_event.set()
 
             reader_task = asyncio.create_task(_ws_ping_reader())
             try:
@@ -2039,15 +2089,21 @@ def create_app(
                     last_sent_mono = time.monotonic()
                     last_prio_seq = ws_priority_seq
                     while True:
+                        if reader_task.done():
+                            break
                         try:
                             await asyncio.wait_for(wake_event.wait(), timeout=heartbeat_interval)
                         except asyncio.TimeoutError:
                             pass
+                        if reader_task.done():
+                            break
                         now_mono = time.monotonic()
                         is_priority = ws_priority_seq != last_prio_seq
                         elapsed = now_mono - last_sent_mono
                         if not is_priority and elapsed < push_interval:
                             await asyncio.sleep(push_interval - elapsed)
+                        if reader_task.done():
+                            break
                         wake_event.clear()
                         last_prio_seq = ws_priority_seq
                         delta_payload, client_meta = _build_server_delta(client_meta)
@@ -2065,6 +2121,8 @@ def create_app(
                             last_sent_mono = time.monotonic()
                 else:
                     while True:
+                        if reader_task.done():
+                            break
                         wake_event.clear()
                         await _safe_ws_send(_get_ws_status_text(payload_ttl))
                         try:

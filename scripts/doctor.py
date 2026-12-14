@@ -17,6 +17,7 @@ if _ROOT not in sys.path:
 from core.config import load_config
 from core.rest_client import BinanceRestClient
 from scripts.check_env_drift import check_env_drift as _check_env_drift
+from scripts.preflight_probe import _redact_secrets
 
 
 def check_env_drift(env_path: Path = Path(".env"), example_path: Path = Path(".env.example")) -> tuple[bool, str]:
@@ -179,15 +180,17 @@ def run_doctor(
     elif cfg is not None:
         api_key = getattr(cfg, "binance_api_key", None) or os.getenv("BINANCE_API_KEY", "")
         api_secret = getattr(cfg, "binance_api_secret", None) or os.getenv("BINANCE_API_SECRET", "")
-        client = BinanceRestClient(
-            api_key=api_key,
-            api_secret=api_secret,
-            private_key_path=priv_key or None,
-            testnet=cfg.exchange.testnet,
-            timeout_ms=int(float(getattr(cfg.exchange, "request_timeout_sec", 3.0)) * 1000),
-            recv_window_ms=cfg.exchange.recv_window_ms,
-        )
+        admin_token = getattr(cfg, "bot_admin_token", None) or os.getenv("BOT_ADMIN_TOKEN", "")
+        client: BinanceRestClient | None = None
         try:
+            client = BinanceRestClient(
+                api_key=api_key,
+                api_secret=api_secret,
+                private_key_path=priv_key or None,
+                testnet=cfg.exchange.testnet,
+                timeout_ms=int(float(getattr(cfg.exchange, "request_timeout_sec", 3.0)) * 1000),
+                recv_window_ms=cfg.exchange.recv_window_ms,
+            )
             local_ms = int(time.time() * 1000)
             resp = client.get_server_time()
             server_ms = int(resp["serverTime"]) if isinstance(resp, dict) else int(resp)
@@ -197,9 +200,11 @@ def run_doctor(
             else:
                 results.append(("rest_ping", True, f"REST OK, clock offset {offset_ms}ms"))
         except Exception as exc:
-            results.append(("rest_ping", False, f"REST ping failed: {type(exc).__name__}: {exc}"))
+            detail = _redact_secrets(f"{type(exc).__name__}: {exc}", api_key, api_secret, admin_token)
+            results.append(("rest_ping", False, f"REST ping failed: {detail}"))
         finally:
-            client.close()
+            if client is not None:
+                client.close()
 
     all_ok = True
     for name, ok, msg in results:

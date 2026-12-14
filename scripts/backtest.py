@@ -263,7 +263,7 @@ def run_backtest(
     all_ts = [int(c["open_time"]) for c in candles]
     all_close_ts = [
         int(c["close_time"])
-        if c.get("close_time") is not None
+        if c.get("close_time") not in (None, "")
         else int(c["open_time"]) + (max(1, bar_interval_ms) - 1 if bar_interval_ms > 0 else 0)
         for c in candles
     ]
@@ -361,7 +361,7 @@ def run_backtest(
                     htf_step_ms = max(bar_interval_ms, 1)
             htf_close_ts_list = [
                 int(c["close_time"])
-                if c.get("close_time") is not None
+                if c.get("close_time") not in (None, "")
                 else int(c["open_time"]) + max(1, htf_step_ms) - 1
                 for c in htf_candles
             ]
