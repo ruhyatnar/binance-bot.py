@@ -102,6 +102,25 @@ class OrderLifecycleManager:
         self._last_hwm_persisted: dict[int, tuple[float, float]] = {}
         self._rsi_cache: dict[str, tuple[int, int, Optional[Decimal], Optional[Decimal]]] = {}
         self._readiness_gate_cache: Optional[tuple[float, dict[str, Any]]] = None
+        self._ws_order_commissions: OrderedDict[int, dict[str, Any]] = OrderedDict()
+        self._sync_audited_orders: OrderedDict[int, tuple[bool, bool, bool, bool]] = OrderedDict()
+
+    def _record_sync_audit(self, order_id: str, tca_kw: dict[str, Any]) -> None:
+        try:
+            oid = int(order_id)
+        except (TypeError, ValueError):
+            return
+        flags = (
+            tca_kw.get("fee_usdt") is not None,
+            tca_kw.get("realized_slippage_bps") is not None,
+            tca_kw.get("is_maker") is not None,
+            tca_kw.get("arrival_mid_price") is not None,
+        )
+        with self._lock:
+            self._sync_audited_orders[oid] = flags
+            self._sync_audited_orders.move_to_end(oid)
+            while len(self._sync_audited_orders) > 512:
+                self._sync_audited_orders.popitem(last=False)
 
     def _record_trade_result(
         self,
@@ -553,18 +572,48 @@ class OrderLifecycleManager:
         )
         ws_comm = _to_decimal(data.get("n"))
         ws_comm_asset = str(data.get("N") or "").strip().upper()
-        ws_fills = (
-            [
-                {
-                    "price": str(audit_price),
-                    "qty": str(data.get("l") or executed_qty),
-                    "commission": str(ws_comm),
-                    "commissionAsset": ws_comm_asset,
-                }
-            ]
-            if ws_comm > _ZERO and ws_comm_asset
-            else None
-        )
+        ws_fills: Optional[list[dict[str, Any]]] = None
+        sync_flags: Optional[tuple[bool, bool, bool, bool]] = None
+        with self._lock:
+            sync_flags = self._sync_audited_orders.get(order_id)
+            if str(data.get("x", "")).upper() == "TRADE" and ws_comm > _ZERO and ws_comm_asset:
+                comm_rec = self._ws_order_commissions.get(order_id)
+                if comm_rec is None:
+                    comm_rec = {"seen_tids": set(), "fills": []}
+                    self._ws_order_commissions[order_id] = comm_rec
+                    while len(self._ws_order_commissions) > 512:
+                        self._ws_order_commissions.popitem(last=False)
+                self._ws_order_commissions.move_to_end(order_id)
+                raw_tid = data.get("t")
+                tid = 0
+                if raw_tid is not None:
+                    try:
+                        tid = int(raw_tid)
+                    except (TypeError, ValueError):
+                        tid = 0
+                if tid <= 0 or tid not in comm_rec["seen_tids"]:
+                    if tid > 0:
+                        comm_rec["seen_tids"].add(tid)
+                    comm_rec["fills"].append(
+                        {
+                            "price": str(audit_price),
+                            "qty": str(data.get("l") or executed_qty),
+                            "commission": str(ws_comm),
+                            "commissionAsset": ws_comm_asset,
+                        }
+                    )
+                ws_fills = list(comm_rec["fills"])
+            elif order_id in self._ws_order_commissions and self._ws_order_commissions[order_id]["fills"]:
+                ws_fills = list(self._ws_order_commissions[order_id]["fills"])
+            elif ws_comm > _ZERO and ws_comm_asset:
+                ws_fills = [
+                    {
+                        "price": str(audit_price),
+                        "qty": str(data.get("l") or executed_qty),
+                        "commission": str(ws_comm),
+                        "commissionAsset": ws_comm_asset,
+                    }
+                ]
         tca_kw = self._compute_tca_fields(
             symbol,
             side,
@@ -577,6 +626,18 @@ class OrderLifecycleManager:
             fill_ts_ms=fill_ts_ms,
             is_maker_override=is_maker_override,
         )
+        if sync_flags is not None:
+            has_fee, has_slip, has_maker, has_arr = sync_flags
+            if has_fee:
+                tca_kw["fee_usdt"] = None
+                tca_kw["fee_asset"] = None
+            if has_slip:
+                tca_kw["realized_slippage_bps"] = None
+            if has_maker:
+                tca_kw["is_maker"] = None
+            if has_arr:
+                tca_kw["arrival_mid_price"] = None
+                tca_kw["spread_bps"] = None
 
         try:
             self._upsert_trade_audit(
@@ -597,7 +658,10 @@ class OrderLifecycleManager:
 
         if side == "SELL" and status == "FILLED":
             try:
-                self._close_on_protective_fill(order_id, symbol, data)
+                prot_data = dict(data)
+                if ws_fills and not prot_data.get("fills"):
+                    prot_data["fills"] = ws_fills
+                self._close_on_protective_fill(order_id, symbol, prot_data)
             except Exception as exc:
                 logger.error("Failed to close position on protective fill %s: %s", order_id, exc)
         elif side == "BUY":
@@ -608,6 +672,7 @@ class OrderLifecycleManager:
 
         with self._lock:
             if status in _TERMINAL_ORDER_STATUSES:
+                self._ws_order_commissions.pop(order_id, None)
                 self._tracked_orders.pop(order_id, None)
                 self.state.remove_order(order_id)
             else:
@@ -904,12 +969,16 @@ class OrderLifecycleManager:
         )
         return pos_dict
 
-    def _accumulate_buy_ws_fee_locked(
-        self, sym: str, pending: dict[str, Any], data: dict[str, Any]
+    def _accumulate_commission_to_pending_locked(
+        self,
+        sym: str,
+        pending: dict[str, Any],
+        comm: Decimal,
+        comm_asset: str,
+        ref_price: Decimal,
+        fill_qty: Decimal,
+        raw_tid: Any = None,
     ) -> None:
-        if str(data.get("x", "")).upper() != "TRADE":
-            return
-        raw_tid = data.get("t")
         if raw_tid is not None:
             try:
                 tid = int(raw_tid)
@@ -920,26 +989,55 @@ class OrderLifecycleManager:
                     seen.add(tid)
             except (TypeError, ValueError):
                 pass
-        comm = _to_decimal(data.get("n"))
-        if comm <= _ZERO:
-            return
-        comm_asset = str(data.get("N") or "").strip().upper()
-        if not comm_asset:
+        if comm <= _ZERO or not comm_asset:
             return
         base_asset, quote_asset = self._get_symbol_assets(sym)
-        last_px = _to_decimal(data.get("L"), default=_to_decimal(pending.get("limit_price")))
         if comm_asset == base_asset:
             pending["prior_fee_base"] = pending.get("prior_fee_base", _ZERO) + comm
             return
         conv = self._commission_to_quote_usdt(
-            comm, comm_asset, last_px, base_asset, quote_asset, include_base=False
+            comm, comm_asset, ref_price, base_asset, quote_asset, include_base=False
         )
         if conv > _ZERO:
             pending["prior_fee_usdt"] += conv
         elif comm_asset == "BNB":
-            last_qty = _to_decimal(data.get("l"))
             est_rate = _to_decimal(getattr(self.config.risk, "estimated_fee_rate_pct", 0.1)) / Decimal("100")
-            pending["prior_fee_usdt"] += (last_qty * last_px) * est_rate
+            pending["prior_fee_usdt"] += (fill_qty * ref_price) * est_rate
+
+    def _accumulate_fills_into_pending_locked(
+        self,
+        sym: str,
+        pending: dict[str, Any],
+        fills: list[Any],
+        fallback_price: Decimal,
+    ) -> None:
+        for fill in fills or ():
+            if not isinstance(fill, dict):
+                continue
+            self._accumulate_commission_to_pending_locked(
+                sym,
+                pending,
+                _to_decimal(fill.get("commission")),
+                str(fill.get("commissionAsset") or "").strip().upper(),
+                _to_decimal(fill.get("price"), default=fallback_price),
+                _to_decimal(fill.get("qty")),
+                raw_tid=fill.get("tradeId"),
+            )
+
+    def _accumulate_buy_ws_fee_locked(
+        self, sym: str, pending: dict[str, Any], data: dict[str, Any]
+    ) -> None:
+        if str(data.get("x", "")).upper() != "TRADE":
+            return
+        self._accumulate_commission_to_pending_locked(
+            sym,
+            pending,
+            _to_decimal(data.get("n")),
+            str(data.get("N") or "").strip().upper(),
+            _to_decimal(data.get("L"), default=_to_decimal(pending.get("limit_price"))),
+            _to_decimal(data.get("l")),
+            raw_tid=data.get("t"),
+        )
 
     def _handle_pending_buy_execution_report(
         self,
@@ -1115,7 +1213,7 @@ class OrderLifecycleManager:
                     return None
 
             mid_dec = Decimal(str(mid_price))
-            sizing_mode = getattr(self.config.risk, "sizing_mode", "fixed")
+            sizing_mode = str(getattr(self.config.risk, "sizing_mode", "fixed") or "fixed").strip().lower()
             atr_val = self._compute_symbol_atr(sym)
             if sizing_mode in ("fixed", "fixed_usdt"):
                 quote_qty = Decimal(str(self.config.risk.order_quote_usdt))
@@ -1185,7 +1283,9 @@ class OrderLifecycleManager:
                 logger.warning("Skipping position open for %s: symbol filters not loaded", sym)
                 return None
 
-            valid, val_reason = self.filters.is_valid_order(sym, rounded_price, rounded_qty)
+            valid, val_reason = self.filters.is_valid_order(
+                sym, rounded_price, rounded_qty, order_type=entry_type
+            )
             if not valid:
                 logger.warning("Order filter validation failed for %s: %s", sym, val_reason)
                 return None
@@ -1325,6 +1425,7 @@ class OrderLifecycleManager:
                 )
 
                 if status == "FILLED":
+                    self._record_sync_audit(order_id, tca_kw)
                     return self._finalize_opened_position(
                         sym,
                         executed_qty,
@@ -1397,6 +1498,8 @@ class OrderLifecycleManager:
                 early_status: Optional[str] = None
                 early_last_report: Optional[dict[str, Any]] = None
                 with self._lock:
+                    if fills:
+                        self._accumulate_fills_into_pending_locked(sym, pending_entry, fills, audit_price)
                     early_entry = self._early_buy_reports.pop(oid_int, None)
                     if early_entry is not None:
                         for rep in early_entry[1]:
@@ -1509,6 +1612,8 @@ class OrderLifecycleManager:
                 cummulative_quote_qty=float(_to_decimal(order.get("cummulativeQuoteQty"))),
                 **tca_kw,
             )
+            if status == "FILLED":
+                self._record_sync_audit(order_id, tca_kw)
 
             if executed_qty <= _ZERO:
                 logger.warning("Market buy for %s returned executedQty=0 (orderId=%s)", sym, order_id)
@@ -1583,7 +1688,7 @@ class OrderLifecycleManager:
         if allow_market_fallback and ref_price > _ZERO:
             rem_quote = max(_ZERO, entry["target_quote_usdt"] - total_quote)
             est_rem_qty = self.filters.round_qty(sym, rem_quote / ref_price) if rem_quote > _ZERO else _ZERO
-            valid_fb, _ = self.filters.is_valid_order(sym, ref_price, est_rem_qty)
+            valid_fb, _ = self.filters.is_valid_order(sym, ref_price, est_rem_qty, order_type="MARKET")
             slip_ok, _ = self._check_pre_trade_slippage(sym, rem_quote)
             if valid_fb and slip_ok:
                 try:
@@ -1626,6 +1731,8 @@ class OrderLifecycleManager:
                         cummulative_quote_qty=float(m_quote),
                         **fb_tca,
                     )
+                    if str(m_order.get("status", "FILLED")).upper() == "FILLED":
+                        self._record_sync_audit(str(m_order.get("orderId", "")), fb_tca)
                     if m_exec > _ZERO:
                         total_filled += m_exec
                         total_quote += m_quote if m_quote > _ZERO else (m_exec * m_price)
@@ -1929,6 +2036,11 @@ class OrderLifecycleManager:
                     old_quote = max(entry["current_quote_qty"], _to_decimal(cancel_resp.get("cummulativeQuoteQty")))
                     entry["prior_executed_qty"] += old_exec
                     entry["prior_quote_qty"] += old_quote
+                    cancel_fills = cancel_resp.get("fills")
+                    if isinstance(cancel_fills, list) and cancel_fills:
+                        self._accumulate_fills_into_pending_locked(
+                            sym, entry, cancel_fills, _to_decimal(entry.get("limit_price"), default=ref_price)
+                        )
                     entry["current_executed_qty"] = _ZERO
                     entry["current_quote_qty"] = _ZERO
                     entry.pop("terminal_status", None)
@@ -1994,8 +2106,10 @@ class OrderLifecycleManager:
                 )
 
                 if new_status == "FILLED":
+                    self._record_sync_audit(str(new_oid), rep_tca)
                     with self._lock:
                         self._pending_entries.pop(sym, None)
+                        self._early_buy_reports.pop(new_oid, None)
                     total_filled = entry["prior_executed_qty"] + new_exec
                     total_quote = entry["prior_quote_qty"] + new_quote
                     avg_price = (total_quote / total_filled) if total_quote > _ZERO else new_price
@@ -2315,7 +2429,9 @@ class OrderLifecycleManager:
                 raw_qty = Decimal(str(pos["quantity"]))
                 try:
                     sell_qty = self.filters.round_qty(sym, raw_qty)
-                    valid_exit, _exit_reason = self.filters.is_valid_order(sym, mid_dec, sell_qty)
+                    valid_exit, _exit_reason = self.filters.is_valid_order(
+                        sym, mid_dec, sell_qty, order_type="MARKET"
+                    )
                     is_valid_exit = sell_qty > _ZERO and valid_exit
                 except KeyError:
                     sell_qty = raw_qty
@@ -2673,16 +2789,92 @@ class OrderLifecycleManager:
                 pos["protective_order_id"] = None
         return order, sell_qty, probed_partial_pnl, probed_partial_fee, probed_partial_exec_qty, was_canceled
 
+    def _clear_protective_order_id(
+        self, sym: str, pos: dict[str, Any], pos_id: Optional[int]
+    ) -> None:
+        """Clear stale protective_order_id in memory, state, and DB after cancel/abort."""
+        pos["protective_order_id"] = None
+        if pos_id is not None:
+            try:
+                self.db.update_position(int(pos_id), protective_order_id=None)
+            except Exception:
+                logger.warning("clear protective_order_id failed for position %s", pos_id, exc_info=True)
+        with self._lock:
+            cur = self.state.get_position(sym)
+            if cur is not None:
+                cur["protective_order_id"] = None
+                self.state.set_position(sym, cur)
+
+    def _apply_protective_partial_fill(
+        self,
+        sym: str,
+        pos: dict[str, Any],
+        pos_id: Optional[int],
+        pos_qty_before: Decimal,
+        prot_partial_qty: Decimal,
+        probed_pnl: Decimal,
+        entry_dec: Decimal,
+        mid_dec: Decimal,
+        *,
+        was_prot_canceled: bool,
+    ) -> dict[str, Any]:
+        """Persist a partial fill from a canceled protective stop so qty and PnL stay accurate."""
+        entry_fee_before = _to_decimal(pos.get("entry_fee_usdt"))
+        prot_entry_fee = (
+            (entry_fee_before * prot_partial_qty / pos_qty_before)
+            if pos_qty_before > _ZERO
+            else _ZERO
+        )
+        prot_net_pnl = probed_pnl - prot_entry_fee
+        rem_after_prot = self.filters.round_qty(sym, max(_ZERO, pos_qty_before - prot_partial_qty))
+        rem_fee_after_prot = max(_ZERO, entry_fee_before - prot_entry_fee)
+        if pos_id is not None:
+            upd_kw: dict[str, Any] = {
+                "quantity": float(rem_after_prot),
+                "entry_fee_usdt": float(rem_fee_after_prot),
+            }
+            if was_prot_canceled:
+                upd_kw["protective_order_id"] = None
+            try:
+                self.db.update_position(pos_id, **upd_kw)
+            except Exception:
+                logger.warning("persist partial protective stop update failed for %s", sym, exc_info=True)
+        with self._lock:
+            pos["quantity"] = float(rem_after_prot)
+            pos["entry_fee_usdt"] = float(rem_fee_after_prot)
+            if was_prot_canceled:
+                pos["protective_order_id"] = None
+            self.state.set_position(sym, pos)
+            self.state.add_realized_pnl(float(prot_net_pnl))
+            self._record_trade_result(
+                sym,
+                prot_net_pnl,
+                is_partial=True,
+                notional_usdt=float(entry_dec * prot_partial_qty),
+            )
+        return {
+            "symbol": sym,
+            "reason": "protective_stop_partial",
+            "entry_price": float(entry_dec),
+            "exit_price": float(mid_dec),
+            "quantity": float(prot_partial_qty),
+            "realized_pnl": float(prot_net_pnl),
+            "partial": True,
+            "order": None,
+        }
+
     def _rearm_protective_stop_after_abort(
         self, sym: str, pos: dict[str, Any], pos_id: Optional[int], ref_price: Decimal
     ) -> None:
         """Re-arm protective exchange stop when a soft/grid exit aborts after canceling old SL."""
         if not getattr(self.config.risk, "enable_exchange_stop_loss", False):
+            self._clear_protective_order_id(sym, pos, pos_id)
             return
         try:
             sl_cur = _to_decimal(pos.get("stop_loss_price"))
             rem_qty = _to_decimal(pos.get("quantity"))
             if sl_cur <= _ZERO or rem_qty <= _ZERO:
+                self._clear_protective_order_id(sym, pos, pos_id)
                 return
             new_oid = self._place_protective_stop(sym, rem_qty, sl_cur, ref_price)
             pos["protective_order_id"] = new_oid
@@ -2699,6 +2891,7 @@ class OrderLifecycleManager:
             if new_oid is None:
                 raise RuntimeError("stop_loss_limit_sell returned None")
         except Exception as exc:
+            self._clear_protective_order_id(sym, pos, pos_id)
             logger.critical("CRITICAL: Failed to re-arm protective stop for %s after aborted exit: %s", sym, exc)
             self._notify(
                 f"protective_stop_missing:{sym}",
@@ -2735,50 +2928,23 @@ class OrderLifecycleManager:
                 pos_id,
             )
         if prot_partial_qty > _ZERO:
-            entry_fee_before = _to_decimal(pos.get("entry_fee_usdt"))
-            prot_entry_fee = (
-                (entry_fee_before * prot_partial_qty / pos_qty_before)
-                if pos_qty_before > _ZERO
-                else _ZERO
+            partial_prot_res = self._apply_protective_partial_fill(
+                sym,
+                pos,
+                pos_id,
+                pos_qty_before,
+                prot_partial_qty,
+                probed_pnl,
+                entry_dec,
+                mid_dec,
+                was_prot_canceled=was_prot_canceled,
             )
-            prot_net_pnl = probed_pnl - prot_entry_fee
-            rem_after_prot = self.filters.round_qty(sym, max(_ZERO, pos_qty_before - prot_partial_qty))
-            rem_fee_after_prot = max(_ZERO, entry_fee_before - prot_entry_fee)
-            if pos_id is not None:
-                try:
-                    self.db.update_position(
-                        pos_id,
-                        quantity=float(rem_after_prot),
-                        entry_fee_usdt=float(rem_fee_after_prot),
-                    )
-                except Exception:
-                    logger.warning("persist partial protective stop update failed for %s", sym, exc_info=True)
-            with self._lock:
-                pos["quantity"] = float(rem_after_prot)
-                pos["entry_fee_usdt"] = float(rem_fee_after_prot)
-                self.state.set_position(sym, pos)
-                self.state.add_realized_pnl(float(prot_net_pnl))
-                self._record_trade_result(
-                    sym,
-                    prot_net_pnl,
-                    is_partial=True,
-                    notional_usdt=float(entry_dec * prot_partial_qty),
-                )
             probed_pnl = _ZERO
             probed_fee = _ZERO
             if sell_qty <= _ZERO:
-                if was_prot_canceled and rem_after_prot > _ZERO:
+                if was_prot_canceled and _to_decimal(pos.get("quantity")) > _ZERO:
                     self._rearm_protective_stop_after_abort(sym, pos, pos_id, mid_dec)
-                return {
-                    "symbol": sym,
-                    "reason": "protective_stop_partial",
-                    "entry_price": float(entry_dec),
-                    "exit_price": float(mid_dec),
-                    "quantity": float(prot_partial_qty),
-                    "realized_pnl": float(prot_net_pnl),
-                    "partial": True,
-                    "order": None,
-                }
+                return partial_prot_res
 
         base_asset, quote_asset = self._get_symbol_assets(sym)
         free_base = self._get_free_balance(base_asset)
@@ -2834,6 +3000,8 @@ class OrderLifecycleManager:
             cummulative_quote_qty=float(_to_decimal(order.get("cummulativeQuoteQty"))),
             **g_tca,
         )
+        if status == "FILLED":
+            self._record_sync_audit(order_id, g_tca)
         if executed_qty <= _ZERO:
             if was_prot_canceled:
                 self._rearm_protective_stop_after_abort(sym, pos, pos_id, mid_dec)
@@ -2953,8 +3121,14 @@ class OrderLifecycleManager:
                         self.db.update_position(pos_id, protective_order_id=new_prot_oid)
                     with self._lock:
                         self.state.set_position(sym, pos)
+                elif was_prot_canceled:
+                    self._clear_protective_order_id(sym, pos, pos_id)
             except Exception as exc:
                 logger.warning("Failed to re-place protective SL after grid partial TP for %s: %s", sym, exc)
+                if was_prot_canceled:
+                    self._clear_protective_order_id(sym, pos, pos_id)
+        elif was_prot_canceled:
+            self._clear_protective_order_id(sym, pos, pos_id)
 
         self._notify(
             f"grid_tp:{sym}:{g_dec.step_index}",
@@ -3033,6 +3207,8 @@ class OrderLifecycleManager:
             cummulative_quote_qty=float(_to_decimal(order.get("cummulativeQuoteQty"))),
             **ex_tca,
         )
+        if status == "FILLED":
+            self._record_sync_audit(order_id, ex_tca)
 
         if executed_qty <= _ZERO:
             logger.warning(
@@ -3070,7 +3246,13 @@ class OrderLifecycleManager:
                 part_pnl_f = float(part_pnl)
                 rem_fee = max(_ZERO, entry_fee_usdt - part_fee)
                 if pos_id is not None:
-                    self.db.update_position(pos_id, quantity=float(remaining), entry_fee_usdt=float(rem_fee))
+                    upd_part: dict[str, Any] = {
+                        "quantity": float(remaining),
+                        "entry_fee_usdt": float(rem_fee),
+                    }
+                    if pos.get("protective_order_id") is None:
+                        upd_part["protective_order_id"] = None
+                    self.db.update_position(pos_id, **upd_part)
                 with self._lock:
                     pos["quantity"] = float(remaining)
                     pos["entry_fee_usdt"] = float(rem_fee)
@@ -3157,6 +3339,7 @@ class OrderLifecycleManager:
     ) -> Optional[dict[str, Any]]:
         """Shared exit path (caller must hold the in-flight guard). Raises on failure."""
         self._cancel_tracked_orders_for_symbol(sym, exclude_order_id=int(pos["protective_order_id"]) if pos.get("protective_order_id") is not None else None)
+        pos_qty_before = _to_decimal(pos.get("quantity"))
 
         order, sell_qty, probed_partial_pnl, probed_partial_fee, probed_partial_qty, was_prot_canceled = (
             self._cancel_protective_stop_for_exit(sym, pos, sell_qty, mid_dec, entry_dec)
@@ -3176,13 +3359,38 @@ class OrderLifecycleManager:
                     exit_reason,
                     free_base,
                 )
+                partial_prot_res: Optional[dict[str, Any]] = None
+                if probed_partial_qty > _ZERO:
+                    partial_prot_res = self._apply_protective_partial_fill(
+                        sym,
+                        pos,
+                        pos_id,
+                        pos_qty_before,
+                        probed_partial_qty,
+                        probed_partial_pnl,
+                        entry_dec,
+                        mid_dec,
+                        was_prot_canceled=was_prot_canceled,
+                    )
                 if was_prot_canceled:
                     self._rearm_protective_stop_after_abort(sym, pos, pos_id, mid_dec)
-                return None
+                return partial_prot_res
             try:
                 ex_submit_ms = int(time.time() * 1000)
                 order = self.ws_client.market_sell(sym, self.filters.format_decimal(sell_qty))
             except Exception:
+                if probed_partial_qty > _ZERO:
+                    self._apply_protective_partial_fill(
+                        sym,
+                        pos,
+                        pos_id,
+                        pos_qty_before,
+                        probed_partial_qty,
+                        probed_partial_pnl,
+                        entry_dec,
+                        mid_dec,
+                        was_prot_canceled=was_prot_canceled,
+                    )
                 if was_prot_canceled:
                     self._rearm_protective_stop_after_abort(sym, pos, pos_id, mid_dec)
                 raise
@@ -3203,7 +3411,19 @@ class OrderLifecycleManager:
             arrival_mid_price=ex_arr_mid,
             spread_bps=ex_spread,
         )
-        if res is None and was_prot_canceled:
+        if res is None and probed_partial_qty > _ZERO:
+            res = self._apply_protective_partial_fill(
+                sym,
+                pos,
+                pos_id,
+                pos_qty_before,
+                probed_partial_qty,
+                probed_partial_pnl,
+                entry_dec,
+                mid_dec,
+                was_prot_canceled=was_prot_canceled,
+            )
+        if was_prot_canceled and (res is None or (isinstance(res, dict) and res.get("partial"))):
             self._rearm_protective_stop_after_abort(sym, pos, pos_id, mid_dec)
         return res
 
@@ -3225,7 +3445,7 @@ class OrderLifecycleManager:
         if limit_dec > stop_price_dec:
             limit_dec = stop_price_dec
         sell_qty = self.filters.round_qty(sym, qty)
-        if sell_qty <= _ZERO:
+        if stop_price_dec <= _ZERO or limit_dec <= _ZERO or sell_qty <= _ZERO:
             return None
         order = self.ws_client.stop_loss_limit_sell(
             sym,
@@ -3822,6 +4042,8 @@ class OrderLifecycleManager:
                         cummulative_quote_qty=float(_to_decimal(order.get("cummulativeQuoteQty"))),
                         **p_tca,
                     )
+                    if status == "FILLED":
+                        self._record_sync_audit(order_id, p_tca)
 
                     if executed_qty <= _ZERO:
                         msg = (
@@ -3839,7 +4061,14 @@ class OrderLifecycleManager:
                             remaining = self.filters.round_qty(sym, max(_ZERO, pos_qty - executed_qty))
                         except KeyError:
                             remaining = max(_ZERO, pos_qty - executed_qty)
-                        if remaining > _ZERO and pos_qty > _ZERO:
+                        try:
+                            rem_valid = (
+                                remaining > _ZERO
+                                and self.filters.is_valid_order(sym, exit_price, remaining, order_type="MARKET")[0]
+                            )
+                        except KeyError:
+                            rem_valid = remaining > _ZERO
+                        if rem_valid and pos_qty > _ZERO:
                             part_fee = entry_fee_usdt * executed_qty / pos_qty
                             part_pnl, _ = self._compute_net_realized_pnl(
                                 entry_price=entry_dec,

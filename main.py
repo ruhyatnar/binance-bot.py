@@ -252,7 +252,7 @@ def _compute_volume_stats(
     if not candles:
         return 0.0, 0.0
     lb = max(1, int(lookback_bars))
-    volumes = [float(c.get("volume", 0.0)) for c in candles]
+    volumes = [float(c.get("volume") or 0.0) for c in candles]
     if len(volumes) >= 3:
         latest_volume = volumes[-2]
         prev_volumes = volumes[-(lb + 2) : -2]
@@ -535,7 +535,8 @@ def _make_ws_kline_handler(
     htf_closes_cache: dict[str, list[Decimal]],
 ) -> Any:
     """Create a thread-safe callback that routes WS kline updates into SystemState and caches."""
-    htf_last_open_ts: dict[str, int] = {}
+    htf_lock = threading.Lock()
+    htf_last_open_ts: dict[tuple[str, str], int] = {}
 
     def _on_ws_kline(sym: str, interval: str, candle: dict[str, Any], is_closed: bool) -> None:
         strategy = getattr(config, "strategy", None)
@@ -560,16 +561,20 @@ def _make_ws_kline_handler(
             if close_val is None:
                 return
             close_dec = Decimal(str(close_val))
-            buf = htf_closes_cache.setdefault(sym, [])
-            prev_ts = htf_last_open_ts.get(sym, 0)
-            if open_ts > prev_ts:
-                buf.append(close_dec)
-                htf_last_open_ts[sym] = open_ts
-            elif open_ts == prev_ts and buf:
-                buf[-1] = close_dec
+            key = (sym, interval)
             max_keep = max(80, int(getattr(strategy, "mtf_ema_period", 50)) + 20)
-            if len(buf) > max_keep:
-                del buf[: len(buf) - max_keep]
+            with htf_lock:
+                cur_buf = htf_closes_cache.get(sym)
+                new_buf = list(cur_buf) if cur_buf else []
+                prev_ts = htf_last_open_ts.get(key, 0) if cur_buf else 0
+                if open_ts > prev_ts:
+                    new_buf.append(close_dec)
+                    htf_last_open_ts[key] = open_ts
+                elif open_ts == prev_ts and new_buf:
+                    new_buf[-1] = close_dec
+                if len(new_buf) > max_keep:
+                    new_buf = new_buf[-max_keep:]
+                htf_closes_cache[sym] = new_buf
 
     return _on_ws_kline
 

@@ -56,25 +56,26 @@ class RiskManager:
         self._last_breaker_log_ts: Optional[float] = None
         self._last_btc_stale_log_ts: Optional[float] = None
         self._lock = threading.RLock()
-        self.cusum_monitor = CusumDriftMonitor(
-            enabled=bool(getattr(config, "cusum_enabled", True)),
-            min_trades=int(getattr(config, "cusum_min_trades", 15) or 15),
-            slack_k=float(getattr(config, "cusum_slack_k", 0.5) or 0.5),
-            threshold_h=float(getattr(config, "cusum_threshold_h", 4.0) or 4.0),
-            hard_threshold_h=float(getattr(config, "cusum_hard_threshold_h", 6.0) or 6.0),
-            action=str(getattr(config, "cusum_action", "throttle") or "throttle"),
-        )
+        self.cusum_monitor = CusumDriftMonitor(**self._cusum_params_from_config(config))
         self._load_persisted_state()
 
+    @staticmethod
+    def _cusum_params_from_config(config: Any) -> dict[str, Any]:
+        raw_min = getattr(config, "cusum_min_trades", None)
+        raw_slack = getattr(config, "cusum_slack_k", None)
+        raw_h = getattr(config, "cusum_threshold_h", None)
+        raw_hard = getattr(config, "cusum_hard_threshold_h", None)
+        return {
+            "enabled": bool(getattr(config, "cusum_enabled", True)),
+            "min_trades": int(raw_min) if raw_min is not None else 15,
+            "slack_k": float(raw_slack) if raw_slack is not None else 0.5,
+            "threshold_h": float(raw_h) if raw_h is not None else 4.0,
+            "hard_threshold_h": float(raw_hard) if raw_hard is not None else 6.0,
+            "action": str(getattr(config, "cusum_action", "throttle") or "throttle"),
+        }
+
     def _sync_cusum_config(self) -> None:
-        self.cusum_monitor.sync_config(
-            enabled=bool(getattr(self.config, "cusum_enabled", True)),
-            min_trades=int(getattr(self.config, "cusum_min_trades", 15) or 15),
-            slack_k=float(getattr(self.config, "cusum_slack_k", 0.5) or 0.5),
-            threshold_h=float(getattr(self.config, "cusum_threshold_h", 4.0) or 4.0),
-            hard_threshold_h=float(getattr(self.config, "cusum_hard_threshold_h", 6.0) or 6.0),
-            action=str(getattr(self.config, "cusum_action", "throttle") or "throttle"),
-        )
+        self.cusum_monitor.sync_config(**self._cusum_params_from_config(self.config))
 
     @staticmethod
     def _utc_date(ts: Optional[float] = None) -> str:
@@ -869,7 +870,7 @@ class RiskManager:
 
         for fill in fills:
             if str(fill.get("commissionAsset", "")).upper() == base_upper:
-                base_commission += Decimal(str(fill["commission"]))
+                base_commission += Decimal(str(fill.get("commission", 0) or 0))
 
         qty = executed_qty if isinstance(executed_qty, Decimal) else Decimal(str(executed_qty))
         net_qty = max(_ZERO, qty - base_commission)

@@ -283,9 +283,12 @@ class SpeedExecutionEngine:
             self._last_heartbeat_ts = None
             logger.info("Started SpeedExecutionEngine (testnet=%s)", self.testnet)
 
+    def _is_ws_ready(self) -> bool:
+        return not self._closed and self._started and self._loop is not None and self.client is not None
+
     def _ws_data(self, make_coro: Callable[[], Awaitable[Any]]) -> Any:
         """Run an SDK call; raise on any error (WsApiError for Binance rejects, ConnectionError if ambiguous)."""
-        if self._closed or not self._started or self._loop is None or self.client is None:
+        if not self._is_ws_ready():
             raise ConnectionError("WS connection closed or unavailable")
         try:
             resp = self._loop.run(make_coro(), 25)
@@ -348,8 +351,8 @@ class SpeedExecutionEngine:
         make_coro: Callable[[], Awaitable[Any]],
         rest_call: Callable[[], dict[str, Any]],
     ) -> dict[str, Any]:
-        if not self._started or self._loop is None:
-            logger.warning("WS engine not started for %s; failing over to REST", action_name)
+        if not self._is_ws_ready():
+            logger.warning("WS engine not ready for %s; failing over to REST", action_name)
             self._record_rest_failover()
             return rest_call()
         t0 = time.perf_counter()
@@ -516,8 +519,8 @@ class SpeedExecutionEngine:
                 new_client_order_id=cid,
             )
 
-        if not self._started or self._loop is None:
-            logger.warning("WS engine not started for cancel_replace(%s); failing over to REST", sym)
+        if not self._is_ws_ready():
+            logger.warning("WS engine not ready for cancel_replace(%s); failing over to REST", sym)
             self._record_rest_failover()
             return _rest_call()
 
@@ -591,7 +594,7 @@ class SpeedExecutionEngine:
     ) -> dict[str, Any]:
         """Query an order over WS API (order_status) with transparent REST fallback."""
         sym = symbol.upper()
-        if self._started and self._loop is not None:
+        if self._is_ws_ready():
             ws_kw: dict[str, Any] = {"symbol": sym, "recv_window": self.recv_window_ms}
             if order_id is not None:
                 ws_kw["order_id"] = int(order_id)
@@ -638,7 +641,7 @@ class SpeedExecutionEngine:
     def cancel_order(self, symbol: str, order_id: int) -> dict[str, Any]:
         sym = symbol.upper()
         oid = int(order_id)
-        if self._started and self._loop is not None:
+        if self._is_ws_ready():
             t0 = time.perf_counter()
             try:
                 self._acquire_ws_budget(weight=1, is_order=False, priority="high")
@@ -758,7 +761,8 @@ class SpeedExecutionEngine:
             if self.state is not None and order_id is not None:
                 try:
                     oid = int(order_id)
-                    if status in _TERMINAL_ORDER_STATUSES:
+                    norm_status = str(status or "").upper()
+                    if norm_status in _TERMINAL_ORDER_STATUSES:
                         self.state.remove_order(oid)
                     else:
                         self.state.upsert_order(
@@ -772,7 +776,7 @@ class SpeedExecutionEngine:
                                 "price": payload.get("p"),
                                 "origQty": payload.get("q"),
                                 "executedQty": payload.get("z"),
-                                "status": str(status or "").upper(),
+                                "status": norm_status,
                             },
                         )
                 except (TypeError, ValueError) as exc:
@@ -792,7 +796,7 @@ class SpeedExecutionEngine:
                         logger.warning("Error in on_execution_report callback: %s", exc)
         elif event_type == "outboundAccountPosition":
             if self.state is not None:
-                for item in payload.get("B", []):
+                for item in payload.get("B") or ():
                     asset = item.get("a")
                     free = item.get("f")
                     if asset is not None and free is not None:

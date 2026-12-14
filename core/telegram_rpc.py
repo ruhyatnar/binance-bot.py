@@ -319,7 +319,9 @@ class TelegramRpcHandler:
         if cmd == "/panic":
             now = self._clock()
             if args and args[0].lower() == "confirm":
-                if now <= self._panic_challenge_until and self._executor is not None:
+                if now <= self._panic_challenge_until:
+                    if self._executor is None:
+                        return "Executor unavailable."
                     self._panic_challenge_until = 0.0
                     res = self._executor.panic_exit_all()
                     return (
@@ -376,6 +378,8 @@ class TelegramRpcRunner:
                     payload = resp.json()
                     updates = payload.get("result") if isinstance(payload, dict) else []
                     for upd in updates or []:
+                        if not isinstance(upd, dict):
+                            continue
                         upd_id = int(upd.get("update_id", 0))
                         if upd_id >= self._offset:
                             self._offset = upd_id + 1
