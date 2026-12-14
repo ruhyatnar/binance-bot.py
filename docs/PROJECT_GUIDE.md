@@ -169,6 +169,8 @@ Rincian protokol, input, split, syarat, checklist, dan alur CLI terdapat di dua 
 
 - **Validasi edge (2026-12-13):** riset microstructure dihentikan dan kodenya dihapus (filter CVD pada arsip aggTrades 90 hari tidak lulus; OBI/microprice tidak punya arsip historis). Backtest config saat ini pada BTC/SOL/XRP, 730 hari klines publik, fee 0,1%/sisi, slippage 5 bps/sisi: gross PnL negatif, expectancy net negatif dan profit factor 0,55-0,72 pada 5m, 15m, dan 1h. Gate edge **belum lulus**; jangan menjalankan dengan dana nyata sebelum ada perubahan strategi yang lulus WFO/DSR (`--wfo`, `strategy/validation.py`).
 
+- **Screen strategi harian/4h (2026-12-13):** `scripts/strategy_research.py` menguji 3 strategi long-only berparameter tetap (Donchian 55/20, EMA100 trend, RSI2 pullback) pada BTC/SOL/XRP, holdout 30% terakhir, fee 0,1%/sisi + slippage 5 bps. Hasil: tidak ada yang lulus (6 percobaan: 3 strategi x 1d/4h). Pada 1d, trade holdout terlalu sedikit (2-18) untuk disimpulkan; pada 4h expectancy net negatif atau CI mencakup nol di semua simbol.
+
 `README.md` berisi start cepat dan pointer; panduan ini adalah sumber utama struktur/workflow/status. Dokumen lama 3 Desember (audit-fixes, migrasi SDK, dan rencana/desain installer) dihapus karena sudah usang terhadap source/test sekarang. Detail yang masih berguna dirangkum di sini.
 
 Update status riset ini harus dicatat setelah memeriksa proses collector, integritas partisi tertutup, coverage, dan laporan gate—jangan hanya mengandalkan keberadaan file.
