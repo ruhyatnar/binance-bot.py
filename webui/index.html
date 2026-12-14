@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Binance Spot Bot — Trading Terminal</title>
   <link rel="icon" type="image/svg+xml" href="/ui/favicon.svg">
-  <script src="/ui/js/theme-init.js?v=12"></script>
-  <link rel="stylesheet" href="/ui/css/style.css?v=12">
+  <script src="/ui/js/theme-init.js?v=13"></script>
+  <link rel="stylesheet" href="/ui/css/style.css?v=13">
   <script src="/ui/vendor/lightweight-charts.standalone.production.js"></script>
-  <script type="module" src="/ui/js/main.js?v=12"></script>
+  <script type="module" src="/ui/js/main.js?v=13"></script>
 </head>
 <body>
   <header class="topbar">
@@ -752,10 +752,10 @@
           <h2>AI Analyst (agy, read-only)</h2>
           <span class="panel-meta">Analysis only; cannot place orders or change config</span>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <div class="ai-analyst-controls">
           <label for="ai-focus">Focus (optional)</label>
           <input type="text" id="ai-focus" aria-label="Focus (optional)" maxlength="300" placeholder="e.g. why is drawdown rising?" />
-          <button type="button" class="btn btn-primary btn-sm" id="btn-ai-analyze">Analyze</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-ai-analyze" disabled>Analyze</button>
         </div>
         <pre id="ai-output" class="system-diag-output" aria-live="polite">No analysis yet.</pre>
       </section>

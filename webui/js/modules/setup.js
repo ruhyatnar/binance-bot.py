@@ -1,7 +1,7 @@
-import { apiFetch } from "./api.js?v=12";
-import { closeConfigDrawer } from "./config-drawer.js?v=12";
-import { showBanner } from "./modals.js?v=12";
-import { state } from "./state.js?v=12";
+import { apiFetch } from "./api.js?v=13";
+import { closeConfigDrawer } from "./config-drawer.js?v=13";
+import { showBanner } from "./modals.js?v=13";
+import { state } from "./state.js?v=13";
 
 function getSelectedRadioValue(name, fallback) {
   const el = document.querySelector(`input[name="${name}"]:checked`);
@@ -16,17 +16,20 @@ function syncSetupAuthFields() {
   if (edGroup) edGroup.classList.toggle("hidden", method !== "ed25519");
 }
 
+let setupOpenSeq = 0;
+
 export function closeSetupModal() {
+  setupOpenSeq += 1;
   const modal = document.getElementById("setup-modal");
   const backdrop = document.getElementById("setup-backdrop");
   if (modal) modal.classList.add("hidden");
   if (backdrop) backdrop.classList.add("hidden");
 }
 
-export async function openSetupModal() {
+export async function openSetupModal(onUnauthorized = null) {
   const modal = document.getElementById("setup-modal");
   const backdrop = document.getElementById("setup-backdrop");
-  if (!modal) return;
+  if (!modal || !state.token) return;
   closeConfigDrawer();
   const overlay = document.getElementById("setup-restart-overlay");
   if (overlay) overlay.classList.add("hidden");
@@ -34,8 +37,14 @@ export async function openSetupModal() {
   if (saveStatus) saveStatus.textContent = "";
   const testResult = document.getElementById("setup-test-result");
   if (testResult) testResult.textContent = "";
+  const notifHint = document.getElementById("setup-notif-status");
+  if (notifHint) notifHint.textContent = "";
   const clearNotifs = document.getElementById("setup-clear-notifs");
   if (clearNotifs) clearNotifs.checked = false;
+  const defaultModeRadio = document.querySelector('input[name="setup-mode"][value="testnet_paper"]');
+  if (defaultModeRadio) defaultModeRadio.checked = true;
+  const defaultAuthRadio = document.querySelector('input[name="setup-auth-method"][value="hmac"]');
+  if (defaultAuthRadio) defaultAuthRadio.checked = true;
   for (const fieldId of [
     "setup-api-key",
     "setup-api-secret",
@@ -54,9 +63,12 @@ export async function openSetupModal() {
 
   if (backdrop) backdrop.classList.remove("hidden");
   modal.classList.remove("hidden");
+  syncSetupAuthFields();
 
+  const reqSeq = ++setupOpenSeq;
   try {
     const info = await apiFetch(state.token, "/api/v1/setup/status");
+    if (reqSeq !== setupOpenSeq || modal.classList.contains("hidden")) return;
     if (info && info.mode) {
       const radioMode =
         info.mode === "live_armed"
@@ -84,7 +96,6 @@ export async function openSetupModal() {
         ? "Configured (leave blank to keep)"
         : "https://discord.com/api/webhooks/...";
     }
-    const notifHint = document.getElementById("setup-notif-status");
     if (notifHint) {
       const parts = [];
       if (info && info.has_telegram) parts.push("Telegram configured");
@@ -92,14 +103,17 @@ export async function openSetupModal() {
       notifHint.textContent = parts.length ? `${parts.join(" · ")} (leave blank to preserve)` : "";
     }
     const pubKeyPem = info && (info.public_key_pem || info.public_key);
-    if (pubKeyPem) {
-      const pubBox = document.getElementById("setup-pubkey-box");
-      if (pubBox) {
-        pubBox.textContent = pubKeyPem;
-        pubBox.classList.remove("hidden");
-      }
+    if (pubKeyPem && pubBox) {
+      pubBox.textContent = pubKeyPem;
+      pubBox.classList.remove("hidden");
     }
-  } catch {
+  } catch (err) {
+    if (reqSeq !== setupOpenSeq) return;
+    if (err && err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
+      closeSetupModal();
+      onUnauthorized();
+      return;
+    }
     // Keep modal open with defaults if status fetch is unavailable
   }
   syncSetupAuthFields();
@@ -132,7 +146,7 @@ async function pollHealthAndRebootstrap(onBootstrap) {
   }
 }
 
-export function initSetupWizard(onBootstrap) {
+export function initSetupWizard(onBootstrap, onUnauthorized = null) {
   const btnOpen = document.getElementById("btn-open-setup");
   const btnSystem = document.getElementById("btn-system-setup");
   const btnCancel = document.getElementById("btn-setup-cancel");
@@ -141,8 +155,8 @@ export function initSetupWizard(onBootstrap) {
   const btnTest = document.getElementById("btn-setup-test");
   const form = document.getElementById("setup-form");
 
-  if (btnOpen) btnOpen.addEventListener("click", openSetupModal);
-  if (btnSystem) btnSystem.addEventListener("click", openSetupModal);
+  if (btnOpen) btnOpen.addEventListener("click", () => openSetupModal(onUnauthorized));
+  if (btnSystem) btnSystem.addEventListener("click", () => openSetupModal(onUnauthorized));
   if (btnCancel) btnCancel.addEventListener("click", closeSetupModal);
   if (setupBackdrop) setupBackdrop.addEventListener("click", closeSetupModal);
 
@@ -159,6 +173,7 @@ export function initSetupWizard(onBootstrap) {
 
   if (btnKeygen) {
     btnKeygen.addEventListener("click", async () => {
+      if (!state.token) return;
       const pubBox = document.getElementById("setup-pubkey-box");
       btnKeygen.disabled = true;
       try {
@@ -170,18 +185,22 @@ export function initSetupWizard(onBootstrap) {
           pubBox.classList.remove("hidden");
         }
       } catch (err) {
-        if (pubBox) {
+        if (err && err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
+          closeSetupModal();
+          onUnauthorized();
+        } else if (pubBox) {
           pubBox.textContent = "Keygen failed: " + err.message;
           pubBox.classList.remove("hidden");
         }
       } finally {
-        btnKeygen.disabled = false;
+        btnKeygen.disabled = !state.token;
       }
     });
   }
 
   if (btnTest) {
     btnTest.addEventListener("click", async () => {
+      if (!state.token) return;
       const resultEl = document.getElementById("setup-test-result");
       if (resultEl) resultEl.textContent = "Testing connection...";
       btnTest.disabled = true;
@@ -206,9 +225,14 @@ export function initSetupWizard(onBootstrap) {
             : `Failed: ${res.error || res.message || "Unknown error"}`;
         }
       } catch (err) {
-        if (resultEl) resultEl.textContent = "Test failed: " + err.message;
+        if (err && err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
+          closeSetupModal();
+          onUnauthorized();
+        } else if (resultEl) {
+          resultEl.textContent = "Test failed: " + err.message;
+        }
       } finally {
-        btnTest.disabled = false;
+        btnTest.disabled = !state.token;
       }
     });
   }
@@ -216,6 +240,7 @@ export function initSetupWizard(onBootstrap) {
   if (form) {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      if (!state.token) return;
       const saveBtn = document.getElementById("btn-setup-save");
       const saveStatus = document.getElementById("setup-save-status");
       const overlay = document.getElementById("setup-restart-overlay");
@@ -258,9 +283,14 @@ export function initSetupWizard(onBootstrap) {
           showBanner("Setup saved.", "info");
         }
       } catch (err) {
-        if (saveStatus) saveStatus.textContent = "Save failed: " + err.message;
+        if (err && err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
+          closeSetupModal();
+          onUnauthorized();
+        } else if (saveStatus) {
+          saveStatus.textContent = "Save failed: " + err.message;
+        }
       } finally {
-        if (saveBtn) saveBtn.disabled = false;
+        if (saveBtn) saveBtn.disabled = !state.token;
       }
     });
   }

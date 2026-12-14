@@ -1,4 +1,4 @@
-import { state } from "./state.js?v=12";
+import { state } from "./state.js?v=13";
 
 const dirtySections = new Set();
 const renderers = new Map();

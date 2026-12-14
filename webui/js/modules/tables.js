@@ -1,5 +1,5 @@
-import { apiFetch } from "./api.js?v=12";
-import { syncTradeMarkers } from "./chart.js?v=12";
+import { apiFetch } from "./api.js?v=13";
+import { syncTradeMarkers } from "./chart.js?v=13";
 import {
   escapeCsvCell,
   formatCompactUsd,
@@ -9,10 +9,10 @@ import {
   formatQty,
   formatSignedUsd,
   formatTimestamp,
-} from "./format.js?v=12";
-import { openStopsModal, showBanner, showToast } from "./modals.js?v=12";
-import { dom, state } from "./state.js?v=12";
-import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=12";
+} from "./format.js?v=13";
+import { openStopsModal, showBanner, showToast } from "./modals.js?v=13";
+import { dom, state } from "./state.js?v=13";
+import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=13";
 
 let lastAssetBalancesSig = null;
 let lastPositionsSig = null;
@@ -94,9 +94,62 @@ export function resetTableCaches() {
   lastScreenerSig = null;
   lastCircuitBannerSig = null;
   lastTapeSig = null;
+  lastMetricsFetchAt = 0;
   renderedLogSeq = 0;
   renderedLogFilterKey = null;
   posLiveNodes = [];
+}
+
+export function resetAnalyticsAndAuditViews() {
+  ["an-sharpe", "an-sortino", "an-expectancy", "an-avg-win", "an-avg-loss", "an-trades-total"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.classList.remove("positive", "negative");
+      el.textContent = "--";
+    }
+  });
+  const breakdownEl = document.getElementById("trades-exit-breakdown");
+  if (breakdownEl) breakdownEl.textContent = "";
+  const eqEl = document.getElementById("live-equity-chart");
+  if (eqEl) eqEl.classList.add("hidden");
+  if (state.liveEquitySeries) {
+    try {
+      state.liveEquitySeries.setData([]);
+    } catch {
+      // ignore
+    }
+  }
+  const tcaMeta = document.getElementById("tca-sample-meta");
+  if (tcaMeta) tcaMeta.textContent = "0 filled orders";
+  ["tca-mean-slip", "tca-p95-slip", "tca-maker-rate", "tca-latency", "tca-fee-drag", "tca-total-fees"].forEach(
+    (id) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = "--";
+    }
+  );
+  ["tca-by-symbol-body", "tca-by-type-body"].forEach((id) => {
+    const tbody = document.getElementById(id);
+    if (!tbody) return;
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    td.className = "empty-cell";
+    td.textContent = "No TCA samples yet";
+    tr.appendChild(td);
+    tbody.replaceChildren(tr);
+  });
+  const auditMeta = document.getElementById("audit-orders-meta");
+  if (auditMeta) auditMeta.textContent = "0 records";
+  const auditBody = document.getElementById("audit-orders-body");
+  if (auditBody) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 8;
+    td.className = "empty-cell";
+    td.textContent = "Click Refresh to load order audit trail";
+    tr.appendChild(td);
+    auditBody.replaceChildren(tr);
+  }
 }
 
 export function getActiveBreakersList(guards) {
@@ -165,7 +218,7 @@ export function getActiveBreakersList(guards) {
   return list;
 }
 
-function renderCircuitBreakerBanner(guards) {
+function renderCircuitBreakerBanner(guards, onUnauthorized) {
   const banner = dom.circuitBreakerBanner;
   if (!banner) return;
 
@@ -240,8 +293,13 @@ function renderCircuitBreakerBanner(guards) {
             await apiFetch(state.token, "/api/v1/risk/cusum/reset", { method: "POST" });
             showToast("CUSUM alpha-decay monitor reset", "success");
           } catch (err) {
-            showBanner("CUSUM reset failed: " + err.message, "error");
-            resetBtn.disabled = false;
+            if (err && err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
+              onUnauthorized();
+            } else {
+              showBanner("CUSUM reset failed: " + err.message, "error");
+            }
+          } finally {
+            resetBtn.disabled = !state.token;
           }
         });
         chip.appendChild(resetBtn);
@@ -332,7 +390,8 @@ export function renderPositions(positions, onUnauthorized) {
     state.expandedPositionId !== null &&
     activeEl &&
     dom.positionsBody.contains(activeEl) &&
-    activeEl.tagName === "INPUT"
+    activeEl.tagName === "INPUT" &&
+    list.some((p) => p && p.id === state.expandedPositionId)
   ) {
     // Do not tear down the active inline stops form while the operator is typing.
     updatePositionsLivePnl();
@@ -456,17 +515,24 @@ export function renderPositions(positions, onUnauthorized) {
     closeBtn.className = "btn btn-panic btn-xs";
     closeBtn.textContent = "Close";
     closeBtn.disabled = !state.token || posId === undefined || posId === null;
+    let closeConfirmTimer = null;
     closeBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       if (!state.token || posId == null) return;
       if (closeBtn.dataset.armed === "1") {
+        clearTimeout(closeConfirmTimer);
+        closeConfirmTimer = null;
+        closeBtn.dataset.armed = "0";
+        closeBtn.textContent = "Close";
         closeBtn.disabled = true;
         requestClosePosition(pos, closeBtn);
         return;
       }
       closeBtn.dataset.armed = "1";
       closeBtn.textContent = "Confirm?";
-      setTimeout(() => {
+      clearTimeout(closeConfirmTimer);
+      closeConfirmTimer = setTimeout(() => {
+        closeConfirmTimer = null;
         if (closeBtn.isConnected) {
           closeBtn.dataset.armed = "0";
           closeBtn.textContent = "Close";
@@ -685,19 +751,25 @@ export function renderOpenOrders(openOrders, onUnauthorized) {
     cancelBtn.className = "btn btn-panic btn-xs";
     cancelBtn.textContent = "Cancel";
     cancelBtn.disabled = !state.token || ordId === undefined || ordId === null || !ordSymbol;
+    let cancelConfirmTimer = null;
     cancelBtn.addEventListener("click", async () => {
       if (!state.token || ordId === undefined || ordId === null || !ordSymbol) return;
       if (cancelBtn.dataset.armed !== "1") {
         cancelBtn.dataset.armed = "1";
         cancelBtn.textContent = "Confirm?";
-        setTimeout(() => {
-          if (cancelBtn.isConnected) {
+        clearTimeout(cancelConfirmTimer);
+        cancelConfirmTimer = setTimeout(() => {
+          cancelConfirmTimer = null;
+          if (cancelBtn.isConnected && !cancelBtn.disabled) {
             cancelBtn.dataset.armed = "0";
             cancelBtn.textContent = "Cancel";
           }
         }, 4000);
         return;
       }
+      clearTimeout(cancelConfirmTimer);
+      cancelConfirmTimer = null;
+      cancelBtn.dataset.armed = "0";
       cancelBtn.disabled = true;
       cancelBtn.textContent = "Canceling...";
       try {
@@ -910,8 +982,8 @@ export function renderSignalDiagnostics(diagnostics, onSelectSymbol) {
   tbody.replaceChildren(frag);
 }
 
-export function renderRiskGuards(guards) {
-  renderCircuitBreakerBanner(guards);
+export function renderRiskGuards(guards, onUnauthorized) {
+  renderCircuitBreakerBanner(guards, onUnauthorized);
 
   const g = guards && typeof guards === "object" ? guards : {};
   const dailyLossEl = document.getElementById("rg-daily-loss");
@@ -1254,7 +1326,8 @@ function buildLogElement(item) {
     const level = item.level ? String(item.level).toUpperCase() : "INFO";
     const msg = item.message !== undefined ? String(item.message) : "";
     el.textContent = ts + "[" + level + "] " + msg;
-    el.classList.add("log-" + level.toLowerCase());
+    const safeLevel = level.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "info";
+    el.classList.add("log-" + safeLevel);
   } else {
     el.textContent = String(item ?? "");
   }
@@ -1400,6 +1473,20 @@ function renderLiveEquityAndAnalytics(metrics) {
     chartEl.classList.add("hidden");
     return;
   }
+  const eqDedup = new Map();
+  for (const pt of curve) {
+    if (!pt || typeof pt !== "object") continue;
+    const rawT = Number(pt.time);
+    const val = Number(pt.equity || 0);
+    if (!Number.isFinite(rawT) || !Number.isFinite(val)) continue;
+    const sec = rawT > 1e12 ? Math.floor(rawT / 1000) : Math.floor(rawT);
+    eqDedup.set(sec, { time: sec, value: val });
+  }
+  const eqData = Array.from(eqDedup.values()).sort((a, b) => a.time - b.time);
+  if (eqData.length === 0) {
+    chartEl.classList.add("hidden");
+    return;
+  }
   chartEl.classList.remove("hidden");
 
   const palette = getChartPalette(getTheme());
@@ -1446,18 +1533,6 @@ function renderLiveEquityAndAnalytics(metrics) {
       }
     }
   }
-
-  const eqDedup = new Map();
-  for (const pt of curve) {
-    if (!pt || typeof pt !== "object") continue;
-    const rawT = Number(pt.time);
-    const val = Number(pt.equity || 0);
-    if (!Number.isFinite(rawT) || !Number.isFinite(val)) continue;
-    const sec = rawT > 1e12 ? Math.floor(rawT / 1000) : Math.floor(rawT);
-    eqDedup.set(sec, { time: sec, value: val });
-  }
-  const eqData = Array.from(eqDedup.values()).sort((a, b) => a.time - b.time);
-  if (eqData.length === 0) return;
 
   const lastEq = Number(eqData[eqData.length - 1].value || 0);
   const lineCol = lastEq >= 0 ? palette.up : palette.down;
@@ -1552,20 +1627,24 @@ export function renderTcaAnalytics(tca) {
   _fillBreakdown(typeBody, data.by_order_type, "order_type");
 }
 
-export async function loadTcaAnalytics() {
+export async function loadTcaAnalytics(onUnauthorized) {
   if (!state.token) return;
   try {
     const tca = await apiFetch(state.token, "/api/v1/tca?limit=500");
     renderTcaAnalytics(tca);
   } catch (err) {
-    showBanner("Failed to load TCA analytics: " + err.message, "error");
+    if (err && err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
+      onUnauthorized();
+    } else {
+      showBanner("Failed to load TCA analytics: " + err.message, "error");
+    }
   }
 }
 
 export async function maybeRefreshMetricsAndTrades(force, onUnauthorized, notifyAlert) {
   const now = Date.now();
-  if (!force && (now - lastMetricsFetchAt < 10000 || !state.token)) return;
-  if (!state.token) return;
+  if (!force && (now - lastMetricsFetchAt < 10000 || !state.token)) return false;
+  if (!state.token) return false;
   lastMetricsFetchAt = now;
 
   const limit = dom.tradesLimit ? Number(dom.tradesLimit.value) || 20 : 20;
@@ -1673,14 +1752,16 @@ export async function maybeRefreshMetricsAndTrades(force, onUnauthorized, notify
         tradesBody.replaceChildren(frag);
       }
     }
+    return true;
   } catch (err) {
     if (err && err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
       onUnauthorized();
     }
+    return false;
   }
 }
 
-export async function loadAuditOrders() {
+export async function loadAuditOrders(onUnauthorized) {
   const tbody = document.getElementById("audit-orders-body");
   const meta = document.getElementById("audit-orders-meta");
   if (!tbody || !state.token) return;
@@ -1721,7 +1802,11 @@ export async function loadAuditOrders() {
     }
     tbody.replaceChildren(frag);
   } catch (err) {
-    showBanner("Failed to load audit orders: " + err.message, "error");
+    if (err && err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
+      onUnauthorized();
+    } else {
+      showBanner("Failed to load audit orders: " + err.message, "error");
+    }
   }
 }
 

@@ -1,5 +1,5 @@
-import { formatNumber, formatPrice, formatQty } from "./format.js?v=12";
-import { dom, state } from "./state.js?v=12";
+import { formatNumber, formatPrice, formatQty } from "./format.js?v=13";
+import { dom, state } from "./state.js?v=13";
 
 const MAX_ORDERBOOK_ROWS = 12;
 
@@ -155,9 +155,19 @@ export function renderOrderbook(depthBySymbol) {
   const book = depthBySymbol && depthBySymbol[sym];
   if (!book) {
     state.lastMidPrice = null;
-    if (dom.kpiMid) dom.kpiMid.textContent = "--";
+    if (tickFlashTimer !== null) {
+      clearTimeout(tickFlashTimer);
+      tickFlashTimer = null;
+    }
+    if (dom.kpiMid) {
+      dom.kpiMid.classList.remove("tick-up", "tick-down");
+      dom.kpiMid.textContent = "--";
+    }
     if (dom.kpiSpread) dom.kpiSpread.textContent = "--";
-    if (dom.obMidPrice) dom.obMidPrice.textContent = "--";
+    if (dom.obMidPrice) {
+      dom.obMidPrice.classList.remove("tick-up", "tick-down");
+      dom.obMidPrice.textContent = "--";
+    }
     if (dom.obSpreadPct) dom.obSpreadPct.textContent = "Spread: --";
     patchSidePool(asksPool, [], 0, "No ask depth for " + sym);
     patchSidePool(bidsPool, [], 0, "No bid depth for " + sym);
@@ -180,18 +190,20 @@ export function renderOrderbook(depthBySymbol) {
 
   const asks = [];
   for (let i = 0; i < rawAsks.length; i++) {
+    if (!Array.isArray(rawAsks[i])) continue;
     const p = Number(rawAsks[i][0]);
     const q = Number(rawAsks[i][1]);
-    if (Number.isFinite(p) && Number.isFinite(q)) asks.push([p, q]);
+    if (Number.isFinite(p) && Number.isFinite(q) && p > 0 && q > 0) asks.push([p, q]);
   }
   asks.sort((a, b) => a[0] - b[0]);
   const topAsks = asks.slice(0, MAX_ORDERBOOK_ROWS).reverse();
 
   const bids = [];
   for (let i = 0; i < rawBids.length; i++) {
+    if (!Array.isArray(rawBids[i])) continue;
     const p = Number(rawBids[i][0]);
     const q = Number(rawBids[i][1]);
-    if (Number.isFinite(p) && Number.isFinite(q)) bids.push([p, q]);
+    if (Number.isFinite(p) && Number.isFinite(q) && p > 0 && q > 0) bids.push([p, q]);
   }
   bids.sort((a, b) => b[0] - a[0]);
   const topBids = bids.slice(0, MAX_ORDERBOOK_ROWS);

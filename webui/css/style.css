@@ -1598,6 +1598,25 @@ th.num {
   color: var(--text-muted, #cbd5e1);
 }
 
+#ai-output {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+
+.ai-analyst-controls {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+}
+
+#ai-focus {
+  min-width: 220px;
+  flex: 1 1 220px;
+}
+
 #config-fields textarea {
   width: 100%;
   min-height: 84px;
@@ -1781,7 +1800,8 @@ th.num {
 .bt-field select,
 #trades-limit,
 #logs-level-filter,
-#logs-search {
+#logs-search,
+#ai-focus {
   background: var(--bg-input, #0f172a);
   color: var(--text-primary, #f1f5f9);
   border: 1px solid var(--border, #263042);
@@ -1882,7 +1902,7 @@ th.num {
 [data-theme="light"] .bt-metric-card,
 [data-theme="light"] .setup-pubkey-box {
   background: var(--bg-well);
-  border-color: var(--border-subtle);
+  border-color: var(--border-hairline);
   color: var(--text-primary);
 }
 

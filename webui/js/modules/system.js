@@ -1,6 +1,6 @@
-import { apiFetch } from "./api.js?v=12";
-import { showBanner, showToast } from "./modals.js?v=12";
-import { state } from "./state.js?v=12";
+import { apiFetch } from "./api.js?v=13";
+import { showBanner, showToast } from "./modals.js?v=13";
+import { state } from "./state.js?v=13";
 
 const GOLIVE_STORAGE_KEY = "bb_golive_checks";
 
@@ -317,7 +317,7 @@ function renderPairLocksList(locks, onUnauthorized) {
           showBanner("Failed to unlock pair: " + err.message, "error");
         }
       } finally {
-        btn.disabled = false;
+        btn.disabled = !state.token;
       }
     });
 
@@ -480,6 +480,77 @@ export function renderSystemResources(snap) {
   }
 }
 
+export function resetSystemViews() {
+  const scoreEl = document.getElementById("readiness-score-badge");
+  const statusEl = document.getElementById("readiness-status-badge");
+  const gridEl = document.getElementById("readiness-checks-grid");
+  if (scoreEl) {
+    scoreEl.className = "badge badge-muted num";
+    scoreEl.textContent = "-- / 100";
+  }
+  if (statusEl) {
+    statusEl.className = "badge badge-muted";
+    statusEl.textContent = "--";
+  }
+  if (gridEl) {
+    gridEl.textContent = "";
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "Connect with admin token to evaluate 8 readiness checks.";
+    gridEl.appendChild(p);
+  }
+  const ordersEl = document.getElementById("hardening-orders-label");
+  const weightLabel = document.getElementById("hardening-weight-label");
+  const weightFill = document.getElementById("hardening-weight-fill");
+  const filtersBody = document.getElementById("hardening-filters-body");
+  if (ordersEl) ordersEl.textContent = "Orders 10s/1m: --";
+  if (weightLabel) weightLabel.textContent = "0 / 1200 (0%)";
+  if (weightFill) {
+    weightFill.style.width = "0%";
+    weightFill.setAttribute("aria-valuenow", "0");
+    weightFill.classList.remove("is-warn", "is-crit");
+  }
+  if (filtersBody) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 5;
+    td.className = "empty-cell";
+    td.textContent = "No exchange filters loaded yet";
+    tr.appendChild(td);
+    filtersBody.replaceChildren(tr);
+  }
+  const backupsWrap = document.getElementById("backups-list");
+  if (backupsWrap) {
+    backupsWrap.textContent = "";
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "No backups listed yet.";
+    backupsWrap.appendChild(p);
+  }
+  const locksWrap = document.getElementById("pair-locks-list");
+  if (locksWrap) {
+    locksWrap.textContent = "";
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "No active pair locks.";
+    locksWrap.appendChild(p);
+  }
+  const recMeta = document.getElementById("reconcile-result-meta");
+  if (recMeta) recMeta.textContent = "";
+  const diagOut = document.getElementById("system-diag-output");
+  if (diagOut) {
+    diagOut.textContent = "";
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "Run Doctor, Preflight, or Test Notification to inspect system health.";
+    diagOut.appendChild(p);
+  }
+  const aiOut = document.getElementById("ai-output");
+  if (aiOut) aiOut.textContent = "No analysis yet.";
+  const aiFocus = document.getElementById("ai-focus");
+  if (aiFocus) aiFocus.value = "";
+}
+
 export function initSystemDiagnostics(onUnauthorized) {
   renderGoLiveChecklist();
 
@@ -507,7 +578,7 @@ export function initSystemDiagnostics(onUnauthorized) {
           renderSystemDiagOutput(act.label + " Error", { error: err.message });
         }
       } finally {
-        btn.disabled = false;
+        btn.disabled = !state.token;
       }
     });
   }
@@ -536,7 +607,7 @@ export function initSystemDiagnostics(onUnauthorized) {
           out.textContent = `Error: ${err.message}`;
         }
       } finally {
-        aiBtn.disabled = false;
+        aiBtn.disabled = !state.token;
       }
     });
   }
@@ -556,7 +627,7 @@ export function initSystemDiagnostics(onUnauthorized) {
         if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") onUnauthorized();
         else showBanner("Readiness check failed: " + err.message, "error");
       } finally {
-        refreshReadinessBtn.disabled = false;
+        refreshReadinessBtn.disabled = !state.token;
       }
     });
   }
@@ -576,7 +647,7 @@ export function initSystemDiagnostics(onUnauthorized) {
         if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") onUnauthorized();
         else showBanner("Hardening telemetry failed: " + err.message, "error");
       } finally {
-        refreshHardeningBtn.disabled = false;
+        refreshHardeningBtn.disabled = !state.token;
       }
     });
   }
@@ -601,7 +672,7 @@ export function initSystemDiagnostics(onUnauthorized) {
         if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") onUnauthorized();
         else showBanner("Backup failed: " + err.message, "error");
       } finally {
-        createBackupBtn.disabled = false;
+        createBackupBtn.disabled = !state.token;
       }
     });
   }
@@ -627,7 +698,7 @@ export function initSystemDiagnostics(onUnauthorized) {
         if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") onUnauthorized();
         else showBanner("Reconcile failed: " + err.message, "error");
       } finally {
-        reconcileBtn.disabled = false;
+        reconcileBtn.disabled = !state.token;
       }
     });
   }
@@ -664,7 +735,7 @@ export function initSystemDiagnostics(onUnauthorized) {
         if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") onUnauthorized();
         else showBanner("Pair lock failed: " + err.message, "error");
       } finally {
-        if (addBtn) addBtn.disabled = false;
+        if (addBtn) addBtn.disabled = !state.token;
       }
     });
   }

@@ -1,6 +1,6 @@
-import { apiFetch } from "./api.js?v=12";
-import { showBanner, showToast } from "./modals.js?v=12";
-import { dom, state } from "./state.js?v=12";
+import { apiFetch } from "./api.js?v=13";
+import { showBanner, showToast } from "./modals.js?v=13";
+import { dom, state } from "./state.js?v=13";
 
 const CONFIG_ENUMS = {
   sizing_mode: [
@@ -216,6 +216,7 @@ const CONFIG_GROUPS = [
 
 let lastLoadedConfig = null;
 let activeCategoryFilter = "all";
+let configLoadSeq = 0;
 
 function formatConfigLabel(key) {
   return String(key)
@@ -454,11 +455,24 @@ export function renderConfigFields(cfg) {
   applyFieldFilters();
 }
 
+export function resetConfigDrawerState() {
+  configLoadSeq += 1;
+  lastLoadedConfig = null;
+  if (dom.configFields) dom.configFields.textContent = "";
+  if (dom.configStatus) dom.configStatus.textContent = "";
+  if (dom.configSearch) dom.configSearch.value = "";
+  if (dom.configDirtyBadge) {
+    dom.configDirtyBadge.textContent = "No changes";
+    dom.configDirtyBadge.classList.remove("has-dirty");
+  }
+}
+
 export function isConfigDrawerOpen() {
   return Boolean(dom.configModal && !dom.configModal.classList.contains("hidden"));
 }
 
 export function closeConfigDrawer() {
+  configLoadSeq += 1;
   if (dom.configModal) {
     dom.configModal.classList.add("hidden");
     dom.configModal.classList.remove("is-open");
@@ -471,22 +485,25 @@ export async function openConfigDrawer(closeSetupFn, onUnauthorized, opts = {}) 
   if (typeof closeSetupFn === "function") closeSetupFn();
   if (opts && typeof opts.group === "string" && opts.group) {
     setActiveCategoryFilter(opts.group);
-    if (dom.configSearch) dom.configSearch.value = "";
   } else {
     setActiveCategoryFilter("all");
   }
+  if (dom.configSearch) dom.configSearch.value = "";
   if (dom.configStatus) dom.configStatus.textContent = "Loading...";
   if (dom.configBackdrop) dom.configBackdrop.classList.remove("hidden");
   dom.configModal.classList.remove("hidden");
   dom.configModal.classList.add("is-open");
 
+  const reqSeq = ++configLoadSeq;
   try {
     const cfg = await apiFetch(state.token, "/api/v1/config");
+    if (reqSeq !== configLoadSeq || !isConfigDrawerOpen()) return;
     lastLoadedConfig = cfg;
     renderConfigFields(cfg);
     if (dom.configStatus) dom.configStatus.textContent = "";
     if (dom.configSearch) dom.configSearch.focus();
   } catch (err) {
+    if (reqSeq !== configLoadSeq) return;
     if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
       closeConfigDrawer();
       onUnauthorized();
@@ -619,14 +636,17 @@ export function initConfigDrawer(onUnauthorized, closeSetupFn) {
       const changesLiveSwitch =
         patch.risk &&
         ("paper_trading" in patch.risk || "armed_for_live_orders" in patch.risk);
+      const loosensLiveGuard =
+        (patch.exchange && patch.exchange.testnet === false) ||
+        (patch.risk && patch.risk.enforce_readiness_arming_gate === false);
+      const needsLiveConfirm = (enablesLiveTrading && changesLiveSwitch) || loosensLiveGuard;
       if (
-        enablesLiveTrading &&
-        changesLiveSwitch &&
-        !window.confirm("This enables live orders. Continue only if this is intentional.")
+        needsLiveConfirm &&
+        !window.confirm("This enables live orders or disables live safety guards. Continue only if this is intentional.")
       ) {
         return;
       }
-      if (enablesLiveTrading && changesLiveSwitch) {
+      if (needsLiveConfirm) {
         patch.confirm_live_trading = true;
       }
 
@@ -675,7 +695,7 @@ export function initConfigDrawer(onUnauthorized, closeSetupFn) {
           dom.configStatus.textContent = "Error: " + err.message;
         }
       } finally {
-        if (saveBtn) saveBtn.disabled = false;
+        if (saveBtn) saveBtn.disabled = !state.token;
       }
     });
   }

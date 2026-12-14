@@ -1,4 +1,4 @@
-import { loadStoredToken } from "./api.js?v=12";
+import { loadStoredToken } from "./api.js?v=13";
 
 export const DEFAULT_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"];
 const MAX_LOGS = 200;

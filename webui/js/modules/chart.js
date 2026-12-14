@@ -1,11 +1,12 @@
-import { apiFetch } from "./api.js?v=12";
-import { formatPrice, normalizeCandle, toFiniteOrNull } from "./format.js?v=12";
-import { showBanner, showToast } from "./modals.js?v=12";
-import { dom, state } from "./state.js?v=12";
-import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=12";
+import { apiFetch } from "./api.js?v=13";
+import { formatPrice, normalizeCandle, toFiniteOrNull } from "./format.js?v=13";
+import { showBanner, showToast } from "./modals.js?v=13";
+import { dom, state } from "./state.js?v=13";
+import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=13";
 
 const OVERLAY_STORAGE_KEY = "bb_chart_overlays";
 let activePriceLines = [];
+let chartThemeUnsub = null;
 
 export function getChartOverlays() {
   const defaults = { vol: true, ema: true, brackets: true, markers: true };
@@ -319,7 +320,7 @@ export function updateChartIndicatorStrip() {
   });
 }
 
-function bindChartToolbarControls() {
+function bindChartToolbarControls(onUnauthorized = null) {
   document.querySelectorAll("[data-chart-overlay]").forEach((btn) => {
     if (btn.dataset.bound === "1") return;
     btn.dataset.bound = "1";
@@ -346,7 +347,7 @@ function bindChartToolbarControls() {
         state.chartFittedKey = "";
         updateChartIndicatorStrip();
         showToast(`Viewing ${tf} chart`, "info");
-        await loadHistoricalCandles(state.selectedSymbol, null, tf);
+        await loadHistoricalCandles(state.selectedSymbol, onUnauthorized, tf);
       } catch (err) {
         showBanner("Timeframe view change failed: " + err.message, "error");
       } finally {
@@ -368,7 +369,7 @@ export function hideChartFallback() {
   dom.chartFallback.classList.add("hidden");
 }
 
-export function initChart() {
+export function initChart(onUnauthorized = null) {
   if (
     typeof window.LightweightCharts === "undefined" ||
     typeof window.LightweightCharts.createChart !== "function"
@@ -446,11 +447,15 @@ export function initChart() {
   state.emaFastSeries = emaFastSeries;
   state.emaSlowSeries = emaSlowSeries;
 
-  bindChartToolbarControls();
+  bindChartToolbarControls(onUnauthorized);
   applyOverlayVisibility();
   updateChartIndicatorStrip();
 
-  onThemeChange((nextPalette) => {
+  if (typeof chartThemeUnsub === "function") {
+    chartThemeUnsub();
+    chartThemeUnsub = null;
+  }
+  chartThemeUnsub = onThemeChange((nextPalette) => {
     if (!state.chart || !state.candleSeries) return;
     state.chart.applyOptions({
       layout: {

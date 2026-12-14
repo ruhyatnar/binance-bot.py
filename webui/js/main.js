@@ -1,22 +1,23 @@
-import { apiFetch, clearStoredToken, saveStoredToken } from "./modules/api.js?v=12";
-import { initBacktest, syncBacktestSymbols } from "./modules/backtest.js?v=12";
-import { initChart, loadHistoricalCandles } from "./modules/chart.js?v=12";
+import { apiFetch, clearStoredToken, saveStoredToken } from "./modules/api.js?v=13";
+import { initBacktest, syncBacktestSymbols } from "./modules/backtest.js?v=13";
+import { initChart, loadHistoricalCandles } from "./modules/chart.js?v=13";
 import {
   closeConfigDrawer,
   initConfigDrawer,
+  isConfigDrawerOpen,
   openConfigDrawer,
-} from "./modules/config-drawer.js?v=12";
+} from "./modules/config-drawer.js?v=13";
 import {
   closeStopsModal,
   initStopsModal,
   showBanner,
   showToast,
-} from "./modules/modals.js?v=12";
-import { initOrderbook } from "./modules/orderbook.js?v=12";
-import { flushNow, initVisibilityResume } from "./modules/render-scheduler.js?v=12";
-import { closeSetupModal, initSetupWizard } from "./modules/setup.js?v=12";
-import { dom, state } from "./modules/state.js?v=12";
-import { initSystemDiagnostics, refreshSystemOps } from "./modules/system.js?v=12";
+} from "./modules/modals.js?v=13";
+import { initOrderbook } from "./modules/orderbook.js?v=13";
+import { flushNow, initVisibilityResume } from "./modules/render-scheduler.js?v=13";
+import { closeSetupModal, initSetupWizard } from "./modules/setup.js?v=13";
+import { dom, state } from "./modules/state.js?v=13";
+import { initSystemDiagnostics, refreshSystemOps } from "./modules/system.js?v=13";
 import {
   exportTradesCsv,
   loadAuditOrders,
@@ -24,8 +25,8 @@ import {
   maybeRefreshMetricsAndTrades,
   renderLogs,
   renderScreener,
-} from "./modules/tables.js?v=12";
-import { syncThemeToggleButton, toggleTheme } from "./modules/theme.js?v=12";
+} from "./modules/tables.js?v=13";
+import { syncThemeToggleButton, toggleTheme } from "./modules/theme.js?v=13";
 import {
   bootstrapSession,
   disconnectWebSocket,
@@ -39,7 +40,7 @@ import {
   setAuthBarState,
   setConnectionState,
   setWsThresholdsPreset,
-} from "./modules/ws.js?v=12";
+} from "./modules/ws.js?v=13";
 
 function updateOfflineBanner() {
   const banner = document.getElementById("offline-banner");
@@ -98,8 +99,8 @@ function activateTab(tabName) {
     window.dispatchEvent(new Event("resize"));
   } else if (tabName === "trades") {
     if (state.token) {
-      loadAuditOrders();
-      loadTcaAnalytics();
+      loadAuditOrders(handleUnauthorized);
+      loadTcaAnalytics(handleUnauthorized);
     }
     const eqEl = document.getElementById("live-equity-chart");
     if (state.liveEquityChart && eqEl && eqEl.clientWidth > 0) {
@@ -249,7 +250,7 @@ function bindTopbarAndActions() {
   }
 
   if (dom.authForm) {
-    dom.authForm.addEventListener("submit", (event) => {
+    dom.authForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       const entered = dom.tokenInput.value.trim();
       if (!entered) {
@@ -259,8 +260,8 @@ function bindTopbarAndActions() {
       state.token = entered;
       saveStoredToken(entered);
       if (dom.tokenHelpHint) dom.tokenHelpHint.classList.add("hidden");
-      bootstrapSession();
-      if (state.activeTab === "system") refreshSystemOps(handleUnauthorized);
+      await bootstrapSession();
+      if (state.activeTab === "system" && state.token) refreshSystemOps(handleUnauthorized);
     });
   }
 
@@ -398,10 +399,10 @@ function bindTopbarAndActions() {
   }
 
   const refreshAuditBtn = document.getElementById("btn-refresh-audit-orders");
-  if (refreshAuditBtn) refreshAuditBtn.addEventListener("click", loadAuditOrders);
+  if (refreshAuditBtn) refreshAuditBtn.addEventListener("click", () => loadAuditOrders(handleUnauthorized));
 
   const refreshTcaBtn = document.getElementById("btn-refresh-tca");
-  if (refreshTcaBtn) refreshTcaBtn.addEventListener("click", loadTcaAnalytics);
+  if (refreshTcaBtn) refreshTcaBtn.addEventListener("click", () => loadTcaAnalytics(handleUnauthorized));
 
   const exportBtn = document.getElementById("btn-export-csv");
   if (exportBtn) exportBtn.addEventListener("click", exportTradesCsv);
@@ -422,6 +423,10 @@ function bindTopbarAndActions() {
       const stopsOpen = !document.getElementById("stops-modal")?.classList.contains("hidden");
       if (setupOpen || stopsOpen) return;
       event.preventDefault();
+      if (isConfigDrawerOpen()) {
+        if (dom.configSearch) dom.configSearch.focus();
+        return;
+      }
       openConfigDrawer(closeSetupModal, handleUnauthorized);
     }
   });
@@ -436,14 +441,14 @@ function init() {
   });
   initRenderPipeline();
   initOrderbook();
-  initChart();
+  initChart(handleUnauthorized);
   initTabs();
   initChromeControls();
   initConfigDrawer(handleUnauthorized, closeSetupModal);
   initStopsModal(handleUnauthorized);
   initBacktest(handleUnauthorized);
   initSystemDiagnostics(handleUnauthorized);
-  initSetupWizard(bootstrapSession);
+  initSetupWizard(bootstrapSession, handleUnauthorized);
   initAlertsButton();
   bindTopbarAndActions();
 

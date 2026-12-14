@@ -1,5 +1,5 @@
-import { apiFetch, clearStoredToken } from "./api.js?v=12";
-import { syncBacktestSymbols } from "./backtest.js?v=12";
+import { apiFetch, clearStoredToken } from "./api.js?v=13";
+import { syncBacktestSymbols } from "./backtest.js?v=13";
 import {
   loadHistoricalCandles,
   syncPositionPriceLines,
@@ -7,15 +7,15 @@ import {
   updateChartIndicatorStrip,
   updateLatestCandle,
   updateLiveMidPriceCandle,
-} from "./chart.js?v=12";
-import { closeConfigDrawer, syncConfigFromWs } from "./config-drawer.js?v=12";
-import { formatNumber, formatSignedUsd, formatTimestamp } from "./format.js?v=12";
-import { closeStopsModal, showBanner, showToast } from "./modals.js?v=12";
-import { renderOrderbook } from "./orderbook.js?v=12";
-import { flushNow, markDirty, registerRenderer } from "./render-scheduler.js?v=12";
-import { closeSetupModal, openSetupModal } from "./setup.js?v=12";
-import { applyWsFrame, dom, state } from "./state.js?v=12";
-import { renderSystemResources } from "./system.js?v=12";
+} from "./chart.js?v=13";
+import { closeConfigDrawer, resetConfigDrawerState, syncConfigFromWs } from "./config-drawer.js?v=13";
+import { formatNumber, formatSignedUsd, formatTimestamp } from "./format.js?v=13";
+import { closeStopsModal, showBanner, showToast } from "./modals.js?v=13";
+import { renderOrderbook } from "./orderbook.js?v=13";
+import { flushNow, markDirty, registerRenderer } from "./render-scheduler.js?v=13";
+import { closeSetupModal, openSetupModal } from "./setup.js?v=13";
+import { applyWsFrame, dom, state } from "./state.js?v=13";
+import { renderSystemResources, resetSystemViews } from "./system.js?v=13";
 import {
   getActiveBreakersList,
   loadAuditOrders,
@@ -27,10 +27,11 @@ import {
   renderRiskGuards,
   renderScreener,
   renderSignalDiagnostics,
+  resetAnalyticsAndAuditViews,
   resetTableCaches,
   updatePositionsLivePnl,
-} from "./tables.js?v=12";
-import { renderBentoWidgets, resetWidgetCaches } from "./widgets.js?v=12";
+} from "./tables.js?v=13";
+import { renderBentoWidgets, resetWidgetCaches } from "./widgets.js?v=13";
 
 const WS_THRESHOLDS_KEY = "bb_ws_thresholds";
 const WS_PRESETS = {
@@ -120,6 +121,7 @@ const AUTH_ACTION_IDS = [
   "btn-run-doctor",
   "btn-run-preflight",
   "btn-test-notification",
+  "btn-ai-analyze",
 ];
 
 export function setAuthBarState(isAuthenticated) {
@@ -203,9 +205,12 @@ export function selectSymbol(sym) {
   state.selectedSymbol = clean;
   state.lastCandleTime = null;
   state.lastCandleBar = null;
+  state.candleHistory = [];
   state.lastMidPrice = null;
   state.chartFittedKey = "";
   if (dom.chartTitle) dom.chartTitle.textContent = clean + " Candlestick Chart";
+  syncPositionPriceLines([], clean);
+  syncTradeMarkers([], clean);
   updateChartIndicatorStrip();
   flushNow("orderbook", "screener", "diagnostics", "bento");
   loadHistoricalCandles(clean, handleUnauthorized);
@@ -238,9 +243,7 @@ function syncSymbolDropdown(symbols) {
   if (cleaned.includes(prevSelected)) {
     dom.symbolSelect.value = prevSelected;
   } else {
-    state.selectedSymbol = cleaned[0];
-    dom.symbolSelect.value = state.selectedSymbol;
-    loadHistoricalCandles(state.selectedSymbol, handleUnauthorized);
+    selectSymbol(cleaned[0]);
   }
   syncBacktestSymbols();
 }
@@ -340,6 +343,8 @@ function renderMetaAndKpis() {
     }
     if (typeof data.setup_required === "boolean") {
       state.setupRequired = data.setup_required;
+      const setupBanner = document.getElementById("setup-required-banner");
+      if (setupBanner) setupBanner.classList.toggle("hidden", !state.setupRequired);
     }
     dom.btnToggle.disabled = !state.token || Boolean(data.setup_required || state.setupRequired);
   }
@@ -465,7 +470,7 @@ export function initRenderPipeline() {
   registerRenderer("riskGuards", () => {
     const snap = state.lastSnapshot;
     const guards = snap ? snap.risk_guards : null;
-    renderRiskGuards(guards);
+    renderRiskGuards(guards, handleUnauthorized);
     notifyBreakerTransitions(guards);
   });
   registerRenderer("diagnostics", () => {
@@ -521,7 +526,9 @@ export function renderSnapshot(data, rawByteLen = 0) {
 
   if (sections.length > 0) markDirty(...sections);
   Promise.resolve(maybeRefreshMetricsAndTrades(false, handleUnauthorized, sendAlertNotification)).then(
-    () => markDirty("bento")
+    (didUpdate) => {
+      if (didUpdate) markDirty("bento");
+    }
   );
 }
 
@@ -579,11 +586,21 @@ export function resetDashboardState() {
   state.lastTradesLimit = null;
   state.expandedPositionId = null;
   state.chartViewInterval = null;
+  state.klineInterval = null;
+  state.lastPatchedConfigVersion = 0;
+  state.setupRequired = false;
   state.wsLastFrameBytes = 0;
   state.activeBreakerCodes = new Set();
   state.breakerBaselineLoaded = false;
   resetTableCaches();
   resetWidgetCaches();
+  resetConfigDrawerState();
+  resetAnalyticsAndAuditViews();
+  resetSystemViews();
+
+  const setupBanner = document.getElementById("setup-required-banner");
+  if (setupBanner) setupBanner.classList.add("hidden");
+  if (dom.chartTitle) dom.chartTitle.textContent = state.selectedSymbol + " Candlestick Chart";
 
   if (dom.runBadge) {
     dom.runBadge.classList.remove("badge-running", "badge-paused");
@@ -795,16 +812,22 @@ export function connectWebSocket() {
   });
 }
 
+let bootstrapSeq = 0;
+
 export async function bootstrapSession() {
-  if (!state.token) {
+  const sessionToken = state.token;
+  if (!sessionToken) {
+    bootstrapSeq += 1;
     setConnectionState("idle");
     setAuthBarState(false);
     showBanner("Enter your admin token to connect to the trading bot.", "warn");
     return;
   }
 
+  const reqSeq = ++bootstrapSeq;
   try {
-    const status = await apiFetch(state.token, "/api/v1/status");
+    const status = await apiFetch(sessionToken, "/api/v1/status");
+    if (reqSeq !== bootstrapSeq || state.token !== sessionToken) return;
     setAuthBarState(true);
     renderSnapshot(status);
     flushNow("meta", "balances", "orderbook", "positions", "orders", "diagnostics", "screener", "riskGuards", "bento", "logs");
@@ -814,17 +837,18 @@ export async function bootstrapSession() {
     if (state.setupRequired) {
       if (setupBanner) setupBanner.classList.remove("hidden");
       if (dom.btnToggle) dom.btnToggle.disabled = true;
-      openSetupModal();
+      openSetupModal(handleUnauthorized);
     } else if (setupBanner) {
       setupBanner.classList.add("hidden");
     }
 
     loadHistoricalCandles(state.selectedSymbol, handleUnauthorized);
     if (state.activeTab === "trades") {
-      loadAuditOrders();
+      loadAuditOrders(handleUnauthorized);
     }
     connectWebSocket();
   } catch (err) {
+    if (reqSeq !== bootstrapSeq || state.token !== sessionToken) return;
     if (err.message === "UNAUTHORIZED") {
       handleUnauthorized();
     } else {

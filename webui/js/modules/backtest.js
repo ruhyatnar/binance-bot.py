@@ -1,8 +1,8 @@
-import { apiFetch } from "./api.js?v=12";
-import { formatDateTime, formatNumber, formatPrice, formatQty, formatSignedUsd } from "./format.js?v=12";
-import { showBanner, showToast } from "./modals.js?v=12";
-import { dom, state } from "./state.js?v=12";
-import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=12";
+import { apiFetch } from "./api.js?v=13";
+import { formatDateTime, formatNumber, formatPrice, formatQty, formatSignedUsd } from "./format.js?v=13";
+import { showBanner, showToast } from "./modals.js?v=13";
+import { dom, state } from "./state.js?v=13";
+import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=13";
 
 let btResizeObserver = null;
 let btThemeUnsub = null;
@@ -366,7 +366,8 @@ function readBacktestFormPayload() {
   const interval = document.getElementById("bt-interval").value;
   const detailEl = document.getElementById("bt-detail-interval");
   const timeframeDetail = detailEl ? detailEl.value : "";
-  const limit = Number(document.getElementById("bt-limit").value) || 500;
+  const rawLimit = Number(document.getElementById("bt-limit").value);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.trunc(rawLimit) : 500;
   const feeEl = document.getElementById("bt-fee-pct");
   const slipEl = document.getElementById("bt-slippage-bps");
   const simLimitEl = document.getElementById("bt-simulate-limit");
@@ -374,11 +375,24 @@ function readBacktestFormPayload() {
 
   const payload = { symbol, interval, limit };
   if (timeframeDetail) payload.timeframe_detail = timeframeDetail;
-  if (feeEl && feeEl.value !== "") payload.fee_rate_pct = Number(feeEl.value);
-  if (slipEl && slipEl.value !== "") payload.slippage_bps = Number(slipEl.value);
+  if (feeEl && feeEl.value !== "") {
+    const feeVal = Number(feeEl.value);
+    if (Number.isFinite(feeVal)) payload.fee_rate_pct = feeVal;
+  }
+  if (slipEl && slipEl.value !== "") {
+    const slipVal = Number(slipEl.value);
+    if (Number.isFinite(slipVal)) payload.slippage_bps = slipVal;
+  }
   if (simLimitEl && simLimitEl.checked) payload.simulate_limit_entry = true;
   if (cacheEl && cacheEl.checked) payload.use_cache = true;
   return payload;
+}
+
+function setBacktestButtonsDisabled(disabled) {
+  for (const id of ["btn-run-backtest", "btn-validate-backtest", "btn-compare-presets"]) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = disabled;
+  }
 }
 
 export function initBacktest(onUnauthorized) {
@@ -391,11 +405,10 @@ export function initBacktest(onUnauthorized) {
       return;
     }
     const statusEl = document.getElementById("backtest-status");
-    const btn = document.getElementById("btn-run-backtest");
     const comparePanel = document.getElementById("bt-compare-panel");
     if (comparePanel) comparePanel.classList.add("hidden");
     if (statusEl) statusEl.textContent = "Running...";
-    if (btn) btn.disabled = true;
+    setBacktestButtonsDisabled(true);
     try {
       const bodyPayload = readBacktestFormPayload();
       const res = await apiFetch(state.token, "/api/v1/backtest/run", {
@@ -411,7 +424,7 @@ export function initBacktest(onUnauthorized) {
         showBanner("Backtest failed: " + err.message, "error");
       }
     } finally {
-      if (btn) btn.disabled = false;
+      setBacktestButtonsDisabled(!state.token);
     }
   });
 
@@ -426,7 +439,7 @@ export function initBacktest(onUnauthorized) {
       const comparePanel = document.getElementById("bt-compare-panel");
       if (comparePanel) comparePanel.classList.add("hidden");
       if (statusEl) statusEl.textContent = "Validating (WFO + Monte Carlo)...";
-      validateBtn.disabled = true;
+      setBacktestButtonsDisabled(true);
       try {
         const bodyPayload = { ...readBacktestFormPayload(), n_windows: 4, monte_carlo_runs: 500 };
         const res = await apiFetch(state.token, "/api/v1/backtest/validate", {
@@ -443,7 +456,7 @@ export function initBacktest(onUnauthorized) {
           showBanner("Validation failed: " + err.message, "error");
         }
       } finally {
-        validateBtn.disabled = false;
+        setBacktestButtonsDisabled(!state.token);
       }
     });
   }
@@ -457,7 +470,7 @@ export function initBacktest(onUnauthorized) {
       }
       const statusEl = document.getElementById("backtest-status");
       if (statusEl) statusEl.textContent = "Comparing 3 presets...";
-      compareBtn.disabled = true;
+      setBacktestButtonsDisabled(true);
       try {
         const bodyPayload = readBacktestFormPayload();
         const res = await apiFetch(state.token, "/api/v1/backtest/compare", {
@@ -474,7 +487,7 @@ export function initBacktest(onUnauthorized) {
           showBanner("Preset comparison failed: " + err.message, "error");
         }
       } finally {
-        compareBtn.disabled = false;
+        setBacktestButtonsDisabled(!state.token);
       }
     });
   }

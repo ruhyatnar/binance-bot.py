@@ -1,5 +1,5 @@
-import { dom, state } from "./state.js?v=12";
-import { apiFetch } from "./api.js?v=12";
+import { dom, state } from "./state.js?v=13";
+import { apiFetch } from "./api.js?v=13";
 
 export function showBanner(message, type) {
   if (!dom.statusBanner) return;

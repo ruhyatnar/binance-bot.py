@@ -1,5 +1,5 @@
-import { formatCompactUsd, formatNumber, formatPrice, formatSignedUsd } from "./format.js?v=12";
-import { state } from "./state.js?v=12";
+import { formatCompactUsd, formatNumber, formatPrice, formatSignedUsd } from "./format.js?v=13";
+import { state } from "./state.js?v=13";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const SLICE_COLORS = ["#4c8df6", "#2fa37c", "#d99b38", "#06b6d4", "#a855f7", "#8fa1b5"];
