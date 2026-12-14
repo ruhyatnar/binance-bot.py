@@ -747,6 +747,18 @@
     </section>
 
     <section id="tab-system" class="tab-panel">
+      <section class="panel" aria-label="AI analyst">
+        <div class="panel-header">
+          <h2>AI Analyst (agy, read-only)</h2>
+          <span class="panel-meta">Analysis only; cannot place orders or change config</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <label for="ai-focus">Focus (optional)</label>
+          <input type="text" id="ai-focus" maxlength="300" placeholder="e.g. why is drawdown rising?" />
+          <button type="button" class="btn btn-primary btn-sm" id="btn-ai-analyze">Analyze</button>
+        </div>
+        <pre id="ai-output" class="system-diag-output" aria-live="polite">No analysis yet.</pre>
+      </section>
       <section class="panel system-resources-panel" aria-label="Backend system resources">
         <div class="panel-header">
           <h2>Backend Resources &amp; Stream</h2>

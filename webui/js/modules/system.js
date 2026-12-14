@@ -512,6 +512,35 @@ export function initSystemDiagnostics(onUnauthorized) {
     });
   }
 
+  const aiBtn = document.getElementById("btn-ai-analyze");
+  if (aiBtn) {
+    aiBtn.addEventListener("click", async () => {
+      if (!state.token) {
+        showBanner("Connect with admin token first.", "warn");
+        return;
+      }
+      const out = document.getElementById("ai-output");
+      aiBtn.disabled = true;
+      out.textContent = "Analyzing… (up to 2 minutes)";
+      try {
+        const focus = document.getElementById("ai-focus").value.trim();
+        const res = await apiFetch(state.token, "/api/v1/ai/analyze", {
+          method: "POST",
+          body: JSON.stringify({ focus }),
+        });
+        out.textContent = res.analysis || "(empty response)";
+      } catch (err) {
+        if (err.message === "UNAUTHORIZED" && typeof onUnauthorized === "function") {
+          onUnauthorized();
+        } else {
+          out.textContent = `Error: ${err.message}`;
+        }
+      } finally {
+        aiBtn.disabled = false;
+      }
+    });
+  }
+
   const refreshReadinessBtn = document.getElementById("btn-refresh-readiness");
   if (refreshReadinessBtn) {
     refreshReadinessBtn.addEventListener("click", async () => {

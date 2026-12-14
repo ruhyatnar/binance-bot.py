@@ -36,6 +36,7 @@ from core.telemetry import ProcessTelemetry
 from scripts.backtest import INTERVAL_MS as _BACKTEST_INTERVAL_MS
 from scripts.keygen import generate_ed25519_keypair
 from scripts.setup_wizard import save_setup_config_atomic, validate_env_value, write_env_atomic
+from server import ai_analyst
 from server.auth import AuthFailureLimiter, make_auth_dependency, verify_token_value
 
 logger = logging.getLogger(__name__)
@@ -248,6 +249,7 @@ def create_app(
     system_lock = asyncio.Lock()
     config_lock = asyncio.Lock()
     backtest_lock = asyncio.Lock()
+    ai_lock = asyncio.Lock()
     telemetry = ProcessTelemetry(ttl_seconds=5.0)
 
     ws_waiters: set[asyncio.Event] = set()
@@ -695,6 +697,32 @@ def create_app(
                 "equity_curve": [],
             }
         return await asyncio.to_thread(db.get_performance_metrics)
+
+    @app.post("/api/v1/ai/analyze")
+    async def ai_analyze_endpoint(
+        body: dict[str, Any] = Body(default_factory=dict),
+        _token: str = Depends(require_auth),
+    ) -> dict[str, Any]:
+        """Read-only analysis via the local agy CLI; never touches orders or config."""
+        if not ai_analyst.agy_available():
+            raise HTTPException(status_code=503, detail="agy CLI is not installed or not on PATH")
+        focus = body.get("focus", "")
+        if not isinstance(focus, str) or len(focus) > 300:
+            raise HTTPException(status_code=400, detail="focus must be a string up to 300 characters")
+        if ai_lock.locked():
+            raise HTTPException(status_code=409, detail="An AI analysis is already running")
+        async with ai_lock:
+            metrics = await asyncio.to_thread(db.get_performance_metrics) if db is not None else {}
+            trades = await asyncio.to_thread(db.get_closed_positions, limit=20) if db is not None else []
+            prompt = ai_analyst.build_prompt(_compute_runtime_meta(), metrics, trades, focus)
+            try:
+                text = await ai_analyst.run_agy(prompt)
+            except asyncio.TimeoutError:
+                raise HTTPException(status_code=504, detail="AI analysis timed out")
+            except Exception as exc:
+                logger.warning("AI analysis failed: %s", exc)
+                raise HTTPException(status_code=502, detail="AI analysis failed")
+        return {"analysis": _redact_secrets(text, config.bot_admin_token, config.binance_api_key, config.binance_api_secret)}
 
     @app.get("/api/v1/tca")
     async def tca_endpoint(

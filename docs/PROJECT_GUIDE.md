@@ -171,6 +171,9 @@ Rincian protokol, input, split, syarat, checklist, dan alur CLI terdapat di dua 
 
 - **Screen strategi harian/4h (2026-12-13):** `scripts/strategy_research.py` menguji 3 strategi long-only berparameter tetap (Donchian 55/20, EMA100 trend, RSI2 pullback) pada BTC/SOL/XRP, holdout 30% terakhir, fee 0,1%/sisi + slippage 5 bps. Hasil: tidak ada yang lulus (6 percobaan: 3 strategi x 1d/4h). Pada 1d, trade holdout terlalu sedikit (2-18) untuk disimpulkan; pada 4h expectancy net negatif atau CI mencakup nol di semua simbol.
 
+- **Strategi bawaan = placeholder.** Hasil backtest di atas berarti scanner/filter momentum bawaan hanya contoh infrastruktur, bukan rekomendasi trading. Gunakan Testnet/paper; live hanya setelah ide baru lulus gate (`scripts/strategy_research.py`, `--wfo`, DSR) dan persetujuan eksplisit.
+- **AI Analyst (read-only):** tab System di WebUI memiliki kartu "AI Analyst" yang memanggil `POST /api/v1/ai/analyze` (admin token wajib). Server menjalankan CLI `agy --print --mode plan` di direktori sementara kosong (tidak bisa membaca `.env`/keys) dengan konteks ringkas tanpa rahasia (mode, metrik, 20 trade terakhir). Hanya analisis: tidak ada akses order/config. Butuh `agy` terpasang dan login; tanpa itu endpoint menjawab 503. Data ringkasan dikirim ke layanan AI di balik `agy`.
+
 `README.md` berisi start cepat dan pointer; panduan ini adalah sumber utama struktur/workflow/status. Dokumen lama 3 Desember (audit-fixes, migrasi SDK, dan rencana/desain installer) dihapus karena sudah usang terhadap source/test sekarang. Detail yang masih berguna dirangkum di sini.
 
 Update status riset ini harus dicatat setelah memeriksa proses collector, integritas partisi tertutup, coverage, dan laporan gate—jangan hanya mengandalkan keberadaan file.
