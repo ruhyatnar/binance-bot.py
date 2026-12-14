@@ -424,6 +424,34 @@ test.describe("WebUI E2E — full feature coverage", () => {
     await page.locator("#btn-config-close").click();
   });
 
+  test("AI analyst card renders API errors without breaking the page", async ({ page }) => {
+    await page.route("**/api/v1/ai/analyze", (route) =>
+      route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ detail: "agy CLI is not installed or not on PATH" }) })
+    );
+    await page.locator("#token-input").fill(ADMIN_TOKEN);
+    await page.locator("#btn-connect").click();
+    await expect(page.locator("#btn-config")).toBeEnabled();
+    await page.locator('.tab-nav .tab-btn[data-tab="system"]').click();
+    await page.getByLabel("Focus (optional)").fill("drawdown");
+    await page.getByRole("button", { name: "Analyze" }).click();
+    await expect(page.locator("#ai-output")).toContainText("agy CLI is not installed");
+    await expect(page.getByRole("button", { name: "Analyze" })).toBeEnabled();
+  });
+
+  test("AI analyst returns a real agy analysis", async ({ page }) => {
+    test.skip(process.env.BOT_E2E_AI !== "1", "set BOT_E2E_AI=1 to call the real agy CLI");
+    test.setTimeout(180_000);
+    await page.locator("#token-input").fill(ADMIN_TOKEN);
+    await page.locator("#btn-connect").click();
+    await expect(page.locator("#btn-config")).toBeEnabled();
+    await page.locator('.tab-nav .tab-btn[data-tab="system"]').click();
+    await page.getByRole("button", { name: "Analyze" }).click();
+    await expect(page.locator("#ai-output")).not.toContainText(/Analyzing|No analysis yet|^Error/, { timeout: 150_000 });
+    const text = (await page.locator("#ai-output").textContent()) ?? "";
+    expect(text.trim().length).toBeGreaterThan(20);
+    expect(text).not.toContain(ADMIN_TOKEN);
+  });
+
   test("auth gating, theme contrast, overlay z-index, chart timeframe, and mobile overflow", async ({ page }) => {
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
