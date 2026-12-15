@@ -132,7 +132,102 @@ function renderBacktestEquityCurve(equityCurve) {
   }
 }
 
+function clearValidationGate() {
+  const gateEl = document.getElementById("bt-validation-gate");
+  if (gateEl) {
+    gateEl.textContent = "";
+    gateEl.classList.add("hidden");
+  }
+}
+
+function readEmbargoBars() {
+  const el = document.getElementById("bt-embargo-bars");
+  if (!el || String(el.value).trim() === "") return 5;
+  const val = Number(el.value);
+  if (!Number.isFinite(val)) return 5;
+  return Math.min(500, Math.max(0, Math.trunc(val)));
+}
+
+const VALIDATION_CHECK_LABELS = {
+  status_ok: "Status",
+  folds: "Folds",
+  trades: "Trades",
+  net_pnl: "Net PnL",
+  profit_factor: "Profit Factor",
+  dsr: "DSR",
+  embargo: "Embargo",
+};
+
+function renderValidationGate(gate, embargoMs) {
+  if (!gate || typeof gate !== "object") {
+    clearValidationGate();
+    return;
+  }
+  const container = document.getElementById("bt-validation-gate");
+  if (!container) return;
+
+  container.classList.remove("hidden");
+  container.textContent = "";
+  container.style.marginBottom = "12px";
+  container.style.padding = "10px 12px";
+  container.style.borderRadius = "8px";
+  container.style.border = "1px solid var(--border, #2b3139)";
+
+  const headerRow = document.createElement("div");
+  headerRow.style.display = "flex";
+  headerRow.style.alignItems = "center";
+  headerRow.style.flexWrap = "wrap";
+  headerRow.style.gap = "8px";
+
+  const passed = Boolean(gate.passed);
+  const verdict = document.createElement("span");
+  verdict.className = passed ? "badge badge-running" : "badge badge-fail";
+  verdict.textContent = passed ? "GATE PASS" : "GATE FAIL";
+
+  const embMeta = document.createElement("span");
+  embMeta.className = "panel-meta";
+  const embNum = embargoMs != null && embargoMs !== "" ? Number(embargoMs) : 0;
+  if (Number.isFinite(embNum) && embNum > 0) {
+    embMeta.textContent = `Embargo: ${Math.trunc(embNum)} ms (${Math.round(embNum / 60000)}m)`;
+  } else {
+    embMeta.textContent = "Embargo: 0 ms (disabled)";
+  }
+
+  headerRow.append(verdict, embMeta);
+  container.appendChild(headerRow);
+
+  const checksEntries = Object.entries(gate.checks || {});
+  if (checksEntries.length > 0) {
+    const pillsRow = document.createElement("div");
+    pillsRow.className = "diag-checks";
+    pillsRow.style.marginTop = "8px";
+    for (const [key, ok] of checksEntries) {
+      const pill = document.createElement("span");
+      const isOk = Boolean(ok);
+      pill.className = `diag-check-badge ${isOk ? "diag-check-ok" : "diag-check-fail"}`;
+      const label = VALIDATION_CHECK_LABELS[key] || String(key).replace(/_/g, " ");
+      pill.textContent = `${label}: ${isOk ? "PASS" : "FAIL"}`;
+      pillsRow.appendChild(pill);
+    }
+    container.appendChild(pillsRow);
+  }
+
+  if (!passed && Array.isArray(gate.reasons) && gate.reasons.length > 0) {
+    const ul = document.createElement("ul");
+    ul.style.margin = "8px 0 0";
+    ul.style.paddingLeft = "18px";
+    ul.style.fontSize = "12px";
+    for (const reason of gate.reasons) {
+      const li = document.createElement("li");
+      li.textContent = String(reason);
+      ul.appendChild(li);
+    }
+    container.appendChild(ul);
+  }
+}
+
 function clearBacktestOutput() {
+  clearValidationGate();
   const metricsEl = document.getElementById("backtest-metrics");
   if (metricsEl) {
     metricsEl.textContent = "";
@@ -172,6 +267,7 @@ function formatProfitFactor(summary, tradesFallbackCount = 0) {
 }
 
 function renderBacktestResult(res) {
+  clearValidationGate();
   const metricsEl = document.getElementById("backtest-metrics");
   const tradesBody = document.getElementById("backtest-trades-body");
   const statusEl = document.getElementById("backtest-status");
@@ -296,6 +392,7 @@ function setBacktestTradesVisible(visible) {
 }
 
 function renderCompareResults(data) {
+  clearValidationGate();
   const panel = document.getElementById("bt-compare-panel");
   const tbody = document.getElementById("bt-compare-body");
   const statusEl = document.getElementById("backtest-status");
@@ -355,6 +452,7 @@ function renderValidationResult(data) {
   const metricsEl = document.getElementById("backtest-metrics");
   const statusEl = document.getElementById("backtest-status");
   setBacktestTradesVisible(false);
+  renderValidationGate(data && data.validation_gate, data && data.embargo_ms);
   const s = (data && data.stitched_summary) || {};
   const dsr = (data && data.dsr) || {};
   const mc = (data && data.monte_carlo) || {};
@@ -491,7 +589,12 @@ export function initBacktest(onUnauthorized) {
       if (statusEl) statusEl.textContent = "Validating (WFO + Monte Carlo)...";
       setBacktestButtonsDisabled(true);
       try {
-        const bodyPayload = { ...readBacktestFormPayload(), n_windows: 4, monte_carlo_runs: 500 };
+        const bodyPayload = {
+          ...readBacktestFormPayload(),
+          n_windows: 4,
+          monte_carlo_runs: 500,
+          embargo_bars: readEmbargoBars(),
+        };
         const res = await apiFetch(state.token, "/api/v1/backtest/validate", {
           method: "POST",
           body: JSON.stringify(bodyPayload),

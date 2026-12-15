@@ -621,6 +621,39 @@ def run_walk_forward_optimization(
     }
 
 
+def _parse_strict_int(raw: Any) -> tuple[int, bool]:
+    """Parse a finite integral value strictly; reject bool, None, NaN/inf, and non-integers."""
+    if isinstance(raw, bool) or raw is None:
+        return 0, False
+    if isinstance(raw, int):
+        return raw, True
+    if isinstance(raw, float):
+        if math.isfinite(raw) and raw.is_integer():
+            return int(raw), True
+        return 0, False
+    if isinstance(raw, Decimal):
+        if raw.is_finite() and raw == raw.to_integral_value():
+            return int(raw), True
+        return 0, False
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip()), True
+        except (TypeError, ValueError, OverflowError):
+            return 0, False
+    return 0, False
+
+
+def _parse_strict_float(raw: Any) -> float:
+    """Parse a finite float strictly; return NaN on bool, None, overflow, or non-finite input."""
+    if isinstance(raw, bool) or raw is None:
+        return float("nan")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return float("nan")
+    return val if math.isfinite(val) else float("nan")
+
+
 def evaluate_validation_gate(
     wfo_result: dict[str, Any],
     *,
@@ -644,48 +677,29 @@ def evaluate_validation_gate(
     folds_ok = fold_count >= int(min_folds)
 
     raw_trades = summary.get("total_trades", 0)
-    try:
-        total_trades = 0 if isinstance(raw_trades, bool) or raw_trades is None else int(raw_trades)
-    except (TypeError, ValueError):
-        total_trades = 0
-    trades_ok = total_trades >= int(min_trades)
+    total_trades, trades_valid = _parse_strict_int(raw_trades)
+    trades_ok = trades_valid and total_trades >= int(min_trades)
 
     raw_net_pnl = summary.get("net_pnl", 0.0)
-    try:
-        net_pnl = float(raw_net_pnl) if not isinstance(raw_net_pnl, bool) and raw_net_pnl is not None else 0.0
-    except (TypeError, ValueError):
-        net_pnl = float("nan")
+    net_pnl = _parse_strict_float(raw_net_pnl)
     net_pnl_ok = math.isfinite(net_pnl) and net_pnl > float(min_net_pnl)
 
     raw_pf = summary.get("profit_factor")
     if raw_pf is None:
-        pf_ok = math.isfinite(net_pnl) and net_pnl > 0.0 and total_trades > 0
+        pf_ok = math.isfinite(net_pnl) and net_pnl > 0.0 and trades_valid and total_trades > 0
         pf_display = "inf" if pf_ok else "None"
-    elif isinstance(raw_pf, bool):
-        pf_ok = False
-        pf_display = str(raw_pf)
     else:
-        try:
-            pf_val = float(raw_pf)
-            pf_ok = math.isfinite(pf_val) and pf_val >= float(min_pf)
-            pf_display = f"{pf_val:.3f}" if math.isfinite(pf_val) else str(raw_pf)
-        except (TypeError, ValueError):
-            pf_ok = False
-            pf_display = str(raw_pf)
+        pf_val = _parse_strict_float(raw_pf)
+        pf_ok = math.isfinite(pf_val) and pf_val >= float(min_pf)
+        pf_display = f"{pf_val:.3f}" if math.isfinite(pf_val) else str(raw_pf)
 
     raw_dsr = dsr_dict.get("dsr_probability", 0.0)
-    try:
-        dsr_prob = float(raw_dsr) if not isinstance(raw_dsr, bool) and raw_dsr is not None else 0.0
-    except (TypeError, ValueError):
-        dsr_prob = float("nan")
+    dsr_prob = _parse_strict_float(raw_dsr)
     dsr_ok = math.isfinite(dsr_prob) and dsr_prob >= float(min_dsr)
 
     raw_embargo = res.get("embargo_ms", 0)
-    try:
-        embargo_ms = 0 if isinstance(raw_embargo, bool) or raw_embargo is None else int(raw_embargo)
-    except (TypeError, ValueError):
-        embargo_ms = 0
-    embargo_ok = (not require_embargo) or embargo_ms > 0
+    embargo_ms, embargo_valid = _parse_strict_int(raw_embargo)
+    embargo_ok = embargo_valid and (embargo_ms > 0 if require_embargo else embargo_ms >= 0)
 
     checks = {
         "status_ok": status_ok,
@@ -702,7 +716,10 @@ def evaluate_validation_gate(
     if not folds_ok:
         reasons.append(f"WFO folds {fold_count} < {int(min_folds)}")
     if not trades_ok:
-        reasons.append(f"OOS trades {total_trades} < {int(min_trades)}")
+        if not trades_valid:
+            reasons.append(f"OOS trades is invalid ({raw_trades!r})")
+        else:
+            reasons.append(f"OOS trades {total_trades} < {int(min_trades)}")
     if not net_pnl_ok:
         reasons.append(f"OOS net_pnl {net_pnl:.4f} <= {float(min_net_pnl):.4f}")
     if not pf_ok:
@@ -710,7 +727,12 @@ def evaluate_validation_gate(
     if not dsr_ok:
         reasons.append(f"DSR probability {dsr_prob:.4f} < {float(min_dsr):.2f}")
     if not embargo_ok:
-        reasons.append("embargo_ms must be > 0 when require_embargo is enabled")
+        if not embargo_valid:
+            reasons.append(f"embargo_ms is invalid ({raw_embargo!r})")
+        elif embargo_ms < 0:
+            reasons.append(f"embargo_ms must be >= 0 (got {embargo_ms})")
+        else:
+            reasons.append("embargo_ms must be > 0 when require_embargo is enabled")
 
     return {
         "passed": all(checks.values()),

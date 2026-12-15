@@ -694,6 +694,10 @@
             <span>Slippage (bps)</span>
             <input type="number" id="bt-slippage-bps" value="5" min="0" max="1000" step="1" aria-label="Slippage bps">
           </label>
+          <label class="bt-field">
+            <span>WFO Embargo (bars)</span>
+            <input type="number" id="bt-embargo-bars" value="5" min="0" max="500" step="1" aria-label="WFO embargo bars">
+          </label>
           <label class="bt-check">
             <input type="checkbox" id="bt-simulate-limit" aria-label="Simulate LIMIT entry">
             <span>Simulate LIMIT</span>
@@ -708,6 +712,7 @@
             <button type="button" class="btn btn-ghost" id="btn-compare-presets">Compare 3 Presets</button>
           </div>
         </form>
+        <div id="bt-validation-gate" class="hidden" aria-live="polite"></div>
         <div id="backtest-metrics" class="backtest-metrics hidden"></div>
         <div id="bt-compare-panel" class="bt-compare-panel hidden">
           <div class="table-wrap">

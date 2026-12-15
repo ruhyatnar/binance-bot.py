@@ -1,22 +1,14 @@
 import { test, expect } from "@playwright/test";
-import fs from "node:fs";
-import path from "node:path";
 
-const BASE_URL = process.env.BOT_E2E_URL || "http://127.0.0.1:8000";
-
-function readAdminToken(): string {
-  if (process.env.BOT_ADMIN_TOKEN) return process.env.BOT_ADMIN_TOKEN;
-  const envPath = path.resolve(process.cwd(), ".env");
-  if (!fs.existsSync(envPath)) {
-    throw new Error("Set BOT_ADMIN_TOKEN in environment or .env to run WebUI E2E tests");
-  }
-  const raw = fs.readFileSync(envPath, "utf-8");
-  const line = raw.split(/\r?\n/).find((l) => l.startsWith("BOT_ADMIN_TOKEN="));
-  if (!line) throw new Error("BOT_ADMIN_TOKEN not found in .env");
-  return line.slice("BOT_ADMIN_TOKEN=".length).trim().replace(/^['"]|['"]$/g, "");
+const BASE_URL = process.env.BOT_E2E_URL;
+if (!BASE_URL) {
+  throw new Error("BOT_E2E_URL must be set (run `npm run test:e2e` to use the isolated E2E server)");
 }
 
-const ADMIN_TOKEN = readAdminToken();
+const ADMIN_TOKEN = process.env.BOT_ADMIN_TOKEN;
+if (!ADMIN_TOKEN) {
+  throw new Error("BOT_ADMIN_TOKEN must be set (run `npm run test:e2e` to use the isolated E2E server)");
+}
 
 test.describe("WebUI E2E — full feature coverage", () => {
   test.beforeEach(async ({ page }) => {
@@ -530,6 +522,39 @@ test.describe("WebUI E2E — full feature coverage", () => {
     expect(overflow.docOverflow).toBeLessThanOrEqual(0);
     expect(overflow.hintLeft).toBeGreaterThanOrEqual(0);
     expect(overflow.hintRight).toBeLessThanOrEqual(overflow.viewportW + 1);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("backtest WFO embargo input and validation gate render and clear cleanly", async ({ page }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.locator("#token-input").fill(ADMIN_TOKEN);
+    await page.locator("#btn-connect").click();
+    await expect(page.locator("#env-badge")).toContainText("TESTNET");
+
+    await page.locator('.tab-nav .tab-btn[data-tab="backtest"]').click();
+    const embargoInput = page.locator("#bt-embargo-bars");
+    await expect(embargoInput).toBeVisible();
+    await expect(embargoInput).toHaveValue("5");
+
+    await page.locator("#btn-validate-backtest").click();
+    const gate = page.locator("#bt-validation-gate");
+    await expect(gate).toBeVisible({ timeout: 20_000 });
+    await expect(gate).toContainText(/GATE (PASS|FAIL)/);
+    await expect(gate).toContainText("Embargo:");
+    await expect(gate.locator(".diag-check-badge").first()).toBeVisible();
+    await expect(page.locator("#backtest-metrics")).toBeVisible();
+
+    await page.locator("#btn-run-backtest").click();
+    await expect(gate).toBeHidden({ timeout: 15_000 });
+    await expect(page.locator("#backtest-metrics")).toBeVisible();
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);

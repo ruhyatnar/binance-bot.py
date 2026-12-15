@@ -67,33 +67,33 @@ def test_btc_crash_guard_blocks_and_fails_closed_when_unavailable_or_stale() -> 
 
 
 def test_per_pair_daily_quarantine_persists_and_rolls_over_utc(tmp_path) -> None:
-    db = DatabaseManager(str(tmp_path / "risk_test.db"))
-    cfg = RiskConfig(pair_daily_max_loss_usdt=10.0, symbol_cooldown_seconds=0)
-    state = _make_state()
-    rm = RiskManager(cfg, state, db=db)
+    with DatabaseManager(str(tmp_path / "risk_test.db")) as db:
+        cfg = RiskConfig(pair_daily_max_loss_usdt=10.0, symbol_cooldown_seconds=0)
+        state = _make_state()
+        rm = RiskManager(cfg, state, db=db)
 
-    day1_ts = datetime.now(timezone.utc).replace(hour=14, minute=0, second=0, microsecond=0).timestamp()
-    rm.record_trade_result("BTCUSDT", Decimal("-10.5"), now=day1_ts)
+        day1_ts = datetime.now(timezone.utc).replace(hour=14, minute=0, second=0, microsecond=0).timestamp()
+        rm.record_trade_result("BTCUSDT", Decimal("-10.5"), now=day1_ts)
 
-    # BTCUSDT is quarantined, ETHUSDT is still allowed
-    allowed_btc, reason_btc = rm.can_open_position("BTCUSDT", now=day1_ts + 60)
-    allowed_eth, reason_eth = rm.can_open_position("ETHUSDT", now=day1_ts + 60)
-    assert allowed_btc is False
-    assert reason_btc == "pair_daily_quarantine"
-    assert allowed_eth is True
-    assert reason_eth == "ok"
+        # BTCUSDT is quarantined, ETHUSDT is still allowed
+        allowed_btc, reason_btc = rm.can_open_position("BTCUSDT", now=day1_ts + 60)
+        allowed_eth, reason_eth = rm.can_open_position("ETHUSDT", now=day1_ts + 60)
+        assert allowed_btc is False
+        assert reason_btc == "pair_daily_quarantine"
+        assert allowed_eth is True
+        assert reason_eth == "ok"
 
-    # Survives restart on same UTC day
-    rm2 = RiskManager(cfg, state, db=db)
-    allowed_btc2, reason_btc2 = rm2.can_open_position("BTCUSDT", now=day1_ts + 120)
-    assert allowed_btc2 is False
-    assert reason_btc2 == "pair_daily_quarantine"
+        # Survives restart on same UTC day
+        rm2 = RiskManager(cfg, state, db=db)
+        allowed_btc2, reason_btc2 = rm2.can_open_position("BTCUSDT", now=day1_ts + 120)
+        assert allowed_btc2 is False
+        assert reason_btc2 == "pair_daily_quarantine"
 
-    # Resets after 00:00 UTC rollover
-    day2_ts = day1_ts + 86400.0
-    allowed_btc3, reason_btc3 = rm2.can_open_position("BTCUSDT", now=day2_ts)
-    assert allowed_btc3 is True
-    assert reason_btc3 == "ok"
+        # Resets after 00:00 UTC rollover
+        day2_ts = day1_ts + 86400.0
+        allowed_btc3, reason_btc3 = rm2.can_open_position("BTCUSDT", now=day2_ts)
+        assert allowed_btc3 is True
+        assert reason_btc3 == "ok"
 
 
 def test_utc_session_windows_overnight_wrap() -> None:

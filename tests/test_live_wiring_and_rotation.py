@@ -98,10 +98,11 @@ def test_reconcile_loop_rotates_only_when_no_in_flight(monkeypatch):
 def test_executor_has_in_flight_orders_uses_lock(tmp_path):
     from tests.test_executor_audit_fixes import _make_executor
 
-    _, _, _, _, executor, _ = _make_executor(tmp_path)
-    assert executor.has_in_flight_orders() is False
-    executor._in_flight_symbols.add("BTCUSDT")
-    assert executor.has_in_flight_orders() is True
+    db, _, _, _, executor, _ = _make_executor(tmp_path)
+    with db:
+        assert executor.has_in_flight_orders() is False
+        executor._in_flight_symbols.add("BTCUSDT")
+        assert executor.has_in_flight_orders() is True
 
 
 def test_trading_engine_loop_wires_filters_and_btc_price(monkeypatch):

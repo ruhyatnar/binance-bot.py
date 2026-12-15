@@ -34,9 +34,10 @@ def test_setup_config_fallback_writes_in_place(tmp_path):
     [{"exchange": {"testnet": False}}, {"risk": {"enforce_readiness_arming_gate": False}}],
 )
 def test_patch_config_needs_confirm_for_live_guard_changes(tmp_path, patch):
-    app, *_ = _make_test_app(tmp_path)
-    r = TestClient(app).patch("/api/v1/config", json=patch, headers=H)
-    assert r.status_code == 400, r.text
+    app, db, *_ = _make_test_app(tmp_path)
+    with db, TestClient(app) as client:
+        r = client.patch("/api/v1/config", json=patch, headers=H)
+        assert r.status_code == 400, r.text
 
 
 def test_readiness_blocks_live_mainnet_without_exchange_stop(tmp_path):
@@ -52,7 +53,8 @@ def test_readiness_blocks_live_mainnet_without_exchange_stop(tmp_path):
             strategy=StrategyConfig(), server=ServerConfig(), database=DatabaseConfig(path=str(tmp_path / "x.db")),
             bot_admin_token="A" * 40,
         )
-        rdy = evaluate_production_readiness(config=cfg, db=DatabaseManager(str(tmp_path / f"{stop}.db")))
+        with DatabaseManager(str(tmp_path / f"{stop}.db")) as db:
+            rdy = evaluate_production_readiness(config=cfg, db=db)
         return next(c for c in rdy["checks"] if c["id"] == "risk_guards")["status"]
 
     assert risk_check(False) == "FAIL"
@@ -86,22 +88,21 @@ def test_ws_origin_requires_host_and_1009_releases_slot(tmp_path):
 
 
 def test_stops_validation_and_patch_config_rollback(tmp_path):
-    app, _, cfg, ex = _make_test_app(tmp_path)
-    client = TestClient(app)
+    app, db, cfg, ex = _make_test_app(tmp_path)
+    with db, TestClient(app) as client:
+        for bad in ({}, {"stop_loss_price": 0}, {"take_profit_price": -10}):
+            assert client.patch("/api/v1/positions/1/stops", json=bad, headers=H).status_code == 400
+        ex.update_position_stops.assert_not_called()
 
-    for bad in ({}, {"stop_loss_price": 0}, {"take_profit_price": -10}):
-        assert client.patch("/api/v1/positions/1/stops", json=bad, headers=H).status_code == 400
-    ex.update_position_stops.assert_not_called()
-
-    orig_tp = cfg.risk.take_profit_pct
-    with mock.patch("server.app.save_config_atomic", side_effect=OSError("disk full")):
-        res = client.patch(
-            "/api/v1/config",
-            json={"risk": {"take_profit_pct": orig_tp + 2.0}},
-            headers=H,
-        )
-    assert res.status_code == 500
-    assert cfg.risk.take_profit_pct == orig_tp
+        orig_tp = cfg.risk.take_profit_pct
+        with mock.patch("server.app.save_config_atomic", side_effect=OSError("disk full")):
+            res = client.patch(
+                "/api/v1/config",
+                json={"risk": {"take_profit_pct": orig_tp + 2.0}},
+                headers=H,
+            )
+        assert res.status_code == 500
+        assert cfg.risk.take_profit_pct == orig_tp
 
 
 def test_keygen_path_traversal_setup_null_sections_and_research_empty(tmp_path):
@@ -317,3 +318,59 @@ def test_frontend_ai_analyze_preauth_disabled_and_live_guard_prompt():
     assert '"badge-paused"' in tables_js
     assert "Cash mode (no uptrends)" in tables_js
     assert "Cash mode active — no uptrend candidates (new entries paused)" in tables_js
+
+
+def test_database_manager_context_manager_failed_init_and_backup_cleanup(tmp_path):
+    import sqlite3
+    from core.database import DatabaseManager
+
+    # 1. Context manager opens and cleanly closes SQLite connection
+    ctx_path = tmp_path / "ctx_mgr.db"
+    with DatabaseManager(str(ctx_path)) as db:
+        assert db._conn is not None
+        raw_conn = db._conn
+    assert db._conn is None
+    with pytest.raises(sqlite3.ProgrammingError):
+        raw_conn.execute("SELECT 1")
+
+    # 2. Failed _initialize closes the underlying connection instead of leaking
+    orig_connect = sqlite3.connect
+    captured_init_conns: list[sqlite3.Connection] = []
+
+    def _spy_init_connect(*args, **kwargs):
+        conn = orig_connect(*args, **kwargs)
+        captured_init_conns.append(conn)
+        return conn
+
+    with (
+        mock.patch("core.database.sqlite3.connect", side_effect=_spy_init_connect),
+        mock.patch.object(DatabaseManager, "_initialize", side_effect=RuntimeError("schema init boom")),
+    ):
+        with pytest.raises(RuntimeError, match="schema init boom"):
+            DatabaseManager(str(tmp_path / "failed_init.db"))
+    assert len(captured_init_conns) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        captured_init_conns[0].execute("SELECT 1")
+
+    # 3. create_backup closes src_ro even if opening dst_conn fails
+    bdir = tmp_path / "backups"
+    with DatabaseManager(str(tmp_path / "backup_src.db")) as db:
+        captured_ro_conns: list[sqlite3.Connection] = []
+        calls = {"n": 0}
+
+        def _fail_second_connect(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                conn = orig_connect(*args, **kwargs)
+                captured_ro_conns.append(conn)
+                return conn
+            raise sqlite3.OperationalError("simulated dst open failure")
+
+        with mock.patch("core.database.sqlite3.connect", side_effect=_fail_second_connect):
+            with pytest.raises(sqlite3.OperationalError, match="simulated dst open failure"):
+                db.create_backup(backup_dir=bdir)
+
+        assert len(captured_ro_conns) == 1
+        with pytest.raises(sqlite3.ProgrammingError):
+            captured_ro_conns[0].execute("SELECT 1")
+        assert list(bdir.glob("*.tmp")) == []

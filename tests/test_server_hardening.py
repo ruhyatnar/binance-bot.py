@@ -11,7 +11,11 @@ H = {"Authorization": "Bearer test-secret-token"}
 @pytest.fixture
 def ctx(tmp_path):
     app, db, cfg, ex = _make_test_app(tmp_path)
-    return TestClient(app), ex
+    try:
+        with TestClient(app) as client:
+            yield client, ex
+    finally:
+        db.close()
 
 
 def test_backtest_ok_and_validation(ctx):

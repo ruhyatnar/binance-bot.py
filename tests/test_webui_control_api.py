@@ -70,7 +70,7 @@ def test_webui_control_endpoints(tmp_path: Path, monkeypatch):
     app, db, _cfg, executor = _make_test_app(tmp_path)
     headers = {"Authorization": "Bearer test-secret-token"}
 
-    with TestClient(app) as client:
+    with db, TestClient(app) as client:
         # Unauthenticated request is rejected
         assert client.get("/api/v1/audit-orders").status_code == 401
 
@@ -191,8 +191,6 @@ def test_webui_control_endpoints(tmp_path: Path, monkeypatch):
         )
         assert r_bad_bt.status_code == 400
 
-    db.close()
-
 
 def test_runtime_patch_session_windows_and_symbol_overrides():
     cfg = load_config("config/config.example.yaml", env_path=None)
@@ -225,27 +223,28 @@ def test_test_notification_with_real_notifier_manager(tmp_path: Path):
     app, db, _cfg, executor = _make_test_app(tmp_path)
     headers = {"Authorization": "Bearer test-secret-token"}
 
-    # No providers configured -> sent: False
-    executor.notifier = NotifierManager([])
-    with TestClient(app) as client:
-        r = client.post("/api/v1/system/test-notification", headers=headers)
-        assert r.status_code == 200
-        assert r.json() == {"sent": False, "detail": "No notification providers configured"}
+    try:
+        # No providers configured -> sent: False
+        executor.notifier = NotifierManager([])
+        with TestClient(app) as client:
+            r = client.post("/api/v1/system/test-notification", headers=headers)
+            assert r.status_code == 200
+            assert r.json() == {"sent": False, "detail": "No notification providers configured"}
 
-        # With a provider -> sent: True and provider.send called with 3 args (title, message, level)
-        provider = MagicMock()
-        executor.notifier = NotifierManager([provider])
-        r = client.post("/api/v1/system/test-notification", headers=headers)
-        assert r.status_code == 200
-        assert r.json() == {"sent": True, "detail": "Test notification dispatched"}
-        provider.send.assert_called_once_with(
-            "webui_test",
-            "Binance Bot WebUI",
-            "Test notification from Binance Bot WebUI",
-            "INFO",
-        )
-
-    db.close()
+            # With a provider -> sent: True and provider.send called with 3 args (title, message, level)
+            provider = MagicMock()
+            executor.notifier = NotifierManager([provider])
+            r = client.post("/api/v1/system/test-notification", headers=headers)
+            assert r.status_code == 200
+            assert r.json() == {"sent": True, "detail": "Test notification dispatched"}
+            provider.send.assert_called_once_with(
+                "webui_test",
+                "Binance Bot WebUI",
+                "Test notification from Binance Bot WebUI",
+                "INFO",
+            )
+    finally:
+        db.close()
 
 
 def test_audit_orders_when_db_is_none(tmp_path: Path):
@@ -419,39 +418,42 @@ def test_status_endpoint_exposes_active_circuit_breakers(tmp_path: Path):
 
 
 def test_update_position_stops_endpoint_maps_unprotected_to_502_and_filled_to_404(tmp_path: Path):
-    app, _db, _cfg, executor = _make_test_app(tmp_path)
+    app, db, _cfg, executor = _make_test_app(tmp_path)
     headers = {"Authorization": "Bearer test-secret-token"}
 
-    with TestClient(app) as client:
-        executor.update_position_stops.side_effect = RuntimeError(
-            "Exchange protective stop could not be re-armed; position is unprotected"
-        )
-        r_unprot = client.patch(
-            "/api/v1/positions/1/stops",
-            headers=headers,
-            json={"stop_loss_price": 49000.0},
-        )
-        assert r_unprot.status_code == 502
-        assert "unprotected" in r_unprot.json()["detail"].lower()
+    try:
+        with TestClient(app) as client:
+            executor.update_position_stops.side_effect = RuntimeError(
+                "Exchange protective stop could not be re-armed; position is unprotected"
+            )
+            r_unprot = client.patch(
+                "/api/v1/positions/1/stops",
+                headers=headers,
+                json={"stop_loss_price": 49000.0},
+            )
+            assert r_unprot.status_code == 502
+            assert "unprotected" in r_unprot.json()["detail"].lower()
 
-        executor.update_position_stops.side_effect = LookupError(
-            "Position already closed while updating stop-loss"
-        )
-        r_filled = client.patch(
-            "/api/v1/positions/1/stops",
-            headers=headers,
-            json={"stop_loss_price": 49000.0},
-        )
-        assert r_filled.status_code == 404
-        assert "already closed" in r_filled.json()["detail"].lower()
+            executor.update_position_stops.side_effect = LookupError(
+                "Position already closed while updating stop-loss"
+            )
+            r_filled = client.patch(
+                "/api/v1/positions/1/stops",
+                headers=headers,
+                json={"stop_loss_price": 49000.0},
+            )
+            assert r_filled.status_code == 404
+            assert "already closed" in r_filled.json()["detail"].lower()
 
-        executor.update_position_stops.side_effect = RuntimeError("Order already in flight for BTCUSDT")
-        r_inflight = client.patch(
-            "/api/v1/positions/1/stops",
-            headers=headers,
-            json={"stop_loss_price": 49000.0},
-        )
-        assert r_inflight.status_code == 409
+            executor.update_position_stops.side_effect = RuntimeError("Order already in flight for BTCUSDT")
+            r_inflight = client.patch(
+                "/api/v1/positions/1/stops",
+                headers=headers,
+                json={"stop_loss_price": 49000.0},
+            )
+            assert r_inflight.status_code == 409
+    finally:
+        db.close()
 
 
 def test_w3_5_backtest_compare_preset_sanity_and_symbol_overrides_isolation(

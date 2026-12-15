@@ -89,8 +89,12 @@ class DatabaseManager:
             db_path,
             check_same_thread=False,
         )
-        self._conn.row_factory = sqlite3.Row
-        self._initialize()
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._initialize()
+        except Exception:
+            self.close()
+            raise
 
     def _initialize(self) -> None:
         with self._lock:
@@ -1199,14 +1203,16 @@ class DatabaseManager:
                 db_abs = Path(self.db_path).resolve()
                 uri = f"file:{urllib.parse.quote(str(db_abs))}?mode=ro"
                 src_ro = sqlite3.connect(uri, uri=True, timeout=30.0)
-                dst_conn = sqlite3.connect(str(tmp_dest))
                 try:
-                    src_ro.backup(dst_conn, pages=100, sleep=0.01)
-                    chk = dst_conn.execute("PRAGMA quick_check;").fetchone()
-                    if not chk or str(chk[0]).lower() != "ok":
-                        raise RuntimeError(f"SQLite backup integrity check failed: {chk}")
+                    dst_conn = sqlite3.connect(str(tmp_dest))
+                    try:
+                        src_ro.backup(dst_conn, pages=100, sleep=0.01)
+                        chk = dst_conn.execute("PRAGMA quick_check;").fetchone()
+                        if not chk or str(chk[0]).lower() != "ok":
+                            raise RuntimeError(f"SQLite backup integrity check failed: {chk}")
+                    finally:
+                        dst_conn.close()
                 finally:
-                    dst_conn.close()
                     src_ro.close()
             os.chmod(tmp_dest, 0o600)
             os.replace(tmp_dest, dest)
@@ -1262,3 +1268,9 @@ class DatabaseManager:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+
+    def __enter__(self) -> DatabaseManager:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()

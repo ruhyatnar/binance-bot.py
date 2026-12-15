@@ -540,3 +540,87 @@ def test_w4_3_validation_gate_embargo_and_cli_flags(tmp_path: Path, capsys) -> N
     with pytest.raises(SystemExit):
         bt_mod.main(["--input", str(in_file), "--dsr-trials", "0"])
 
+
+def test_w4_5_validation_gate_fails_closed_on_corrupt_types_overflow_and_non_finite() -> None:
+    from strategy.validation import evaluate_validation_gate
+
+    def _base() -> dict:
+        return {
+            "status": "ok",
+            "embargo_ms": 300_000,
+            "windows": [{"window": i + 1} for i in range(4)],
+            "stitched_summary": {"total_trades": 35, "net_pnl": 14.2, "profit_factor": 1.45},
+            "dsr": {"dsr_probability": 0.94},
+        }
+
+    # Valid integral/float representations still pass cleanly
+    valid_alt = {
+        "status": "ok",
+        "embargo_ms": Decimal("300000"),
+        "windows": [{"window": i + 1} for i in range(4)],
+        "stitched_summary": {"total_trades": "35", "net_pnl": Decimal("14.2"), "profit_factor": Decimal("1.45")},
+        "dsr": {"dsr_probability": Decimal("0.94")},
+    }
+    assert evaluate_validation_gate(valid_alt)["passed"] is True
+
+    # 1. total_trades corrupt values fail closed even when min_trades == 0
+    for bad_trades in (True, False, None, float("nan"), float("inf"), float("-inf"), Decimal("Infinity"), Decimal("NaN"), 35.5, Decimal("35.5"), "abc", "35.5"):
+        wfo = _base()
+        wfo["stitched_summary"]["total_trades"] = bad_trades
+        gate = evaluate_validation_gate(wfo, min_trades=0)
+        assert gate["passed"] is False, f"Expected fail for total_trades={bad_trades!r}"
+        assert gate["checks"]["trades"] is False
+        assert any("invalid" in r for r in gate["reasons"])
+
+    # 2. embargo_ms corrupt or negative values fail closed even when require_embargo=False
+    for bad_emb in (True, False, None, float("nan"), float("inf"), float("-inf"), Decimal("Infinity"), Decimal("NaN"), 10.5, Decimal("10.5"), "bad", -1):
+        wfo = _base()
+        wfo["embargo_ms"] = bad_emb
+        gate = evaluate_validation_gate(wfo, require_embargo=False)
+        assert gate["passed"] is False, f"Expected fail for embargo_ms={bad_emb!r}"
+        assert gate["checks"]["embargo"] is False
+
+    # embargo_ms == 0 or omitted still passes when require_embargo=False
+    wfo_zero_emb = _base()
+    wfo_zero_emb["embargo_ms"] = 0
+    assert evaluate_validation_gate(wfo_zero_emb, require_embargo=False)["passed"] is True
+    wfo_omitted_emb = _base()
+    del wfo_omitted_emb["embargo_ms"]
+    assert evaluate_validation_gate(wfo_omitted_emb, require_embargo=False)["passed"] is True
+
+    # 3. net_pnl corrupt / overflow values fail closed even when min_net_pnl < 0
+    for bad_float in (True, False, None, float("nan"), float("inf"), float("-inf"), "bad", 10**400):
+        wfo = _base()
+        wfo["stitched_summary"]["net_pnl"] = bad_float
+        gate = evaluate_validation_gate(wfo, min_net_pnl=-100.0)
+        assert gate["passed"] is False, f"Expected fail for net_pnl={bad_float!r}"
+        assert gate["checks"]["net_pnl"] is False
+
+        # 4. dsr_probability corrupt / overflow values fail closed even when min_dsr == 0.0
+        wfo_dsr = _base()
+        wfo_dsr["dsr"]["dsr_probability"] = bad_float
+        gate_dsr = evaluate_validation_gate(wfo_dsr, min_dsr=0.0)
+        assert gate_dsr["passed"] is False, f"Expected fail for dsr_probability={bad_float!r}"
+        assert gate_dsr["checks"]["dsr"] is False
+
+        # 5. profit_factor corrupt / overflow values (excluding None all-win special case) fail closed
+        if bad_float is not None:
+            wfo_pf = _base()
+            wfo_pf["stitched_summary"]["profit_factor"] = bad_float
+            gate_pf = evaluate_validation_gate(wfo_pf, min_pf=0.0)
+            assert gate_pf["passed"] is False, f"Expected fail for profit_factor={bad_float!r}"
+            assert gate_pf["checks"]["profit_factor"] is False
+
+    # 6. profit_factor=None all-win rule: valid with real trades, fails closed with total_trades=True
+    wfo_allwin_ok = _base()
+    wfo_allwin_ok["stitched_summary"] = {"total_trades": 30, "net_pnl": 5.0, "profit_factor": None}
+    assert evaluate_validation_gate(wfo_allwin_ok)["passed"] is True
+
+    wfo_allwin_bad = _base()
+    wfo_allwin_bad["stitched_summary"] = {"total_trades": True, "net_pnl": 5.0, "profit_factor": None}
+    gate_allwin_bad = evaluate_validation_gate(wfo_allwin_bad, min_trades=0)
+    assert gate_allwin_bad["passed"] is False
+    assert gate_allwin_bad["checks"]["trades"] is False
+    assert gate_allwin_bad["checks"]["profit_factor"] is False
+
+

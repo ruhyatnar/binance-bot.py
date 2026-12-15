@@ -1,22 +1,14 @@
 import { expect, test } from "@playwright/test";
-import fs from "node:fs";
-import path from "node:path";
 
-const BASE_URL = process.env.BOT_E2E_URL || "http://127.0.0.1:8000";
-
-function readAdminToken(): string {
-  if (process.env.BOT_ADMIN_TOKEN) return process.env.BOT_ADMIN_TOKEN;
-  const envPath = path.resolve(process.cwd(), ".env");
-  if (!fs.existsSync(envPath)) {
-    throw new Error("Set BOT_ADMIN_TOKEN in environment or .env to run WebUI E2E tests");
-  }
-  const raw = fs.readFileSync(envPath, "utf-8");
-  const line = raw.split(/\r?\n/).find((l) => l.startsWith("BOT_ADMIN_TOKEN="));
-  if (!line) throw new Error("BOT_ADMIN_TOKEN not found in .env");
-  return line.slice("BOT_ADMIN_TOKEN=".length).trim().replace(/^['"]|['"]$/g, "");
+const BASE_URL = process.env.BOT_E2E_URL;
+if (!BASE_URL) {
+  throw new Error("BOT_E2E_URL must be set (run `npm run test:e2e` to use the isolated E2E server)");
 }
 
-const ADMIN_TOKEN = readAdminToken();
+const ADMIN_TOKEN = process.env.BOT_ADMIN_TOKEN;
+if (!ADMIN_TOKEN) {
+  throw new Error("BOT_ADMIN_TOKEN must be set (run `npm run test:e2e` to use the isolated E2E server)");
+}
 
 function makeBaseSnapshot(overrides: Record<string, unknown> = {}) {
   return {
