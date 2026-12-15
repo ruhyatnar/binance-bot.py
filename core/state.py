@@ -47,6 +47,7 @@ class SystemState:
         self.entry_symbols: list[str] = []
         self.pinned_symbols: list[str] = []
         self.monitored_symbols: list[str] = []
+        self._symbol_sets_initialized: bool = False
         self.screener_snapshot: dict[str, Any] = {}
         self._screener_high_24h: dict[str, Decimal] = {}
 
@@ -450,6 +451,7 @@ class SystemState:
         clean_monitored = [s.strip().upper() for s in monitored_symbols if s and s.strip()]
         changed = False
         with self._lock:
+            self._symbol_sets_initialized = True
             if (
                 self.entry_symbols != clean_entry
                 or self.pinned_symbols != clean_pinned
@@ -463,6 +465,10 @@ class SystemState:
                 changed = True
         if changed:
             self._notify(priority=True)
+
+    def has_symbol_sets(self) -> bool:
+        with self._lock:
+            return self._symbol_sets_initialized
 
     def get_entry_symbols(self) -> list[str]:
         with self._lock:

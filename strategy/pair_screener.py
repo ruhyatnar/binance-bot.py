@@ -402,6 +402,8 @@ class TrendPairScreener:
                         break
                     if seed in active_symbols or seed in quarantined_set or seed in denylist:
                         continue
+                    if seed in by_symbol and by_symbol[seed].trend_direction == "DOWN":
+                        continue
                     active_symbols.append(seed)
                     fallback_used = True
                     if seed in by_symbol:
@@ -435,7 +437,13 @@ class TrendPairScreener:
                     -c.quote_volume_usdt,
                 )
             )
-            mode = "FALLBACK" if fallback_used else "DYNAMIC"
+            if not active_symbols:
+                mode = "CASH"
+                fallback_used = False
+            elif fallback_used:
+                mode = "FALLBACK"
+            else:
+                mode = "DYNAMIC"
             return ScreenerResult(
                 scanned_at=now,
                 mode=mode,

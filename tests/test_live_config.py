@@ -755,5 +755,42 @@ def test_w3_1_grid_tp_reachability_and_trailing_activation_validation(
     assert any("trailing_activation_pct" in rec.message for rec in caplog.records)
 
 
+def test_w4_2_config_example_production_baseline_and_default_soak(tmp_path: Path) -> None:
+    cfg = load_config("config/config.example.yaml", env_path=None)
+
+    # Preserve non-negotiable safety & template defaults
+    assert cfg.exchange.testnet is True
+    assert cfg.risk.paper_trading is True
+    assert cfg.risk.armed_for_live_orders is False
+    assert cfg.risk.take_profit_pct == 5.0
+    assert cfg.risk.trailing_activation_pct == 1.2
+    assert cfg.notifications.cooldown_seconds == 30.0
+
+    # Verify W4.2 production regime/quality filter baseline
+    assert cfg.strategy.enable_mtf_regime is True
+    assert cfg.strategy.anti_chase_max_atr_dist == 2.5
+    assert cfg.strategy.candle_min_close_strength == 0.55
+    assert cfg.strategy.candle_min_body_ratio == 0.35
+    assert cfg.strategy.max_bar_gap_multiplier == 1.5
+    assert cfg.strategy.max_fee_to_target_pct == 20.0
+    assert cfg.strategy.min_window_coverage_ratio == 0.5
+    assert cfg.risk.min_shadow_soak_trades == 30
+    assert cfg.risk.enable_exchange_stop_loss is True
+    assert cfg.risk.btc_crash_drop_pct == 3.0
+
+    # Dataclass & load_config fallback default to 30, while explicit 0 opt-out still works
+    assert RiskConfig().min_shadow_soak_trades == 30
+    minimal_yaml = tmp_path / "minimal.yaml"
+    minimal_yaml.write_text("exchange:\n  symbols: [BTCUSDT]\n", encoding="utf-8")
+    assert load_config(str(minimal_yaml), env_path=None).risk.min_shadow_soak_trades == 30
+
+    opt_out_yaml = tmp_path / "opt_out.yaml"
+    opt_out_yaml.write_text(
+        "exchange:\n  symbols: [BTCUSDT]\nrisk:\n  min_shadow_soak_trades: 0\n",
+        encoding="utf-8",
+    )
+    assert load_config(str(opt_out_yaml), env_path=None).risk.min_shadow_soak_trades == 0
+
+
 
 

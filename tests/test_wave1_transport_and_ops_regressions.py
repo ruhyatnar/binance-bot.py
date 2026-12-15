@@ -1100,3 +1100,105 @@ def test_w1_4_external_kline_refresh_preserves_htf_cache_on_hot_reload_and_locks
     on_kline("BTCUSDT", "1m", {"open_time": 1_700_000_000_000, "close": 50000.0, "volume": 25.0}, True)
     with vol_lock:
         assert "BTCUSDT" in vol_cache
+
+
+def test_w4_6_readiness_shadow_soak_pnl_gate_and_mainnet_shadow_progress(tmp_path: Path) -> None:
+    """W4.6: Live Mainnet requires both min shadow trade count AND positive realized PnL; Mainnet Shadow reports progress."""
+    shadow_db_path = tmp_path / "shadow_w46.db"
+    main_db_path = tmp_path / "main_w46.db"
+    flt = SymbolFilterCache()
+    flt._filters["BTCUSDT"] = SymbolFilters(
+        "BTCUSDT", "BTC", "USDT", Decimal("0.01"), Decimal("0.001"), Decimal("0.001"), Decimal("5")
+    )
+
+    def _build_cfg(*, paper_trading: bool, min_soak: int, api_key: str = "real-key", api_secret: str = "real-secret") -> AppConfig:
+        return AppConfig(
+            exchange=ExchangeConfig(testnet=False, symbols=["BTCUSDT"]),
+            strategy=StrategyConfig(),
+            risk=RiskConfig(
+                paper_trading=paper_trading,
+                enable_exchange_stop_loss=True,
+                min_shadow_soak_trades=min_soak,
+                shadow_db_path=str(shadow_db_path),
+            ),
+            server=ServerConfig(),
+            database=DatabaseConfig(path=str(main_db_path)),
+            bot_admin_token="A" * 40,
+            binance_api_key=api_key,
+            binance_api_secret=api_secret,
+        )
+
+    # Seed 2 completed trade groups with NEGATIVE net PnL (-5.0)
+    sdb = DatabaseManager(str(shadow_db_path))
+    try:
+        p1 = sdb.create_position("BTCUSDT", 100.0, 1.0, 100.0, 95.0, 110.0, trade_group_id="g1")
+        sdb.close_position(p1, realized_pnl=2.0, status="CLOSED", exit_reason="TP")
+        p2 = sdb.create_position("BTCUSDT", 100.0, 1.0, 100.0, 95.0, 110.0, trade_group_id="g2")
+        sdb.close_position(p2, realized_pnl=-7.0, status="CLOSED", exit_reason="SL")
+    finally:
+        sdb.close()
+
+    mdb = DatabaseManager(str(main_db_path))
+    try:
+        # 1. Live Mainnet fails when count is met (2/2) but net PnL <= 0
+        res_neg = evaluate_production_readiness(
+            config=_build_cfg(paper_trading=False, min_soak=2),
+            state=SystemState(),
+            db=mdb,
+            executor=SimpleNamespace(filters=flt),
+        )
+        assert len(res_neg["checks"]) == 8
+        assert sum(c["weight"] for c in res_neg["checks"]) == 100
+        cred_neg = next(c for c in res_neg["checks"] if c["id"] == "credentials")
+        assert cred_neg["status"] == "FAIL"
+        assert "non-positive net PnL" in cred_neg["detail"]
+        assert res_neg["live_arming_allowed"] is False
+
+        # Add a winning 3rd completed group (+17.5 -> completed net PnL = +12.50)
+        # Plus an INCOMPLETE open group with a closed losing partial (-50.0) that must NOT count
+        sdb2 = DatabaseManager(str(shadow_db_path))
+        try:
+            p3 = sdb2.create_position("BTCUSDT", 100.0, 1.0, 100.0, 95.0, 120.0, trade_group_id="g3")
+            sdb2.close_position(p3, realized_pnl=17.5, status="CLOSED", exit_reason="TP")
+            p_open_part = sdb2.create_position("BTCUSDT", 100.0, 0.5, 100.0, 95.0, 120.0, trade_group_id="g_open")
+            sdb2.close_position(p_open_part, realized_pnl=-50.0, status="CLOSED_PARTIAL", exit_reason="GRID_TP")
+            sdb2.create_position("BTCUSDT", 100.0, 0.5, 100.0, 95.0, 120.0, trade_group_id="g_open")
+        finally:
+            sdb2.close()
+
+        # 2. Live Mainnet passes with 3/2 completed groups and +12.50 USDT net PnL
+        res_pos = evaluate_production_readiness(
+            config=_build_cfg(paper_trading=False, min_soak=2),
+            state=SystemState(),
+            db=mdb,
+            executor=SimpleNamespace(filters=flt),
+        )
+        cred_pos = next(c for c in res_pos["checks"] if c["id"] == "credentials")
+        assert cred_pos["status"] == "PASS"
+        assert "3/2" in cred_pos["detail"]
+        assert "+12.50 USDT" in cred_pos["detail"]
+
+        # 3. Mainnet Shadow (testnet=False, paper_trading=True) stays PASS and surfaces soak progress + PnL
+        res_shadow = evaluate_production_readiness(
+            config=_build_cfg(paper_trading=True, min_soak=30, api_key="", api_secret=""),
+            state=SystemState(),
+            db=mdb,
+            executor=SimpleNamespace(filters=flt),
+        )
+        assert len(res_shadow["checks"]) == 8
+        cred_shadow = next(c for c in res_shadow["checks"] if c["id"] == "credentials")
+        assert cred_shadow["status"] == "PASS"
+        assert "3/30" in cred_shadow["detail"]
+        assert "+12.50 USDT" in cred_shadow["detail"]
+
+        # 4. Explicit min_shadow_soak_trades=0 opt-out still passes in Live Mainnet with valid creds
+        res_optout = evaluate_production_readiness(
+            config=_build_cfg(paper_trading=False, min_soak=0),
+            state=SystemState(),
+            db=mdb,
+            executor=SimpleNamespace(filters=flt),
+        )
+        cred_optout = next(c for c in res_optout["checks"] if c["id"] == "credentials")
+        assert cred_optout["status"] == "PASS"
+    finally:
+        mdb.close()

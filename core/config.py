@@ -177,7 +177,7 @@ class RiskConfig:
     include_unrealized_in_daily_loss: bool = True
     rolling_drawdown_reset_daily: bool = False
     enforce_readiness_arming_gate: bool = True
-    min_shadow_soak_trades: int = 0
+    min_shadow_soak_trades: int = 30
     cusum_enabled: bool = True
     cusum_min_trades: int = 15
     cusum_slack_k: float = 0.5
@@ -482,7 +482,7 @@ def load_config(
             rk_raw.get("enforce_readiness_arming_gate"), True, "risk.enforce_readiness_arming_gate"
         ),
         min_shadow_soak_trades=_parse_int(
-            rk_raw.get("min_shadow_soak_trades"), 0, "risk.min_shadow_soak_trades"
+            rk_raw.get("min_shadow_soak_trades"), 30, "risk.min_shadow_soak_trades"
         ),
         cusum_enabled=_parse_bool(rk_raw.get("cusum_enabled"), True, "risk.cusum_enabled"),
         cusum_min_trades=_parse_int(rk_raw.get("cusum_min_trades"), 15, "risk.cusum_min_trades"),

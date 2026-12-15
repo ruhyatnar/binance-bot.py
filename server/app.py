@@ -815,9 +815,30 @@ def create_app(
                     {"paper_trading", "armed_for_live_orders"} & risk_patch.keys()
                 )
                 exch_patch = payload.get("exchange", {})
+                effective_testnet = (
+                    exch_patch.get("testnet", config.exchange.testnet)
+                    if isinstance(exch_patch, dict)
+                    else config.exchange.testnet
+                )
+                current_soak = int(getattr(config.risk, "min_shadow_soak_trades", 0) or 0)
+                raw_soak_patch = risk_patch.get("min_shadow_soak_trades")
+                lowers_shadow_soak = (
+                    "min_shadow_soak_trades" in risk_patch
+                    and not isinstance(raw_soak_patch, bool)
+                    and isinstance(raw_soak_patch, (int, float))
+                    and raw_soak_patch < current_soak
+                )
+                disables_mainnet_exchange_stop = (
+                    risk_patch.get("enable_exchange_stop_loss") is False
+                    and bool(getattr(config.risk, "enable_exchange_stop_loss", False)) is True
+                    and effective_testnet is False
+                )
                 loosens_live_guard = (
-                    isinstance(exch_patch, dict) and exch_patch.get("testnet") is False
-                ) or risk_patch.get("enforce_readiness_arming_gate") is False
+                    (isinstance(exch_patch, dict) and exch_patch.get("testnet") is False)
+                    or risk_patch.get("enforce_readiness_arming_gate") is False
+                    or lowers_shadow_soak
+                    or disables_mainnet_exchange_stop
+                )
                 if (
                     (will_enable_live_trading and changes_live_switch) or loosens_live_guard
                 ) and not confirm_live_trading:
@@ -1674,14 +1695,32 @@ def create_app(
             raise HTTPException(status_code=409, detail="Another backtest is already running")
         async with backtest_lock:
             from decimal import Decimal
-            from strategy.validation import run_walk_forward_optimization
+            from core.history_store import interval_to_ms
+            from strategy.validation import evaluate_validation_gate, run_walk_forward_optimization
 
             raw_windows = payload.get("n_windows", 4)
             raw_mc = payload.get("monte_carlo_runs", 500)
+            raw_embargo_bars = payload.get("embargo_bars", 0)
+            raw_dsr_trials = payload.get("dsr_num_trials", None)
+            raw_objective = payload.get("objective", "calmar")
             if isinstance(raw_windows, bool) or not isinstance(raw_windows, int) or not 2 <= raw_windows <= 12:
                 raise HTTPException(status_code=400, detail="n_windows must be an integer between 2 and 12")
             if isinstance(raw_mc, bool) or not isinstance(raw_mc, int) or not 50 <= raw_mc <= 5000:
                 raise HTTPException(status_code=400, detail="monte_carlo_runs must be an integer between 50 and 5000")
+            if (
+                isinstance(raw_embargo_bars, bool)
+                or not isinstance(raw_embargo_bars, int)
+                or not 0 <= raw_embargo_bars <= 500
+            ):
+                raise HTTPException(status_code=400, detail="embargo_bars must be an integer between 0 and 500")
+            if raw_dsr_trials is not None and (
+                isinstance(raw_dsr_trials, bool)
+                or not isinstance(raw_dsr_trials, int)
+                or not 1 <= raw_dsr_trials <= 100000
+            ):
+                raise HTTPException(status_code=400, detail="dsr_num_trials must be an integer between 1 and 100000")
+            if not isinstance(raw_objective, str) or raw_objective not in {"calmar", "sharpe", "net_pnl"}:
+                raise HTTPException(status_code=400, detail="objective must be one of: calmar, sharpe, net_pnl")
 
             loaded = await _load_backtest_inputs(payload)
             fee_dec = None
@@ -1690,12 +1729,14 @@ def create_app(
             elif loaded["raw_fee_pct"] is not None:
                 fee_dec = Decimal(str(loaded["raw_fee_pct"])) / Decimal("100")
             slip_dec = Decimal(str(loaded["raw_slip"] if loaded["raw_slip"] is not None else 0.0))
+            embargo_ms = raw_embargo_bars * interval_to_ms(loaded["interval"]) if raw_embargo_bars > 0 else 0
 
             wfo_res = await asyncio.to_thread(
                 run_walk_forward_optimization,
                 loaded["candles"],
                 config,
                 n_windows=raw_windows,
+                objective=raw_objective,
                 symbol=loaded["symbol"],
                 htf_candles=loaded["htf_candles"],
                 detail_candles=loaded["detail_candles"],
@@ -1704,6 +1745,8 @@ def create_app(
                 simulate_grid_tp=bool(getattr(getattr(config, "risk", None), "grid_tp_enabled", False)),
                 simulate_limit_entry=loaded["simulate_limit_entry"],
                 monte_carlo_runs=raw_mc,
+                dsr_num_trials=raw_dsr_trials,
+                embargo_ms=embargo_ms,
             )
             return {
                 "symbol": loaded["symbol"],
@@ -1711,6 +1754,7 @@ def create_app(
                 "candles": len(loaded["candles"]),
                 "use_cache": loaded["use_cache"],
                 **wfo_res,
+                "validation_gate": evaluate_validation_gate(wfo_res),
             }
 
     @app.get("/api/v1/risk/locks")

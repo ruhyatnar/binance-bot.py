@@ -1316,13 +1316,17 @@ export function renderScreener(screener, onSelectSymbol) {
   const rawStatus = String((sc && (sc.status || sc.mode)) || "").toUpperCase();
   const scError = sc && sc.error ? String(sc.error) : "";
   const isError = Boolean(scError) || rawStatus === "ERROR";
-  const isFallback = !isError && rawStatus === "FALLBACK";
+  const isCash = !isError && rawStatus === "CASH";
+  const isFallback = !isError && !isCash && rawStatus === "FALLBACK";
 
   if (dom.screenerModeBadge) {
     dom.screenerModeBadge.classList.remove("badge-muted", "badge-running", "badge-paused", "badge-warn", "badge-fail");
     if (isError) {
       dom.screenerModeBadge.textContent = "ERROR";
       dom.screenerModeBadge.classList.add("badge-fail");
+    } else if (isCash) {
+      dom.screenerModeBadge.textContent = "CASH";
+      dom.screenerModeBadge.classList.add("badge-paused");
     } else if (isFallback) {
       dom.screenerModeBadge.textContent = "FALLBACK";
       dom.screenerModeBadge.classList.add("badge-warn");
@@ -1339,6 +1343,11 @@ export function renderScreener(screener, onSelectSymbol) {
     if (scError) {
       dom.screenerLastScan.textContent = "Error: " + scError;
       dom.screenerLastScan.title = scError;
+    } else if (isCash) {
+      dom.screenerLastScan.textContent = ts
+        ? "Cash mode (no uptrends) · Last scan: " + formatTimestamp(ts)
+        : "Cash mode (no uptrends)";
+      dom.screenerLastScan.title = "Cash mode active — no uptrend candidates; new entries paused while open positions remain monitored";
     } else if (isFallback) {
       dom.screenerLastScan.textContent = ts ? "Fallback · Last scan: " + formatTimestamp(ts) : "Fallback mode";
       dom.screenerLastScan.title = "";
@@ -1383,11 +1392,13 @@ export function renderScreener(screener, onSelectSymbol) {
     td.className = "empty-cell";
     td.textContent = scError
       ? "Screener error: " + scError
-      : isFallback
-        ? "Screener in fallback mode (using static symbols)"
-        : enabled
-          ? "No screener candidates yet"
-          : "Screener disabled (static symbols)";
+      : isCash
+        ? "Cash mode active — no uptrend candidates (new entries paused)"
+        : isFallback
+          ? "Screener in fallback mode (using static symbols)"
+          : enabled
+            ? "No screener candidates yet"
+            : "Screener disabled (static symbols)";
     tr.appendChild(td);
     dom.screenerTbody.replaceChildren(tr);
     return;

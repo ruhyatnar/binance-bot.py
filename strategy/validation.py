@@ -372,6 +372,7 @@ def run_walk_forward_optimization(
         return {
             "status": "insufficient_data",
             "candles": n,
+            "embargo_ms": int(embargo_ms),
             "windows": [],
             "wfe": 0.0,
             "stitched_summary": {"total_trades": 0, "net_pnl": 0.0, "max_drawdown_pct": 0.0},
@@ -599,6 +600,7 @@ def run_walk_forward_optimization(
     return {
         "status": "ok",
         "candles": n,
+        "embargo_ms": int(embargo_ms),
         "windows": windows_report,
         "wfe": wfe,
         "stitched_summary": {
@@ -616,4 +618,110 @@ def run_walk_forward_optimization(
         "dsr": dsr,
         "monte_carlo": mc,
         "plateau_score_pct": round(sum(fold_plateau_scores) / len(fold_plateau_scores), 2) if fold_plateau_scores else 0.0,
+    }
+
+
+def evaluate_validation_gate(
+    wfo_result: dict[str, Any],
+    *,
+    min_pf: float = 1.20,
+    min_dsr: float = 0.90,
+    min_folds: int = 4,
+    min_trades: int = 30,
+    require_embargo: bool = True,
+    min_net_pnl: float = 0.0,
+) -> dict[str, Any]:
+    """Evaluate quantitative promotion criteria against a WFO validation result."""
+    res = wfo_result if isinstance(wfo_result, dict) else {}
+    summary = res.get("stitched_summary") if isinstance(res.get("stitched_summary"), dict) else {}
+    windows = res.get("windows") if isinstance(res.get("windows"), list) else []
+    dsr_dict = res.get("dsr") if isinstance(res.get("dsr"), dict) else {}
+
+    status = res.get("status")
+    status_ok = status == "ok"
+
+    fold_count = len(windows)
+    folds_ok = fold_count >= int(min_folds)
+
+    raw_trades = summary.get("total_trades", 0)
+    try:
+        total_trades = 0 if isinstance(raw_trades, bool) or raw_trades is None else int(raw_trades)
+    except (TypeError, ValueError):
+        total_trades = 0
+    trades_ok = total_trades >= int(min_trades)
+
+    raw_net_pnl = summary.get("net_pnl", 0.0)
+    try:
+        net_pnl = float(raw_net_pnl) if not isinstance(raw_net_pnl, bool) and raw_net_pnl is not None else 0.0
+    except (TypeError, ValueError):
+        net_pnl = float("nan")
+    net_pnl_ok = math.isfinite(net_pnl) and net_pnl > float(min_net_pnl)
+
+    raw_pf = summary.get("profit_factor")
+    if raw_pf is None:
+        pf_ok = math.isfinite(net_pnl) and net_pnl > 0.0 and total_trades > 0
+        pf_display = "inf" if pf_ok else "None"
+    elif isinstance(raw_pf, bool):
+        pf_ok = False
+        pf_display = str(raw_pf)
+    else:
+        try:
+            pf_val = float(raw_pf)
+            pf_ok = math.isfinite(pf_val) and pf_val >= float(min_pf)
+            pf_display = f"{pf_val:.3f}" if math.isfinite(pf_val) else str(raw_pf)
+        except (TypeError, ValueError):
+            pf_ok = False
+            pf_display = str(raw_pf)
+
+    raw_dsr = dsr_dict.get("dsr_probability", 0.0)
+    try:
+        dsr_prob = float(raw_dsr) if not isinstance(raw_dsr, bool) and raw_dsr is not None else 0.0
+    except (TypeError, ValueError):
+        dsr_prob = float("nan")
+    dsr_ok = math.isfinite(dsr_prob) and dsr_prob >= float(min_dsr)
+
+    raw_embargo = res.get("embargo_ms", 0)
+    try:
+        embargo_ms = 0 if isinstance(raw_embargo, bool) or raw_embargo is None else int(raw_embargo)
+    except (TypeError, ValueError):
+        embargo_ms = 0
+    embargo_ok = (not require_embargo) or embargo_ms > 0
+
+    checks = {
+        "status_ok": status_ok,
+        "folds": folds_ok,
+        "trades": trades_ok,
+        "net_pnl": net_pnl_ok,
+        "profit_factor": pf_ok,
+        "dsr": dsr_ok,
+        "embargo": embargo_ok,
+    }
+    reasons: list[str] = []
+    if not status_ok:
+        reasons.append(f"WFO status is {status!r} (expected 'ok')")
+    if not folds_ok:
+        reasons.append(f"WFO folds {fold_count} < {int(min_folds)}")
+    if not trades_ok:
+        reasons.append(f"OOS trades {total_trades} < {int(min_trades)}")
+    if not net_pnl_ok:
+        reasons.append(f"OOS net_pnl {net_pnl:.4f} <= {float(min_net_pnl):.4f}")
+    if not pf_ok:
+        reasons.append(f"OOS profit_factor {pf_display} < {float(min_pf):.2f}")
+    if not dsr_ok:
+        reasons.append(f"DSR probability {dsr_prob:.4f} < {float(min_dsr):.2f}")
+    if not embargo_ok:
+        reasons.append("embargo_ms must be > 0 when require_embargo is enabled")
+
+    return {
+        "passed": all(checks.values()),
+        "checks": checks,
+        "reasons": reasons,
+        "thresholds": {
+            "min_pf": float(min_pf),
+            "min_dsr": float(min_dsr),
+            "min_folds": int(min_folds),
+            "min_trades": int(min_trades),
+            "require_embargo": bool(require_embargo),
+            "min_net_pnl": float(min_net_pnl),
+        },
     }

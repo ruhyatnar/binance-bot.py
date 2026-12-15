@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from core.depth_manager import DepthCacheEngine
+from core.state import SystemState
 from core.ws_client import SpeedExecutionEngine
 import main as main_module
 
@@ -395,3 +396,83 @@ def test_compute_volume_stats_and_loop_forward_lookbacks_and_fee_rate(monkeypatc
     kwargs = scanner.evaluate.call_args.kwargs
     assert kwargs["recent_high"] == Decimal("108")  # sliced to last 2 bars, ignoring 999
     assert kwargs["round_trip_fee_pct"] == Decimal("0.150")
+
+
+def test_w4_1_cash_mode_skips_new_entries_while_monitoring_pinned_and_btc() -> None:
+    cfg = MagicMock()
+    cfg.exchange.symbols = ["BTCUSDT", "SOLUSDT"]
+    cfg.exchange.ws_stale_seconds = 30.0
+    cfg.exchange.engine_poll_interval_seconds = 0.05
+    cfg.strategy.knife_guard_lookback_bars = 2
+    cfg.strategy.symbol_overrides = {}
+    cfg.strategy.kline_interval = "1m"
+    cfg.strategy.enable_mtf_regime = False
+    cfg.risk.take_profit_pct = 5.0
+    cfg.risk.estimated_fee_rate_pct = 0.1
+
+    state = SystemState()
+    state.is_running = True
+    # Before initialization, fallback to config.exchange.symbols
+    assert state.has_symbol_sets() is False
+    assert main_module._resolve_entry_symbols(state, cfg) == ["BTCUSDT", "SOLUSDT"]
+    # MagicMock state also safely falls back (has_symbol_sets() is not True)
+    mock_state = MagicMock()
+    mock_state.get_entry_symbols.return_value = []
+    assert main_module._resolve_entry_symbols(mock_state, cfg) == ["BTCUSDT", "SOLUSDT"]
+
+    # CASH mode: explicit empty entry_symbols while pinned ETHUSDT (open position) + BTCUSDT stay monitored
+    state.set_position("ETHUSDT", {"symbol": "ETHUSDT", "entry_price": 100.0, "qty": 1.0, "status": "OPEN"})
+    state.set_symbol_sets([], ["ETHUSDT"], ["ETHUSDT", "BTCUSDT"])
+    assert state.has_symbol_sets() is True
+    assert main_module._resolve_entry_symbols(state, cfg) == []
+
+    depth_engine = MagicMock()
+    depth_engine.get_orderbook.return_value = ([["100.0", "1.0"]], [["100.1", "1.0"]])
+    depth_engine.is_stale.return_value = False
+    scanner = MagicMock()
+    scanner.evaluate.return_value = (
+        True,
+        {"reason": "triggered", "gain_pct": 3.0, "volume_ratio": 2.0, "spread_pct": 0.1, "checks": []},
+    )
+    executor = MagicMock()
+    executor.has_pending_entries.return_value = False
+    seen_price_ticks: set[str] = set()
+    btc_prices: list[float] = []
+
+    def _on_tick(sym, *args, **kwargs):
+        seen_price_ticks.add(sym)
+
+    executor.on_price_tick.side_effect = _on_tick
+    executor.risk_manager.update_btc_price.side_effect = lambda px: btc_prices.append(px)
+
+    async def _run():
+        shutdown_event = asyncio.Event()
+
+        async def _stop():
+            for _ in range(40):
+                if "ETHUSDT" in seen_price_ticks and btc_prices:
+                    break
+                await asyncio.sleep(0.01)
+            shutdown_event.set()
+
+        await asyncio.gather(
+            main_module.trading_engine_loop(
+                config=cfg,
+                depth_engine=depth_engine,
+                rest_client=MagicMock(),
+                scanner=scanner,
+                executor=executor,
+                state=state,
+                shutdown_event=shutdown_event,
+                has_creds=True,
+                volume_stats_cache={"ETHUSDT": (20.0, 10.0), "BTCUSDT": (20.0, 10.0)},
+                external_kline_refresh=True,
+            ),
+            _stop(),
+        )
+
+    asyncio.run(_run())
+    assert "ETHUSDT" in seen_price_ticks
+    assert btc_prices
+    scanner.evaluate.assert_not_called()
+    executor.open_position.assert_not_called()

@@ -3,10 +3,57 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 import sqlite3
 from typing import Any, Optional
 import urllib.parse
+
+
+def _query_shadow_soak_stats(shadow_db: Path) -> tuple[int, float]:
+    """Read completed shadow trade-group count and realized PnL from shadow SQLite DB."""
+    if not shadow_db.is_file():
+        return 0, 0.0
+    try:
+        uri = f"file:{urllib.parse.quote(str(shadow_db.resolve()))}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
+            has_pnl = "realized_pnl" in cols
+            pnl_expr = "COALESCE(SUM(COALESCE(realized_pnl, 0.0)), 0.0)" if has_pnl else "0.0"
+            if "trade_group_id" in cols:
+                row = conn.execute(
+                    f"""
+                    SELECT
+                        COUNT(DISTINCT CASE
+                            WHEN trade_group_id IS NOT NULL AND trade_group_id != '' THEN trade_group_id
+                            ELSE 'pos_' || CAST(id AS TEXT)
+                        END),
+                        {pnl_expr}
+                    FROM positions
+                    WHERE status != 'OPEN'
+                      AND (
+                          trade_group_id IS NULL
+                          OR trade_group_id = ''
+                          OR trade_group_id NOT IN (
+                              SELECT DISTINCT trade_group_id FROM positions
+                              WHERE status = 'OPEN' AND trade_group_id IS NOT NULL AND trade_group_id != ''
+                          )
+                      )
+                    """
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    f"SELECT COUNT(*), {pnl_expr} FROM positions WHERE status != 'OPEN'"
+                ).fetchone()
+            trades = int(row[0]) if row and row[0] is not None else 0
+            raw_pnl = float(row[1]) if row and row[1] is not None else 0.0
+            net_pnl = raw_pnl if math.isfinite(raw_pnl) else 0.0
+            return trades, net_pnl
+        finally:
+            conn.close()
+    except Exception:
+        return 0, 0.0
 
 
 def _score_status(score: int, statuses: list[str]) -> str:
@@ -148,8 +195,10 @@ def evaluate_production_readiness(
     has_signing_cred = has_secret or has_key_file
     local_paper_testnet = bool(getattr(risk, "local_paper_broker_on_testnet", False))
     uses_local_paper = paper and (not testnet or local_paper_testnet)
+    is_mainnet_shadow = (not testnet) and uses_local_paper
     min_soak_raw = getattr(risk, "min_shadow_soak_trades", 0)
     min_soak = int(min_soak_raw) if isinstance(min_soak_raw, (int, float)) and not isinstance(min_soak_raw, bool) else 0
+    shadow_db = Path(str(getattr(risk, "shadow_db_path", "data/bot_shadow_mainnet.db") or "data/bot_shadow_mainnet.db"))
     if (not uses_local_paper) and (not has_api_key or not has_signing_cred):
         _add(
             "credentials",
@@ -159,47 +208,22 @@ def evaluate_production_readiness(
             "Exchange trading requires API key and secret or private key",
         )
     elif is_live_mainnet and min_soak > 0:
-        shadow_db = Path(str(getattr(risk, "shadow_db_path", "data/bot_shadow_mainnet.db") or "data/bot_shadow_mainnet.db"))
-        soak_trades = 0
-        if shadow_db.is_file():
-            try:
-                uri = f"file:{urllib.parse.quote(str(shadow_db.resolve()))}?mode=ro"
-                conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-                try:
-                    cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
-                    if "trade_group_id" in cols:
-                        row = conn.execute(
-                            """
-                            SELECT COUNT(DISTINCT CASE
-                                WHEN trade_group_id IS NOT NULL AND trade_group_id != '' THEN trade_group_id
-                                ELSE 'pos_' || CAST(id AS TEXT)
-                            END)
-                            FROM positions
-                            WHERE status != 'OPEN'
-                              AND (
-                                  trade_group_id IS NULL
-                                  OR trade_group_id = ''
-                                  OR trade_group_id NOT IN (
-                                      SELECT DISTINCT trade_group_id FROM positions
-                                      WHERE status = 'OPEN' AND trade_group_id IS NOT NULL AND trade_group_id != ''
-                                  )
-                              )
-                            """
-                        ).fetchone()
-                    else:
-                        row = conn.execute("SELECT COUNT(*) FROM positions WHERE status != 'OPEN'").fetchone()
-                    soak_trades = int(row[0]) if row else 0
-                finally:
-                    conn.close()
-            except Exception:
-                soak_trades = 0
+        soak_trades, soak_net_pnl = _query_shadow_soak_stats(shadow_db)
         if soak_trades < min_soak:
             _add(
                 "credentials",
                 "Exchange Credentials",
                 "FAIL",
                 10,
-                f"Shadow soak {soak_trades}/{min_soak} closed trades required before Live Mainnet",
+                f"Shadow soak {soak_trades}/{min_soak} closed trades required before Live Mainnet (net PnL {soak_net_pnl:+.2f} USDT)",
+            )
+        elif soak_net_pnl <= 0.0:
+            _add(
+                "credentials",
+                "Exchange Credentials",
+                "FAIL",
+                10,
+                f"Shadow soak {soak_trades}/{min_soak} closed trades has non-positive net PnL ({soak_net_pnl:+.2f} USDT <= 0) before Live Mainnet",
             )
         else:
             _add(
@@ -207,8 +231,27 @@ def evaluate_production_readiness(
                 "Exchange Credentials",
                 "PASS",
                 10,
-                f"API key present · shadow soak {soak_trades}/{min_soak}",
+                f"API key present · shadow soak {soak_trades}/{min_soak} (net PnL {soak_net_pnl:+.2f} USDT)",
             )
+    elif is_mainnet_shadow:
+        soak_trades, soak_net_pnl = _query_shadow_soak_stats(shadow_db)
+        base_msg = (
+            "Local shadow broker active (no exchange keys required)"
+            if not has_api_key
+            else "Local shadow broker active"
+        )
+        soak_msg = (
+            f"shadow soak {soak_trades}/{min_soak} (net PnL {soak_net_pnl:+.2f} USDT)"
+            if min_soak > 0
+            else f"shadow soak {soak_trades} closed trades (net PnL {soak_net_pnl:+.2f} USDT)"
+        )
+        _add(
+            "credentials",
+            "Exchange Credentials",
+            "PASS",
+            10,
+            f"{base_msg} · {soak_msg}",
+        )
     elif uses_local_paper and not has_api_key:
         _add(
             "credentials",

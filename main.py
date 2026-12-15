@@ -406,6 +406,20 @@ def _build_monitored_symbols(
     return monitored
 
 
+def _resolve_entry_symbols(state: Any, config: Any) -> list[str]:
+    """Return active entry symbols, preserving an explicit empty list (CASH mode)."""
+    has_sets_fn = getattr(state, "has_symbol_sets", None)
+    if callable(has_sets_fn) and has_sets_fn() is True:
+        raw_entry = state.get_entry_symbols() if hasattr(state, "get_entry_symbols") else []
+        if isinstance(raw_entry, (list, tuple, set)):
+            return [str(s).strip().upper() for s in raw_entry if str(s).strip()]
+        return []
+    raw_entry = state.get_entry_symbols() if hasattr(state, "get_entry_symbols") else None
+    if isinstance(raw_entry, (list, tuple, set)) and raw_entry:
+        return [str(s).strip().upper() for s in raw_entry if str(s).strip()]
+    return [str(s).strip().upper() for s in config.exchange.symbols if str(s).strip()]
+
+
 def _apply_symbol_sets(
     entry_symbols: list[str],
     state: SystemState,
@@ -756,12 +770,7 @@ async def kline_refresh_loop(
                 if isinstance(raw_monitored, (list, tuple, set)) and raw_monitored
                 else [s.upper() for s in config.exchange.symbols]
             )
-            raw_entry = state.get_entry_symbols() if hasattr(state, "get_entry_symbols") else None
-            entry_symbols = (
-                list(raw_entry)
-                if isinstance(raw_entry, (list, tuple, set)) and raw_entry
-                else [s.upper() for s in config.exchange.symbols]
-            )
+            entry_symbols = _resolve_entry_symbols(state, config)
             keep_monitored = {s.upper() for s in monitored_symbols}
             keep_entry = {s.upper() for s in entry_symbols}
             with vol_lock_ctx:
@@ -961,16 +970,7 @@ async def trading_engine_loop(
             for stale_sym in list(last_depth_stale_warning.keys()):
                 if stale_sym not in monitored_set:
                     last_depth_stale_warning.pop(stale_sym, None)
-            raw_entry = (
-                state.get_entry_symbols()
-                if hasattr(state, "get_entry_symbols")
-                else None
-            )
-            entry_symbols = (
-                list(raw_entry)
-                if isinstance(raw_entry, (list, tuple, set)) and raw_entry
-                else [s.upper() for s in config.exchange.symbols]
-            )
+            entry_symbols = _resolve_entry_symbols(state, config)
             entry_set = {s.upper() for s in entry_symbols}
 
             kline_refresh_sec = _resolve_loop_interval(
@@ -1753,7 +1753,11 @@ async def run_bot() -> int:
                     current_active_symbols=current_active,
                     quarantined_symbols=quarantined,
                 )
-                entry_syms = list(result.active_symbols) or list(config.exchange.symbols)
+                entry_syms = (
+                    list(result.active_symbols)
+                    if result.mode != "ERROR"
+                    else (list(result.active_symbols) or list(config.exchange.symbols))
+                )
                 entry, pinned, monitored = await asyncio.to_thread(
                     _apply_symbol_sets,
                     entry_syms,
@@ -1918,11 +1922,7 @@ async def run_bot() -> int:
 
         # Preload HTF closes for symbols with MTF regime enabled before starting trading loop
         try:
-            initial_entry = (
-                system_state.get_entry_symbols()
-                if hasattr(system_state, "get_entry_symbols")
-                else None
-            ) or list(config.exchange.symbols)
+            initial_entry = _resolve_entry_symbols(system_state, config)
             primary_iv = str(getattr(config.strategy, "kline_interval", "1m") or "1m").strip()
             htf_preload_syms = [
                 s

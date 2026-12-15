@@ -700,9 +700,30 @@ export function initConfigDrawer(onUnauthorized, closeSetupFn) {
       const changesLiveSwitch =
         patch.risk &&
         ("paper_trading" in patch.risk || "armed_for_live_orders" in patch.risk);
+      const baseRisk = (lastLoadedConfig && lastLoadedConfig.risk) || {};
+      const baseExchange = (lastLoadedConfig && lastLoadedConfig.exchange) || {};
+      const effectiveTestnet =
+        patch.exchange && "testnet" in patch.exchange
+          ? patch.exchange.testnet
+          : baseExchange.testnet;
+      const currentSoak = Number(baseRisk.min_shadow_soak_trades || 0);
+      const lowersShadowSoak = Boolean(
+        patch.risk &&
+          "min_shadow_soak_trades" in patch.risk &&
+          typeof patch.risk.min_shadow_soak_trades === "number" &&
+          patch.risk.min_shadow_soak_trades < currentSoak
+      );
+      const disablesMainnetExchangeStop = Boolean(
+        patch.risk &&
+          patch.risk.enable_exchange_stop_loss === false &&
+          baseRisk.enable_exchange_stop_loss === true &&
+          effectiveTestnet === false
+      );
       const loosensLiveGuard =
         (patch.exchange && patch.exchange.testnet === false) ||
-        (patch.risk && patch.risk.enforce_readiness_arming_gate === false);
+        (patch.risk && patch.risk.enforce_readiness_arming_gate === false) ||
+        lowersShadowSoak ||
+        disablesMainnetExchangeStop;
       const needsLiveConfirm = (enablesLiveTrading && changesLiveSwitch) || loosensLiveGuard;
       if (needsLiveConfirm && saveBtn && saveBtn.dataset.liveArmed !== "1") {
         saveBtn.dataset.liveArmed = "1";

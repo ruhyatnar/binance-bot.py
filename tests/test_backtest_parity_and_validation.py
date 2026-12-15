@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 import json
 import math
+from pathlib import Path
 
 import pytest
 
@@ -445,4 +446,97 @@ def test_w3_4_wfo_annualized_wfe_calmar_invariant_to_fold_duration_ratio(monkeyp
         candles, cfg, param_grid=[{}], n_windows=2, is_ratio=0.75, warmup_bars=10, monte_carlo_runs=10
     )
     assert wfo_neg["wfe"] == 0.0
+
+
+def test_w4_3_validation_gate_embargo_and_cli_flags(tmp_path: Path, capsys) -> None:
+    import json
+    from scripts import backtest as bt_mod
+    from strategy.validation import evaluate_validation_gate
+
+    good_wfo = {
+        "status": "ok",
+        "embargo_ms": 300_000,
+        "windows": [{"window": i + 1} for i in range(4)],
+        "stitched_summary": {"total_trades": 35, "net_pnl": 14.2, "profit_factor": 1.45},
+        "dsr": {"dsr_probability": 0.94},
+    }
+    gate_ok = evaluate_validation_gate(good_wfo)
+    assert gate_ok["passed"] is True
+    assert gate_ok["reasons"] == []
+    assert all(gate_ok["checks"].values())
+
+    # Profit factor None (zero losses, positive net PnL and trades) passes
+    all_win = {**good_wfo, "stitched_summary": {"total_trades": 30, "net_pnl": 8.0, "profit_factor": None}}
+    assert evaluate_validation_gate(all_win)["passed"] is True
+
+    # Missing embargo fails by default, passes when require_embargo=False
+    no_embargo = {**good_wfo, "embargo_ms": 0}
+    gate_no_emb = evaluate_validation_gate(no_embargo)
+    assert gate_no_emb["passed"] is False
+    assert gate_no_emb["checks"]["embargo"] is False
+    assert evaluate_validation_gate(no_embargo, require_embargo=False)["passed"] is True
+
+    # Low PF / low DSR / non-positive net_pnl / insufficient folds & trades fail with reasons
+    bad_wfo = {
+        "status": "insufficient_data",
+        "embargo_ms": 0,
+        "windows": [{"window": 1}],
+        "stitched_summary": {"total_trades": 10, "net_pnl": 0.0, "profit_factor": 1.05},
+        "dsr": {"dsr_probability": 0.4},
+    }
+    gate_bad = evaluate_validation_gate(bad_wfo)
+    assert gate_bad["passed"] is False
+    assert not any(gate_bad["checks"].values())
+    assert len(gate_bad["reasons"]) == 7
+
+    # run_walk_forward_optimization reports embargo_ms on insufficient_data and ok
+    t0 = 1_700_000_000_000
+    m5 = 300_000
+    short_candles = [_bar(t0 + i * m5, "100", "101", "99", "100") for i in range(20)]
+    cfg = _base_config(gain_threshold_pct=2.0, window_seconds=300)
+    insuff = run_walk_forward_optimization(short_candles, cfg, param_grid=[{}], n_windows=2, embargo_ms=600_000, monte_carlo_runs=10)
+    assert insuff["status"] == "insufficient_data"
+    assert insuff["embargo_ms"] == 600_000
+
+    # CLI flags: --embargo-bars, --objective, --dsr-trials, --output
+    candles = [_bar(t0 + i * m5, "100", "101", "99", "100.2") for i in range(120)]
+    in_file = tmp_path / "candles.json"
+    out_file = tmp_path / "reports" / "wfo_out.json"
+    in_file.write_text(json.dumps(candles), encoding="utf-8")
+
+    rc = bt_mod.main(
+        [
+            "--input",
+            str(in_file),
+            "--interval",
+            "5m",
+            "--wfo",
+            "2",
+            "--embargo-bars",
+            "3",
+            "--objective",
+            "sharpe",
+            "--dsr-trials",
+            "12",
+            "--monte-carlo",
+            "50",
+            "--output",
+            str(out_file),
+        ]
+    )
+    assert rc == 0
+    stdout_payload = json.loads(capsys.readouterr().out)
+    file_payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert file_payload == stdout_payload
+    assert file_payload["status"] == "ok"
+    assert file_payload["embargo_ms"] == 3 * m5
+    assert file_payload["dsr"]["num_trials"] == 12
+    assert "validation_gate" in file_payload
+    assert "passed" in file_payload["validation_gate"]
+
+    # Invalid CLI arguments are rejected
+    with pytest.raises(SystemExit):
+        bt_mod.main(["--input", str(in_file), "--embargo-bars", "-1"])
+    with pytest.raises(SystemExit):
+        bt_mod.main(["--input", str(in_file), "--dsr-trials", "0"])
 

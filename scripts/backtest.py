@@ -1011,6 +1011,15 @@ def fetch_binance_klines(
     )
 
 
+def _emit_json(payload: dict[str, Any], output_path: str | Path | None) -> None:
+    text = json.dumps(payload, indent=2)
+    if output_path:
+        dest = Path(output_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+    print(text)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Historical Backtest CLI")
     parser.add_argument("--symbol", default="BTCUSDT", help="Trading symbol (default: BTCUSDT)")
@@ -1036,10 +1045,31 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--simulate-limit", action="store_true", help="Simulate LIMIT/LIMIT_MAKER entry fills and reprices")
     parser.add_argument("--wfo", type=int, default=0, help="Run true rolling Walk-Forward Optimization across N windows")
+    parser.add_argument("--embargo-bars", type=int, default=0, help="Purge/embargo bars around WFO IS/OOS fold boundaries")
+    parser.add_argument(
+        "--objective",
+        choices=("calmar", "sharpe", "net_pnl"),
+        default="calmar",
+        help="WFO in-sample selection objective (default: calmar)",
+    )
+    parser.add_argument("--dsr-trials", type=int, default=None, help="Override trial count passed to Deflated Sharpe Ratio")
+    parser.add_argument("--output", default=None, help="Optional file path to write JSON report")
     parser.add_argument("--monte-carlo", type=int, default=0, help="Run N Monte Carlo block-bootstrap simulations on trade returns")
     parser.add_argument("--walk-forward", type=int, default=0, help="Split into N disjoint fixed-config windows")
     parser.add_argument("--config", default=None, help="Optional path to config.yaml")
     args = parser.parse_args(argv)
+
+    if args.embargo_bars < 0:
+        parser.error("--embargo-bars must be >= 0")
+    if args.dsr_trials is not None and args.dsr_trials < 1:
+        parser.error("--dsr-trials must be >= 1")
+
+    embargo_ms = 0
+    if args.embargo_bars > 0:
+        try:
+            embargo_ms = int(args.embargo_bars) * interval_to_ms(args.interval)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     if args.config:
         config = load_config(args.config)
@@ -1152,12 +1182,13 @@ def main(argv: list[str] | None = None) -> int:
     sim_grid = bool(getattr(config.risk, "grid_tp_enabled", False))
     sim_limit = bool(args.simulate_limit)
     if args.wfo > 1:
-        from strategy.validation import run_walk_forward_optimization
+        from strategy.validation import evaluate_validation_gate, run_walk_forward_optimization
 
         wfo_out = run_walk_forward_optimization(
             candles,
             config,
             n_windows=int(args.wfo),
+            objective=args.objective,
             symbol=args.symbol,
             htf_candles=htf_candles,
             detail_candles=detail_candles,
@@ -1166,11 +1197,14 @@ def main(argv: list[str] | None = None) -> int:
             simulate_grid_tp=sim_grid,
             simulate_limit_entry=sim_limit,
             monte_carlo_runs=max(100, int(args.monte_carlo or 500)),
+            dsr_num_trials=args.dsr_trials,
+            embargo_ms=embargo_ms,
         )
         wfo_out["symbol"] = args.symbol
         if args.timeframe_detail:
             wfo_out["timeframe_detail"] = args.timeframe_detail
-        print(json.dumps(wfo_out, indent=2))
+        wfo_out["validation_gate"] = evaluate_validation_gate(wfo_out)
+        _emit_json(wfo_out, args.output)
         return 0
 
     if args.walk_forward > 1 and len(candles) >= args.walk_forward:
@@ -1215,7 +1249,7 @@ def main(argv: list[str] | None = None) -> int:
         out_wf: dict[str, Any] = {"symbol": args.symbol, "walk_forward_windows": windows}
         if args.timeframe_detail:
             out_wf["timeframe_detail"] = args.timeframe_detail
-        print(json.dumps(out_wf, indent=2))
+        _emit_json(out_wf, args.output)
         return 0
 
     summary = run_backtest(
@@ -1247,7 +1281,7 @@ def main(argv: list[str] | None = None) -> int:
     serializable["symbol"] = args.symbol
     if args.timeframe_detail:
         serializable["timeframe_detail"] = args.timeframe_detail
-    print(json.dumps(serializable, indent=2))
+    _emit_json(serializable, args.output)
     return 0
 
 

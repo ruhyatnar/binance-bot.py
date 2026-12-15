@@ -32,6 +32,7 @@ def _make_executor(tmp_path, risk_overrides=None):
             "max_order_notional_usdt": 1000.0,
             "max_step_dust_pct": 0.0,
             "enable_exchange_stop_loss": False,
+            "btc_crash_drop_pct": 0.0,
             **(risk_overrides or {}),
         }
     )
@@ -232,6 +233,7 @@ def test_open_position_preflight_uses_real_rest_client_test_new_order_method(tmp
             "paper_trading": True,
             "enable_order_test_preflight": True,
             "enable_exchange_stop_loss": False,
+            "btc_crash_drop_pct": 0.0,
             "sizing_mode": "fixed",
             "order_quote_usdt": 50.0,
             "max_order_notional_usdt": 100.0,

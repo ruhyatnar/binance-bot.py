@@ -143,7 +143,12 @@ def test_readiness_credentials_support_ed25519_and_require_secret_in_live(tmp_pa
     assert cred_fail["status"] == "FAIL"
 
     cfg_ed = _make_config(
-        tmp_path, paper_trading=False, testnet=False, api_secret="", private_key_path=str(pem)
+        tmp_path,
+        paper_trading=False,
+        testnet=False,
+        api_secret="",
+        private_key_path=str(pem),
+        risk_overrides={"min_shadow_soak_trades": 0},
     )
     r_ed = evaluate_production_readiness(config=cfg_ed, state=state, db=db, rest_client=rest)
     cred_pass = next(c for c in r_ed["checks"] if c["id"] == "credentials")

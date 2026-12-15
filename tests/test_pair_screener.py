@@ -396,3 +396,51 @@ def test_screener_uses_configurable_indicator_periods_and_atr_band() -> None:
     res = screener.scan()
     assert res.active_symbols == ["SOLUSDT"]
     assert res.candidates[0].role == "ACTIVE"
+
+
+def test_w4_1_screener_all_downtrend_enters_cash_mode_without_seed_backfill() -> None:
+    exchange_info = {
+        "symbols": [
+            _symbol_info("BTCUSDT"),
+            _symbol_info("SOLUSDT"),
+            _symbol_info("XRPUSDT"),
+        ]
+    }
+    tickers = [
+        _ticker("BTCUSDT", quote_volume=50_000_000.0, bid=100.0, ask=100.05),
+        _ticker("SOLUSDT", quote_volume=20_000_000.0, bid=100.0, ask=100.05),
+        _ticker("XRPUSDT", quote_volume=15_000_000.0, bid=1.0, ask=1.0005),
+    ]
+    down = _downtrend_klines()
+    rest = FakeRestClient(exchange_info, tickers, {"BTCUSDT": down, "SOLUSDT": down, "XRPUSDT": down})
+    cfg = ScreenerConfig(enabled=True, top_n_symbols=3)
+    screener = TrendPairScreener(
+        rest,
+        cfg,
+        testnet=False,
+        seed_symbols=["BTCUSDT", "SOLUSDT", "XRPUSDT"],
+        sleep_fn=lambda _: None,
+    )
+
+    res = screener.scan()
+    assert res.mode == "CASH"
+    assert res.active_symbols == []
+    assert res.fallback_used is False
+    assert len(res.candidates) == 3
+    assert all(c.role == "REJECTED" and c.trend_direction == "DOWN" for c in res.candidates)
+
+    # Un-evaluated seed (not in pool) may still backfill while evaluated DOWN seeds remain skipped
+    screener_partial = TrendPairScreener(
+        rest,
+        cfg,
+        testnet=False,
+        seed_symbols=["BTCUSDT", "ETHUSDT"],
+        sleep_fn=lambda _: None,
+    )
+    res_partial = screener_partial.scan()
+    assert res_partial.mode == "FALLBACK"
+    assert res_partial.fallback_used is True
+    assert res_partial.active_symbols == ["ETHUSDT"]
+    by_sym = {c.symbol: c for c in res_partial.candidates}
+    assert by_sym["BTCUSDT"].role == "REJECTED"
+    assert by_sym["ETHUSDT"].role == "FALLBACK"

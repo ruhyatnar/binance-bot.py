@@ -307,6 +307,13 @@ def test_frontend_ai_analyze_preauth_disabled_and_live_guard_prompt():
     html = Path("webui/index.html").read_text(encoding="utf-8")
     ws_js = Path("webui/js/modules/ws.js").read_text(encoding="utf-8")
     drawer_js = Path("webui/js/modules/config-drawer.js").read_text(encoding="utf-8")
+    tables_js = Path("webui/js/modules/tables.js").read_text(encoding="utf-8")
     assert 'id="btn-ai-analyze" disabled' in html
     assert '"btn-ai-analyze"' in ws_js
     assert "loosensLiveGuard" in drawer_js and "confirm_live_trading" in drawer_js
+    assert "lowersShadowSoak" in drawer_js and "disablesMainnetExchangeStop" in drawer_js
+    assert "min_shadow_soak_trades" in drawer_js and "enable_exchange_stop_loss" in drawer_js
+    assert 'rawStatus === "CASH"' in tables_js
+    assert '"badge-paused"' in tables_js
+    assert "Cash mode (no uptrends)" in tables_js
+    assert "Cash mode active — no uptrend candidates (new entries paused)" in tables_js

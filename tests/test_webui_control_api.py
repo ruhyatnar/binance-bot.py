@@ -517,3 +517,156 @@ def test_w3_5_backtest_compare_preset_sanity_and_symbol_overrides_isolation(
             assert max_rsi != 99.0
         assert "BTCUSDT" in cfg.strategy.symbol_overrides
 
+
+def test_w4_3_backtest_validate_endpoint_embargo_dsr_and_gate(tmp_path: Path, monkeypatch):
+    """POST /api/v1/backtest/validate validates & forwards embargo_bars, dsr_num_trials, objective and returns validation_gate."""
+    import strategy.validation as val_mod
+
+    cfg = load_config("config/config.example.yaml", env_path=None)
+    cfg.bot_admin_token = "test-secret-token"
+    fallback_rest = MagicMock()
+    fallback_rest.get_klines = MagicMock(
+        return_value=[
+            [1700000000000 + i * 300_000, "100", "101", "99", "100.5", "10.0"]
+            for i in range(120)
+        ]
+    )
+
+    captured: dict = {}
+
+    def _spy_wfo(candles, cfg_obj, **kwargs):
+        captured.update(kwargs)
+        return {
+            "status": "ok",
+            "candles": len(candles),
+            "embargo_ms": kwargs.get("embargo_ms", 0),
+            "windows": [{"window": i + 1} for i in range(4)],
+            "wfe": 0.9,
+            "stitched_summary": {"total_trades": 35, "net_pnl": 15.0, "profit_factor": 1.5},
+            "stitched_equity_curve": [],
+            "dsr": {"dsr_probability": 0.95, "num_trials": kwargs.get("dsr_num_trials") or 1},
+            "monte_carlo": {},
+            "plateau_score_pct": 80.0,
+        }
+
+    monkeypatch.setattr(val_mod, "run_walk_forward_optimization", _spy_wfo)
+    app = create_app(config=cfg, state=BotState(), db=None, executor=None, rest_client=fallback_rest)
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    with TestClient(app) as client:
+        ok_resp = client.post(
+            "/api/v1/backtest/validate",
+            headers=headers,
+            json={
+                "symbol": "BTCUSDT",
+                "interval": "5m",
+                "limit": 120,
+                "n_windows": 4,
+                "monte_carlo_runs": 100,
+                "embargo_bars": 3,
+                "dsr_num_trials": 20,
+                "objective": "sharpe",
+            },
+        )
+        assert ok_resp.status_code == 200
+        body = ok_resp.json()
+        assert captured["embargo_ms"] == 3 * 300_000
+        assert captured["dsr_num_trials"] == 20
+        assert captured["objective"] == "sharpe"
+        assert body["embargo_ms"] == 3 * 300_000
+        assert body["validation_gate"]["passed"] is True
+        assert all(body["validation_gate"]["checks"].values())
+
+        for bad_payload in (
+            {"symbol": "BTCUSDT", "embargo_bars": -1},
+            {"symbol": "BTCUSDT", "embargo_bars": True},
+            {"symbol": "BTCUSDT", "embargo_bars": 501},
+            {"symbol": "BTCUSDT", "dsr_num_trials": 0},
+            {"symbol": "BTCUSDT", "dsr_num_trials": True},
+            {"symbol": "BTCUSDT", "dsr_num_trials": 100001},
+            {"symbol": "BTCUSDT", "objective": "profit_factor"},
+        ):
+            bad_resp = client.post("/api/v1/backtest/validate", headers=headers, json=bad_payload)
+            assert bad_resp.status_code == 400, f"Expected 400 for {bad_payload}, got {bad_resp.status_code}"
+
+
+def test_w4_6_patch_config_requires_confirm_for_soak_lowering_and_mainnet_stop_disable(tmp_path: Path):
+    """PATCH /api/v1/config requires confirm_live_trading when lowering shadow soak or disabling mainnet exchange stop."""
+    cfg_path = tmp_path / "config.yaml"
+    cfg = load_config("config/config.example.yaml", env_path=None)
+    cfg.bot_admin_token = "test-secret-token"
+    cfg.exchange.testnet = True
+    cfg.risk.min_shadow_soak_trades = 30
+    cfg.risk.enable_exchange_stop_loss = True
+    app = create_app(config=cfg, state=BotState(), config_path=str(cfg_path))
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    with TestClient(app) as client:
+        # 1. Lowering min_shadow_soak_trades without confirm -> 400
+        r_low_block = client.patch(
+            "/api/v1/config",
+            headers=headers,
+            json={"risk": {"min_shadow_soak_trades": 5}},
+        )
+        assert r_low_block.status_code == 400
+        assert cfg.risk.min_shadow_soak_trades == 30
+
+        # 2. Lowering min_shadow_soak_trades WITH confirm_live_trading=True -> 200
+        r_low_ok = client.patch(
+            "/api/v1/config",
+            headers=headers,
+            json={"risk": {"min_shadow_soak_trades": 5}, "confirm_live_trading": True},
+        )
+        assert r_low_ok.status_code == 200
+        assert cfg.risk.min_shadow_soak_trades == 5
+
+        # 3. Raising min_shadow_soak_trades does NOT require live confirmation
+        r_raise_ok = client.patch(
+            "/api/v1/config",
+            headers=headers,
+            json={"risk": {"min_shadow_soak_trades": 20}},
+        )
+        assert r_raise_ok.status_code == 200
+        assert cfg.risk.min_shadow_soak_trades == 20
+
+        # 4. Disabling enable_exchange_stop_loss on Testnet does NOT require live confirmation
+        r_testnet_stop = client.patch(
+            "/api/v1/config",
+            headers=headers,
+            json={"risk": {"enable_exchange_stop_loss": False}},
+        )
+        assert r_testnet_stop.status_code == 200
+        assert cfg.risk.enable_exchange_stop_loss is False
+
+        # Switch to Mainnet + exchange stop enabled (with confirmation)
+        r_mainnet = client.patch(
+            "/api/v1/config",
+            headers=headers,
+            json={
+                "exchange": {"testnet": False},
+                "risk": {"enable_exchange_stop_loss": True},
+                "confirm_live_trading": True,
+            },
+        )
+        assert r_mainnet.status_code == 200
+        assert cfg.exchange.testnet is False
+        assert cfg.risk.enable_exchange_stop_loss is True
+
+        # 5. Disabling enable_exchange_stop_loss on Mainnet without confirm -> 400
+        r_mainnet_stop_block = client.patch(
+            "/api/v1/config",
+            headers=headers,
+            json={"risk": {"enable_exchange_stop_loss": False}},
+        )
+        assert r_mainnet_stop_block.status_code == 400
+        assert cfg.risk.enable_exchange_stop_loss is True
+
+        # 6. Disabling enable_exchange_stop_loss on Mainnet WITH confirm -> 200
+        r_mainnet_stop_ok = client.patch(
+            "/api/v1/config",
+            headers=headers,
+            json={"risk": {"enable_exchange_stop_loss": False}, "confirm_live_trading": True},
+        )
+        assert r_mainnet_stop_ok.status_code == 200
+        assert cfg.risk.enable_exchange_stop_loss is False
+
