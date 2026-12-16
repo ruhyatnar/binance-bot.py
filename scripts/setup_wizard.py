@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import errno
 import getpass
-import grp
 import os
 import re
 import secrets
@@ -11,6 +10,11 @@ import shlex
 import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+try:
+    import grp
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    grp = None  # type: ignore[assignment]
 
 try:
     import pwd
@@ -289,6 +293,10 @@ def _ensure_runtime_dirs(base_dir: Path = Path(".")) -> None:
 
 
 def _install_systemd_service(workdir: Path) -> int:
+    if grp is None or not hasattr(os, "getgid") or not hasattr(os, "geteuid"):
+        print("Systemd service installation requires a POSIX environment.", file=sys.stderr)
+        return 1
+
     template_path = workdir / "deploy" / "binance-bot.service"
     if not template_path.is_file():
         template_path = Path("deploy/binance-bot.service")

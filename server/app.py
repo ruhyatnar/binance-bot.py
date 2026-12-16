@@ -6,7 +6,6 @@ import json
 import math
 import logging
 import os
-import re
 import threading
 import time
 import urllib.parse
@@ -40,12 +39,12 @@ from scripts.keygen import generate_ed25519_keypair
 from scripts.setup_wizard import save_setup_config_atomic, validate_env_value, write_env_atomic
 from server import ai_analyst
 from server.auth import AuthFailureLimiter, make_auth_dependency, verify_token_value
+from server.routers.risk import create_risk_router
 
 logger = logging.getLogger(__name__)
 
 _PLACEHOLDER_MARKERS = ("your_", "placeholder", "changeme", "xxx")
 _ALLOWED_CHART_INTERVALS = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M"}
-_PAIR_LOCK_RE = re.compile(r"^(?:\*|[A-Z0-9]{2,20})$")
 _MAX_KEY_FILE_BYTES = 65536
 _EDITABLE_SECTIONS = ("exchange", "strategy", "risk", "server", "database", "notifications", "screener")
 
@@ -1757,60 +1756,6 @@ def create_app(
                 "validation_gate": evaluate_validation_gate(wfo_res),
             }
 
-    @app.get("/api/v1/risk/locks")
-    async def list_risk_locks_endpoint(_token: str = Depends(require_auth)) -> dict[str, Any]:
-        rm = getattr(executor, "risk_manager", None) if executor is not None else None
-        if rm is not None and callable(getattr(rm, "get_active_pair_locks", None)):
-            return {"locks": await asyncio.to_thread(rm.get_active_pair_locks)}
-        if db is not None and callable(getattr(db, "get_active_pair_locks", None)):
-            return {"locks": await asyncio.to_thread(db.get_active_pair_locks)}
-        return {"locks": []}
-
-    @app.post("/api/v1/risk/locks")
-    async def create_risk_lock_endpoint(
-        payload: dict[str, Any] = Body(...),
-        _token: str = Depends(require_auth),
-    ) -> dict[str, Any]:
-        rm = getattr(executor, "risk_manager", None) if executor is not None else None
-        if rm is None or not callable(getattr(rm, "lock_pair", None)):
-            raise HTTPException(status_code=503, detail="Risk manager unavailable")
-        symbol = str(payload.get("symbol", "")).strip().upper()
-        if not symbol or not _PAIR_LOCK_RE.fullmatch(symbol):
-            raise HTTPException(status_code=400, detail="symbol must be a valid pair or '*'")
-        minutes = _finite("minutes", payload.get("minutes", 60))
-        if minutes is None or minutes <= 0 or minutes > 10080:
-            raise HTTPException(status_code=400, detail="minutes must be between 0 and 10080")
-        reason = str(payload.get("reason") or "manual_ui").strip()[:120]
-        entry = await asyncio.to_thread(rm.lock_pair, symbol, minutes, reason=reason)
-        _invalidate_ws_cache()
-        return {"status": "locked", "lock": entry}
-
-    @app.delete("/api/v1/risk/locks/{symbol}")
-    async def delete_risk_lock_endpoint(
-        symbol: str,
-        _token: str = Depends(require_auth),
-    ) -> dict[str, Any]:
-        rm = getattr(executor, "risk_manager", None) if executor is not None else None
-        if rm is None or not callable(getattr(rm, "unlock_pair", None)):
-            raise HTTPException(status_code=503, detail="Risk manager unavailable")
-        clean_sym = "*" if symbol.strip() in ("*", "_all", "ALL") else symbol.strip().upper()
-        if not _PAIR_LOCK_RE.fullmatch(clean_sym):
-            raise HTTPException(status_code=400, detail="Invalid symbol format")
-        removed = await asyncio.to_thread(rm.unlock_pair, clean_sym)
-        _invalidate_ws_cache()
-        return {"status": "unlocked", "symbol": clean_sym, "removed": bool(removed)}
-
-    @app.post("/api/v1/risk/cusum/reset")
-    async def reset_cusum_endpoint(_token: str = Depends(require_auth)) -> dict[str, Any]:
-        rm = getattr(executor, "risk_manager", None) if executor is not None else None
-        if rm is None or not callable(getattr(rm, "reset_cusum", None)):
-            raise HTTPException(status_code=503, detail="Risk manager unavailable")
-        cusum_status = await asyncio.to_thread(rm.reset_cusum)
-        _invalidate_ws_cache(priority=True)
-        if hasattr(state, "add_log"):
-            state.add_log("INFO", "CUSUM alpha-decay drift monitor reset via API")
-        return {"status": "reset", "cusum": cusum_status}
-
     @app.post("/api/v1/reconcile")
     async def manual_reconcile_endpoint(_token: str = Depends(require_auth)) -> dict[str, Any]:
         if executor is None:
@@ -2262,4 +2207,13 @@ def create_app(
             if not ws_waiters:
                 ws_hub_loop = None
 
+    app.include_router(
+        create_risk_router(
+            executor=executor,
+            db=db,
+            state=state,
+            require_auth=require_auth,
+            invalidate_ws_cache=_invalidate_ws_cache,
+        )
+    )
     return app

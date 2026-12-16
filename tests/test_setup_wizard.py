@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import os
 import stat
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 import yaml
@@ -31,7 +32,8 @@ def test_write_env_atomic_sets_0600_and_passes_env_drift(tmp_path):
         {"BOT_ADMIN_TOKEN": "a" * 64, "BINANCE_API_KEY": "", "BINANCE_API_SECRET": ""},
         example_path=Path(".env.example"),
     )
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
     ok, issues = check_env_drift(env_file, Path(".env.example"))
     assert ok is True and issues == []
 
@@ -110,13 +112,22 @@ def test_render_systemd_service_replaces_placeholders(tmp_path):
         Path("deploy/binance-bot.service"),
         user="alice",
         group="alice",
-        workdir=Path("/home/alice/bot"),
+        workdir=PurePosixPath("/home/alice/bot"),
     )
     assert "<LINUX_USER>" not in rendered
     assert "/opt/binance_bot" not in rendered
     assert "User=alice" in rendered
     assert "Group=alice" in rendered
     assert "WorkingDirectory=/home/alice/bot" in rendered
+
+
+def test_systemd_installer_reports_unsupported_platform(monkeypatch, tmp_path, capsys):
+    from scripts import setup_wizard
+
+    monkeypatch.setattr(setup_wizard, "grp", None)
+
+    assert setup_wizard._install_systemd_service(tmp_path) == 1
+    assert "requires a POSIX environment" in capsys.readouterr().err
 
 
 def test_main_non_interactive_prepares_env_and_dirs(tmp_path, monkeypatch):
