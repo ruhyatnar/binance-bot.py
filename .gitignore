@@ -32,3 +32,6 @@ playwright-report/
 test-results/
 .claude/
 .omc/
+
+models/*
+!models/.gitkeep

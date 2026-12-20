@@ -168,3 +168,21 @@ screener:
     - DAIUSDT
     - EURUSDT
     - PAXGUSDT
+
+# ML Decision Engine (research/shadow only). Off by default; see docs/ML_ROADMAP.md.
+# enabled, shadow_only, fail_closed, allow_entry_signals and model_path can only be
+# changed here, not through the runtime config API.
+ml:
+  enabled: false
+  shadow_only: true
+  model_id: ""
+  model_path: models
+  timeframe: 1m
+  prediction_max_age_seconds: 600
+  fail_closed: true
+  log_predictions: true
+  min_probability_up: 0.6
+  min_expected_return_bps: 0.0
+  min_probability_margin: 0.1
+  allow_entry_signals: false
+  symbols: []

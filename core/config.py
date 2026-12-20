@@ -6,7 +6,7 @@ import logging
 import math
 import os
 import tempfile
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Optional
 
@@ -298,6 +298,25 @@ class ScreenerConfig:
 
 
 @dataclass
+class MLConfig:
+    """ML decision engine flags. Off, shadow-only and fail-closed by default."""
+
+    enabled: bool = False
+    shadow_only: bool = True
+    model_id: str = ""
+    model_path: str = "models"
+    timeframe: str = "1m"
+    prediction_max_age_seconds: int = 600
+    fail_closed: bool = True
+    log_predictions: bool = True
+    min_probability_up: float = 0.60
+    min_expected_return_bps: float = 0.0
+    min_probability_margin: float = 0.10
+    allow_entry_signals: bool = False
+    symbols: list[str] = field(default_factory=list)
+
+
+@dataclass
 class AppConfig:
     exchange: ExchangeConfig
     strategy: StrategyConfig
@@ -306,6 +325,7 @@ class AppConfig:
     database: DatabaseConfig
     notifications: NotificationConfig = field(default_factory=NotificationConfig)
     screener: ScreenerConfig = field(default_factory=ScreenerConfig)
+    ml: MLConfig = field(default_factory=MLConfig)
     binance_api_key: str = ""
     binance_api_secret: str = ""
     binance_private_key_path: Optional[str] = None
@@ -320,6 +340,13 @@ def _require_positive(name: str, value: float | int) -> None:
 def _require_non_negative(name: str, value: float | int) -> None:
     if not math.isfinite(value) or value < 0:
         raise ValueError(f"Config '{name}' must be >= 0, got {value!r}")
+
+
+def _normalize_ml_symbols(raw_symbols: Any) -> list[str]:
+    """ML symbols may be empty (meaning: none selected yet)."""
+    if raw_symbols is None or raw_symbols == []:
+        return []
+    return _normalize_symbols(raw_symbols)
 
 
 def _normalize_symbols(raw_symbols: Any) -> list[str]:
@@ -681,6 +708,46 @@ def load_config(
     _validate_risk_config(risk)
     _validate_screener_config(screener)
 
+    ml_raw = raw.get("ml") or {}
+    if not isinstance(ml_raw, dict):
+        raise ValueError("Config 'ml' must be a mapping")
+    ml_defaults = MLConfig()
+    ml_symbols_raw = ml_raw.get("symbols", [])
+    ml = MLConfig(
+        enabled=_parse_bool(ml_raw.get("enabled"), ml_defaults.enabled, "ml.enabled"),
+        shadow_only=_parse_bool(ml_raw.get("shadow_only"), ml_defaults.shadow_only, "ml.shadow_only"),
+        model_id=str(ml_raw.get("model_id") or "").strip(),
+        model_path=str(ml_raw.get("model_path") or ml_defaults.model_path).strip(),
+        timeframe=str(ml_raw.get("timeframe") or ml_defaults.timeframe).strip(),
+        prediction_max_age_seconds=_parse_int(
+            ml_raw.get("prediction_max_age_seconds"),
+            ml_defaults.prediction_max_age_seconds,
+            "ml.prediction_max_age_seconds",
+        ),
+        fail_closed=_parse_bool(ml_raw.get("fail_closed"), ml_defaults.fail_closed, "ml.fail_closed"),
+        log_predictions=_parse_bool(
+            ml_raw.get("log_predictions"), ml_defaults.log_predictions, "ml.log_predictions"
+        ),
+        min_probability_up=_parse_float(
+            ml_raw.get("min_probability_up"), ml_defaults.min_probability_up, "ml.min_probability_up"
+        ),
+        min_expected_return_bps=_parse_float(
+            ml_raw.get("min_expected_return_bps"),
+            ml_defaults.min_expected_return_bps,
+            "ml.min_expected_return_bps",
+        ),
+        min_probability_margin=_parse_float(
+            ml_raw.get("min_probability_margin"),
+            ml_defaults.min_probability_margin,
+            "ml.min_probability_margin",
+        ),
+        allow_entry_signals=_parse_bool(
+            ml_raw.get("allow_entry_signals"), ml_defaults.allow_entry_signals, "ml.allow_entry_signals"
+        ),
+        symbols=_normalize_ml_symbols(ml_symbols_raw),
+    )
+    _validate_ml_config(ml)
+
     if not (1 <= server.port <= 65535):
         raise ValueError(f"Config 'server.port' must be between 1 and 65535, got {server.port!r}")
     _require_positive("server.ws_push_interval_seconds", server.ws_push_interval_seconds)
@@ -712,6 +779,7 @@ def load_config(
         database=database,
         notifications=notifications,
         screener=screener,
+        ml=ml,
         binance_api_key=os.environ.get("BINANCE_API_KEY", "").strip(),
         binance_api_secret=os.environ.get("BINANCE_API_SECRET", "").strip(),
         binance_private_key_path=binance_private_key_path,
@@ -1050,6 +1118,40 @@ def _validate_screener_config(screener: ScreenerConfig) -> None:
         )
 
 
+# Safety-critical ML fields are editable only in the YAML file, never via the runtime API.
+_ML_YAML_ONLY_FIELDS = frozenset(
+    {"enabled", "shadow_only", "fail_closed", "allow_entry_signals", "model_path"}
+)
+
+
+def _validate_ml_model_path(value: str) -> None:
+    path = Path(value)
+    if not value or path.is_absolute() or ".." in path.parts:
+        raise ValueError("Config 'ml.model_path' must be a relative path without '..'")
+
+
+def _validate_ml_config(ml: MLConfig) -> None:
+    """Validate ML flags and thresholds; unsafe combinations are rejected, not coerced."""
+    _validate_ml_model_path(ml.model_path)
+    if not ml.timeframe:
+        raise ValueError("Config 'ml.timeframe' must be a non-empty string")
+    _require_positive("ml.prediction_max_age_seconds", ml.prediction_max_age_seconds)
+    if not 0.0 < ml.min_probability_up <= 1.0:
+        raise ValueError(f"Config 'ml.min_probability_up' must be in (0, 1], got {ml.min_probability_up!r}")
+    if not 0.0 <= ml.min_probability_margin < 1.0:
+        raise ValueError(
+            f"Config 'ml.min_probability_margin' must be in [0, 1), got {ml.min_probability_margin!r}"
+        )
+    if not math.isfinite(ml.min_expected_return_bps):
+        raise ValueError("Config 'ml.min_expected_return_bps' must be finite")
+    if not ml.fail_closed:
+        raise ValueError("Config 'ml.fail_closed' must be true")
+    if ml.allow_entry_signals and (ml.shadow_only or not ml.enabled):
+        raise ValueError("Config 'ml.allow_entry_signals' requires ml.enabled=true and ml.shadow_only=false")
+    if ml.enabled and not ml.model_id:
+        raise ValueError("Config 'ml.model_id' must be set when ml.enabled is true")
+
+
 def _validate_strategy_config(strategy: StrategyConfig) -> None:
     """Validate strategy thresholds using the same bounds as runtime patches."""
     if not strategy.kline_interval:
@@ -1206,6 +1308,18 @@ def _coerce_and_validate_field(
                 validated_deny.append(cleaned)
         return validated_deny
 
+    if section == "ml":
+        if name in _ML_YAML_ONLY_FIELDS:
+            if value != current:  # an unchanged value is allowed so UI round-trips still work
+                raise ValueError(f"Field 'ml.{name}' can only be changed in the YAML config file")
+            return current
+        if name == "symbols":
+            return _normalize_ml_symbols(value)
+        if name == "model_id":
+            if not isinstance(value, str):
+                raise ValueError("Config 'ml.model_id' must be a string")
+            return value.strip()
+
     if section == "strategy" and name == "symbol_overrides":
         return _normalize_symbol_overrides(value)
 
@@ -1317,6 +1431,7 @@ def validate_and_apply_runtime_patch(
         "database": config.database,
         "notifications": config.notifications,
         "screener": config.screener,
+        "ml": config.ml,
     }
     for section in patch:
         if section not in allowed_sections:
@@ -1397,6 +1512,10 @@ def validate_and_apply_runtime_patch(
             f"Config 'screener.atr_score_min_pct' ({new_atr_min}) must be < 'screener.atr_score_max_pct' ({new_atr_max})"
         )
 
+    if staged["ml"]:
+        candidate_ml = replace(config.ml, **staged["ml"])
+        _validate_ml_config(candidate_ml)
+
     for section, updates in staged.items():
         target = allowed_sections[section]
         for key, val in updates.items():
@@ -1415,6 +1534,7 @@ def editable_config_payload(config: AppConfig) -> dict[str, Any]:
         "database": asdict(config.database),
         "notifications": {"cooldown_seconds": config.notifications.cooldown_seconds},
         "screener": asdict(config.screener),
+        "ml": asdict(config.ml),
     }
 
 
@@ -1438,6 +1558,7 @@ def save_config_atomic(config: AppConfig, config_path: str) -> None:
             "database": asdict(config.database),
             "notifications": {"cooldown_seconds": config.notifications.cooldown_seconds},
             "screener": asdict(config.screener),
+            "ml": asdict(config.ml),
         }
     )
 
