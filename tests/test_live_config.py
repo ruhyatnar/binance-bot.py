@@ -13,6 +13,7 @@ from core.config import (
     AppConfig,
     DatabaseConfig,
     ExchangeConfig,
+    MLConfig,
     RiskConfig,
     ServerConfig,
     ScreenerConfig,
@@ -40,9 +41,14 @@ def test_config_example_is_complete_and_credential_free() -> None:
 
     assert set(raw["notifications"]) == {"cooldown_seconds"}
     assert {field.name for field in fields(ScreenerConfig)} <= set(raw["screener"])
+    assert {field.name for field in fields(MLConfig)} <= set(raw["ml"])
     config = load_config(str(config_path), env_path=None)
     assert config.risk.paper_trading is True
     assert config.risk.armed_for_live_orders is False
+    assert config.ml.enabled is False
+    assert config.ml.shadow_only is True
+    assert config.ml.allow_entry_signals is False
+    assert config.ml.fail_closed is True
     assert config.risk.take_profit_pct == 5.0
     assert config.risk.trailing_activation_pct == 1.2
     assert config.notifications.cooldown_seconds == 30.0

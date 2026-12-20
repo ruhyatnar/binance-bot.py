@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
@@ -342,11 +343,34 @@ def _require_non_negative(name: str, value: float | int) -> None:
         raise ValueError(f"Config '{name}' must be >= 0, got {value!r}")
 
 
+def _parse_str(raw_val: Any, default: str, field_name: str, *, allow_empty: bool = False) -> str:
+    """Strictly parse string config values without coercing numbers/booleans or masking ''."""
+    if raw_val is None:
+        return default
+    if not isinstance(raw_val, str):
+        raise ValueError(f"Config '{field_name}' must be a string, got {raw_val!r}")
+    cleaned = raw_val.strip()
+    if not cleaned and not allow_empty:
+        raise ValueError(f"Config '{field_name}' must be a non-empty string")
+    return cleaned
+
+
 def _normalize_ml_symbols(raw_symbols: Any) -> list[str]:
-    """ML symbols may be empty (meaning: none selected yet)."""
-    if raw_symbols is None or raw_symbols == []:
-        return []
-    return _normalize_symbols(raw_symbols)
+    """Normalize optional ML symbols (may be empty, meaning none selected yet)."""
+    if not isinstance(raw_symbols, list):
+        raise ValueError("Config 'ml.symbols' must be a list of symbols")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw_symbols:
+        if not isinstance(item, str):
+            raise ValueError(f"Invalid ml symbol entry: {item!r}")
+        sym = item.strip().upper()
+        if not sym:
+            raise ValueError(f"Invalid ml symbol entry: {item!r}")
+        if sym not in seen:
+            seen.add(sym)
+            normalized.append(sym)
+    return normalized
 
 
 def _normalize_symbols(raw_symbols: Any) -> list[str]:
@@ -708,17 +732,19 @@ def load_config(
     _validate_risk_config(risk)
     _validate_screener_config(screener)
 
-    ml_raw = raw.get("ml") or {}
+    ml_raw = raw.get("ml")
+    if ml_raw is None:
+        ml_raw = {}
     if not isinstance(ml_raw, dict):
         raise ValueError("Config 'ml' must be a mapping")
     ml_defaults = MLConfig()
-    ml_symbols_raw = ml_raw.get("symbols", [])
+    ml_symbols_raw = ml_raw.get("symbols")
     ml = MLConfig(
         enabled=_parse_bool(ml_raw.get("enabled"), ml_defaults.enabled, "ml.enabled"),
         shadow_only=_parse_bool(ml_raw.get("shadow_only"), ml_defaults.shadow_only, "ml.shadow_only"),
-        model_id=str(ml_raw.get("model_id") or "").strip(),
-        model_path=str(ml_raw.get("model_path") or ml_defaults.model_path).strip(),
-        timeframe=str(ml_raw.get("timeframe") or ml_defaults.timeframe).strip(),
+        model_id=_parse_str(ml_raw.get("model_id"), "", "ml.model_id", allow_empty=True),
+        model_path=_parse_str(ml_raw.get("model_path"), ml_defaults.model_path, "ml.model_path"),
+        timeframe=_parse_str(ml_raw.get("timeframe"), ml_defaults.timeframe, "ml.timeframe"),
         prediction_max_age_seconds=_parse_int(
             ml_raw.get("prediction_max_age_seconds"),
             ml_defaults.prediction_max_age_seconds,
@@ -744,7 +770,7 @@ def load_config(
         allow_entry_signals=_parse_bool(
             ml_raw.get("allow_entry_signals"), ml_defaults.allow_entry_signals, "ml.allow_entry_signals"
         ),
-        symbols=_normalize_ml_symbols(ml_symbols_raw),
+        symbols=_normalize_ml_symbols([] if ml_symbols_raw is None else ml_symbols_raw),
     )
     _validate_ml_config(ml)
 
@@ -1118,23 +1144,33 @@ def _validate_screener_config(screener: ScreenerConfig) -> None:
         )
 
 
-# Safety-critical ML fields are editable only in the YAML file, never via the runtime API.
+# Safety-critical ML fields (incl. the active model) are editable only in the YAML file,
+# never via the runtime API.
 _ML_YAML_ONLY_FIELDS = frozenset(
-    {"enabled", "shadow_only", "fail_closed", "allow_entry_signals", "model_path"}
+    {"enabled", "shadow_only", "fail_closed", "allow_entry_signals", "model_path", "model_id"}
 )
+# model_id becomes a directory name under model_path, so it must not contain separators or '..'.
+_ML_MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 def _validate_ml_model_path(value: str) -> None:
+    if not isinstance(value, str) or not value or "\\" in value or "\x00" in value:
+        raise ValueError("Config 'ml.model_path' must be a safe relative path")
     path = Path(value)
-    if not value or path.is_absolute() or ".." in path.parts:
-        raise ValueError("Config 'ml.model_path' must be a relative path without '..'")
+    if path.is_absolute() or value.startswith("~") or ":" in value:
+        raise ValueError("Config 'ml.model_path' must be a safe relative path")
+    parts = value.split("/")
+    if any(not p or p == "." or ".." in p or not _ML_MODEL_ID_RE.fullmatch(p) for p in parts):
+        raise ValueError("Config 'ml.model_path' must be a safe relative path without '..', URLs, or '~'")
 
 
 def _validate_ml_config(ml: MLConfig) -> None:
     """Validate ML flags and thresholds; unsafe combinations are rejected, not coerced."""
     _validate_ml_model_path(ml.model_path)
-    if not ml.timeframe:
-        raise ValueError("Config 'ml.timeframe' must be a non-empty string")
+    if ml.timeframe not in _VALID_KLINE_INTERVALS:
+        raise ValueError(f"Config 'ml.timeframe' has unsupported interval {ml.timeframe!r}")
+    if ml.model_id and (not _ML_MODEL_ID_RE.fullmatch(ml.model_id) or ".." in ml.model_id):
+        raise ValueError("Config 'ml.model_id' may only contain letters, digits, '.', '_' and '-'")
     _require_positive("ml.prediction_max_age_seconds", ml.prediction_max_age_seconds)
     if not 0.0 < ml.min_probability_up <= 1.0:
         raise ValueError(f"Config 'ml.min_probability_up' must be in (0, 1], got {ml.min_probability_up!r}")
@@ -1310,15 +1346,11 @@ def _coerce_and_validate_field(
 
     if section == "ml":
         if name in _ML_YAML_ONLY_FIELDS:
-            if value != current:  # an unchanged value is allowed so UI round-trips still work
+            if type(value) is not type(current) or value != current:
                 raise ValueError(f"Field 'ml.{name}' can only be changed in the YAML config file")
             return current
         if name == "symbols":
             return _normalize_ml_symbols(value)
-        if name == "model_id":
-            if not isinstance(value, str):
-                raise ValueError("Config 'ml.model_id' must be a string")
-            return value.strip()
 
     if section == "strategy" and name == "symbol_overrides":
         return _normalize_symbol_overrides(value)
