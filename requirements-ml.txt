@@ -1,0 +1,10 @@
+# Optional ML research/training dependencies (Python 3.11+).
+# Keep runtime core working without these packages installed.
+# Pinned exact versions tested and audited with `pip-audit --strict` (2026-12-20): No known vulnerabilities found.
+# pyarrow is optional (Parquet export); CLI falls back to CSV when absent.
+numpy==2.4.6
+pandas==3.1.2
+scipy==1.17.1
+scikit-learn==1.9.1
+lightgbm==4.7.0
+joblib==1.6.0
