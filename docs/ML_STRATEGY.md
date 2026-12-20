@@ -2,7 +2,7 @@
 
 Dokumen ini membekukan definisi fitur, label, asumsi biaya, kualitas data, dan kriteria evaluasi awal **sebelum** holdout final disentuh (lihat ADR-0001 s.d. ADR-0007).
 
-Status saat ini: **PROVISIONAL baseline riset/shadow** (`enabled=false`, `shadow_only=true`, `allow_entry_signals=false`, `fail_closed=true`). Belum ada model terlatih atau hasil evaluasi pasar riil.
+Status saat ini: **PROVISIONAL baseline riset/shadow** (`enabled=false`, `shadow_only=true`, `allow_entry_signals=false`, `fail_closed=true`). Evaluasi pasar riil **G3-v1 berakhir `STOP`** (`models/spot_15m_h4_v1btc/g3-real-v1/`, git SHA `5b71faf`; tidak ada kandidat lolos `APPROVED_FOR_SHADOW`, dan holdout `2026-11-14T17:59:59.999Z -> 2026-12-20T14:14:59.999Z` berstatus **SPENT** untuk promosi WP4).
 
 ## 1. Kontrak Data & Reproduksibilitas
 
@@ -56,14 +56,14 @@ Catatan biaya: estimasi biaya konstan (`round_trip_cost_bps`) tidak dimasukkan s
 - `horizon_bars = H` (default `4` candle).
 - `round_trip_cost_bps = 2 * fee_bps_per_side + 2 * slippage_bps_per_side + spread_bps`
   - Default riset: `2 * 10.0 + 2 * 5.0 + 0.0 = 30.0 bps`.
-- `gross_forward_return_bps[t] = (close[t + H] / close[t] - 1.0) * 10_000`
-- `net_forward_return_bps[t] = gross_forward_return_bps[t] - round_trip_cost_bps`
-- Mode `three_class` (default, ambang default `20.0 bps`):
-  - `UP` (`id=2`): `net_forward_return_bps > +neutral_threshold_bps`
-  - `DOWN` (`id=0`): `net_forward_return_bps < -neutral_threshold_bps`
-  - `NEUTRAL` (`id=1`): di antara keduanya
+- `gross_forward_return_bps[t] = (close[t + H] / close[t] - 1.0) * 10_000` (proksi riset `close[t] -> close[t + H]`; risiko gap eksekusi `open[t + 1]` wajib diuji sebelum WP4/live).
+- `net_forward_return_bps[t] = gross_forward_return_bps[t] - round_trip_cost_bps` (tetap dipakai tanpa perubahan untuk simulasi P&L trade long Spot).
+- Mode `three_class` (default, deadband gross-return simetris dengan `neutral_threshold_bps = 20.0`):
+  - `UP` (`id=2`): `gross_forward_return_bps > +(round_trip_cost_bps + neutral_threshold_bps)` (ekuivalen `gross_forward_return_bps - round_trip_cost_bps > +neutral_threshold_bps`, mis. `> +50.0 bps` pada `30.0 + 20.0`)
+  - `DOWN` (`id=0`): `gross_forward_return_bps < -(round_trip_cost_bps + neutral_threshold_bps)` (ekuivalen `gross_forward_return_bps + round_trip_cost_bps < -neutral_threshold_bps`, mis. `< -50.0 bps` pada `30.0 + 20.0`)
+  - `NEUTRAL` (`id=1`): `-(round_trip_cost_bps + neutral_threshold_bps) <= gross_forward_return_bps <= +(round_trip_cost_bps + neutral_threshold_bps)` (sehingga `gross == 0.0` dan `gross in [0, 10)` berlabel `NEUTRAL`, bukan `DOWN`)
 - Mode `binary`:
-  - `UP` (`id=1`): `net_forward_return_bps > +neutral_threshold_bps`
+  - `UP` (`id=1`): `gross_forward_return_bps - round_trip_cost_bps > +neutral_threshold_bps` (`net_forward_return_bps > +neutral_threshold_bps`)
   - `NOT_UP` (`id=0`): selainnya
 - Validasi kontinuitas: bila `close_time[t + H] - close_time[t] != H * interval_ms`, label dibatalkan (null). `H` baris terakhir selalu null.
 - `label_end_time` disimpan untuk memastikan purge/embargo bebas overlap pada WP3.
@@ -72,9 +72,9 @@ Catatan biaya: estimasi biaya konstan (`round_trip_cost_bps`) tidak dimasukkan s
 
 Mengikuti default `strategy/validation.py::evaluate_validation_gate` dan roadmap §16.4:
 1. Split murni kronologis (train / walk-forward validation / holdout final), **tanpa random split**, dengan purge/embargo `>= horizon_bars` candle.
-2. Preprocessing dan kalibrasi probabilitas hanya di-fit pada training fold.
+2. Preprocessing dan kalibrasi probabilitas hanya di-fit pada training fold. Default `class_weight=None` diterapkan seragam pada semua kandidat (`logreg`, `hist_gb`, `lightgbm`), dengan `--class-weight balanced` sebagai opt-in eksplisit.
 3. Ambang dan hyperparameter tidak pernah disetel memakai holdout final.
-4. Jumlah eksperimen/trial dicatat dan masuk perhitungan DSR (`num_trials`).
+4. Jumlah eksperimen/trial kumulatif dicatat sebagai `num_trials = prior_trials + len(models)` melalui `--prior-trials` dan masuk perhitungan DSR (G3-v1 telah menghabiskan `3` trial).
 5. Gate awal promosi ke `APPROVED_FOR_SHADOW`:
    - `status == "ok"`
    - `folds >= 4`
@@ -83,5 +83,7 @@ Mengikuti default `strategy/validation.py::evaluate_validation_gate` dan roadmap
    - `profit_factor >= 1.20`
    - `dsr_probability >= 0.90`
    - `embargo_ms > 0`
-   - Mengalahkan **no-trade**, **buy-and-hold**, dan baseline sederhana (`LogisticRegression` / `HistGradientBoostingClassifier`) secara net-of-cost out-of-sample.
+   - Mengalahkan **no-trade**, **True Spot Buy-and-Hold** (satu entry-to-exit per simbol dikurangi `round_trip_cost_bps` satu kali secara equal-weight), dan baseline `logreg` secara net-of-cost out-of-sample pada validation dan holdout (`beats_baseline` bernilai `None` — tidak auto-pass `True` — untuk `logreg` sendiri atau bila `logreg` tidak disertakan).
+   - Breakdown per regime dihitung sesudah satu simulasi trade global (dikelompokkan berdasarkan regime pada bar entry, tanpa double-counting).
 6. Bila tidak ada kandidat lolos pada data pasar riil (G3), **berhenti** dan catat status `REJECTED` atau `RESEARCH_ONLY`. Model tidak diaktifkan.
+   - **Catatan G3-v1 (`STOP`, git SHA `5b71faf`, `models/spot_15m_h4_v1btc/g3-real-v1/`):** Pada 180 hari Spot Mainnet `15m` (`2026-06-23T15:30:00Z -> 2026-12-20T15:15:00Z`, `BTCUSDT,SOLUSDT,XRPUSDT`, `51,636` baris, `v1_btc`, 32 fitur, 0 gap/NaN/Inf via `https://data-api.binance.vision/api/v3/klines`), `logreg` (`class_weight="balanced"`) berstatus `RESEARCH_ONLY` (val `13 trades`, `net_pnl=+6.3035`, `PF=1.7239`, `DSR=0.4177`, holdout `0 trades`), `hist_gb` (unweighted) `REJECTED` (val `81 trades` fold 1, `net_pnl=-14.1802`, `PF=0.6118`, `DSR=0.0163`, holdout `0 trades`), dan `lightgbm` (unweighted) `REJECTED` (val `43 trades` fold 1, `net_pnl=-13.9138`, `PF=0.3075`, `DSR=0.0001`, holdout `0 trades`), dibanding True Spot B&H `$100` EW (val `-8.26` / `-825.92 bps`, holdout `-21.90` / `-2190.42 bps`). Holdout `2026-11-14T17:59:59.999Z -> 2026-12-20T14:14:59.999Z` berstatus **SPENT** untuk promosi WP4.
