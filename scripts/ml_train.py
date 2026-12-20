@@ -1,16 +1,29 @@
-"""CLI entrypoint for offline ML research workflows (WP2: build-dataset)."""
+"""CLI entrypoint for offline ML research workflows (WP2: build-dataset; WP3: train, evaluate)."""
 
 from __future__ import annotations
 
 import argparse
 from contextlib import closing
 import json
+from pathlib import Path
 import sys
-from typing import Sequence
+from typing import Any, Sequence
 
 from core.history_store import HistoricalKlineStore
 from ml.dataset import build_dataset_from_store, save_dataset
-from ml.features import LabelConfig
+from ml.features import LabelConfig, require_ml_libs
+
+
+def _load_dataset(dataset_path: str, report_path: str | None) -> tuple[Any, dict[str, Any]]:
+    _, pd = require_ml_libs()
+    path = Path(dataset_path)
+    if path.suffix == ".parquet":
+        df = pd.read_parquet(path)
+    else:
+        df = pd.read_csv(path)
+    rp = Path(report_path) if report_path else Path(str(path) + ".report.json")
+    report = json.loads(rp.read_text(encoding="utf-8"))
+    return df, report
 
 
 def _cmd_build_dataset(args: argparse.Namespace) -> int:
@@ -50,10 +63,74 @@ def _cmd_build_dataset(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_train(args: argparse.Namespace) -> int:
+    from ml.train import save_model_artifact, train_and_evaluate
+
+    df, report = _load_dataset(args.dataset, args.report)
+    model_names = [m.strip() for m in args.models.split(",") if m.strip()]
+    eval_res = train_and_evaluate(
+        df,
+        report,
+        model_names=model_names,
+        n_folds=args.folds,
+        holdout_ratio=args.holdout_ratio,
+        embargo_bars=args.embargo_bars,
+        min_prob_up=args.min_prob_up,
+        min_prob_margin=args.min_prob_margin,
+        seed=args.seed,
+        calibrate=not bool(args.no_calibrate),
+    )
+    saved = save_model_artifact(
+        eval_res,
+        models_root=args.models_root,
+        model_id=args.model_id,
+        model_version=args.model_version,
+    )
+    print(
+        json.dumps(
+            {
+                "selected_model": eval_res["selected_model"],
+                "selected_status": eval_res["selected_status"],
+                "num_trials": eval_res["num_trials"],
+                "model_dir": saved["model_dir"],
+                "artifact_sha256": saved["artifact_sha256"],
+                "candidates": {
+                    k: {
+                        "status": v["status"],
+                        "validation_net_pnl": v["validation_trading"]["net_pnl"],
+                        "holdout_net_pnl": v["holdout_trading"]["net_pnl"],
+                        "gate_passed": v["validation_gate"]["passed"],
+                    }
+                    for k, v in eval_res["candidates"].items()
+                },
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_evaluate(args: argparse.Namespace) -> int:
+    from ml.train import evaluate_saved_model
+
+    df, report = _load_dataset(args.dataset, args.report)
+    out = evaluate_saved_model(
+        args.model_dir,
+        df,
+        report,
+        min_prob_up=args.min_prob_up,
+        min_prob_margin=args.min_prob_margin,
+    )
+    if args.output:
+        Path(args.output).write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(json.dumps(out, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="scripts/ml_train.py",
-        description="Offline ML Decision Engine CLI (never executes trades).",
+        description="Offline ML Decision Engine CLI (never executes trades or activates models).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -75,6 +152,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--output", required=True)
     p_build.add_argument("--format", choices=("auto", "csv", "parquet"), default="auto")
     p_build.set_defaults(handler=_cmd_build_dataset)
+
+    p_train = sub.add_parser("train", help="Run purged walk-forward training and save immutable artifact.")
+    p_train.add_argument("--dataset", required=True)
+    p_train.add_argument("--report", default=None)
+    p_train.add_argument("--models-root", default="models")
+    p_train.add_argument("--model-id", required=True)
+    p_train.add_argument("--model-version", required=True)
+    p_train.add_argument("--models", default="logreg,hist_gb,lightgbm")
+    p_train.add_argument("--folds", type=int, default=4)
+    p_train.add_argument("--holdout-ratio", type=float, default=0.20)
+    p_train.add_argument("--embargo-bars", type=int, default=None)
+    p_train.add_argument("--min-prob-up", type=float, default=0.60)
+    p_train.add_argument("--min-prob-margin", type=float, default=0.10)
+    p_train.add_argument("--seed", type=int, default=42)
+    p_train.add_argument("--no-calibrate", action="store_true")
+    p_train.set_defaults(handler=_cmd_train)
+
+    p_eval = sub.add_parser("evaluate", help="Evaluate a saved checksum-verified artifact on a dataset.")
+    p_eval.add_argument("--model-dir", required=True)
+    p_eval.add_argument("--dataset", required=True)
+    p_eval.add_argument("--report", default=None)
+    p_eval.add_argument("--min-prob-up", type=float, default=0.60)
+    p_eval.add_argument("--min-prob-margin", type=float, default=0.10)
+    p_eval.add_argument("--output", default=None)
+    p_eval.set_defaults(handler=_cmd_evaluate)
     return parser
 
 
@@ -83,7 +185,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.handler(args))
-    except (RuntimeError, ValueError) as exc:
+    except (FileExistsError, FileNotFoundError, RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
