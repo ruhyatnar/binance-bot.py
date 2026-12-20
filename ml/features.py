@@ -75,6 +75,7 @@ METADATA_COLUMNS: tuple[str, ...] = (
     "open_time",
     "close_time",
     "candle_close_time",
+    "close",
     "feature_schema_version",
     "gross_forward_return_bps",
     "net_forward_return_bps",
@@ -200,7 +201,15 @@ def build_feature_frame(
 
     n = len(candles_df)
     if n == 0:
-        cols = ["symbol", "timeframe", "open_time", "close_time", "candle_close_time", "feature_schema_version"]
+        cols = [
+            "symbol",
+            "timeframe",
+            "open_time",
+            "close_time",
+            "candle_close_time",
+            "close",
+            "feature_schema_version",
+        ]
         cols += list(FEATURE_NAMES_BASE)
         return pd.DataFrame(columns=cols)
 
@@ -271,6 +280,7 @@ def build_feature_frame(
         "candle_close_time": [
             datetime.fromtimestamp(int(ct) / 1000.0, tz=timezone.utc).isoformat() for ct in close_times
         ],
+        "close": closes,
         "feature_schema_version": FEATURE_SCHEMA_VERSION_BASE,
     }
 
@@ -382,7 +392,15 @@ def compute_labels(
     *,
     interval_ms: int,
 ) -> tuple[Any, int]:
-    """Compute forward net-of-cost labels for one symbol DataFrame.
+    """Compute forward return labels and net-of-cost forward returns for one symbol DataFrame.
+
+    - ``three_class`` is symmetric around zero gross return with half-band
+      ``band_bps = round_trip_cost_bps + neutral_threshold_bps``:
+      ``UP`` (2) when ``g > band_bps`` (equivalently ``g - cost_bps > thr_bps``),
+      ``DOWN`` (0) when ``g < -band_bps`` (equivalently ``g + cost_bps < -thr_bps``),
+      and ``NEUTRAL`` (1) when ``-band_bps <= g <= band_bps``.
+    - ``binary`` labels ``UP`` (1) when ``g - cost_bps > thr_bps`` else ``NOT_UP`` (0).
+    - ``net_forward_return_bps`` is always ``g - round_trip_cost_bps`` for trading P&L.
 
     Returns ``(labels_df, gap_invalidated_count)``. Labels are set to null for the
     trailing ``horizon_bars`` rows and for any row where ``close_time[t+H] - close_time[t]``
@@ -396,6 +414,7 @@ def compute_labels(
     h = label_config.horizon_bars
     cost_bps = label_config.round_trip_cost_bps
     thr_bps = float(label_config.neutral_threshold_bps)
+    gross_band_bps = cost_bps + thr_bps
 
     gross_bps = np.full(n, np.nan, dtype=np.float64)
     net_bps = np.full(n, np.nan, dtype=np.float64)
@@ -412,7 +431,7 @@ def compute_labels(
             if close_times[i + h] - close_times[i] != expected_span_ms:
                 gap_invalidated += 1
                 continue
-            g = (closes[i + h] / closes[i] - 1.0) * 10_000.0
+            g = ((closes[i + h] - closes[i]) / closes[i]) * 10_000.0
             net = g - cost_bps
             if not (math.isfinite(g) and math.isfinite(net)):
                 continue
@@ -420,15 +439,16 @@ def compute_labels(
             net_bps[i] = net
             label_end_times[i] = datetime.fromtimestamp(int(close_times[i + h]) / 1000.0, tz=timezone.utc).isoformat()
             if label_config.label_mode == "three_class":
-                if net > thr_bps:
+                if g > gross_band_bps:
                     lbl = "UP"
-                elif net < -thr_bps:
+                elif g < -gross_band_bps:
                     lbl = "DOWN"
                 else:
                     lbl = "NEUTRAL"
                 labels[i] = lbl
                 label_ids[i] = float(THREE_CLASS_LABEL_TO_ID[lbl])
             else:
+                # Binary mode: 1 (UP) iff net forward return strictly beats neutral_threshold_bps, else 0 (NOT_UP).
                 lbl = "UP" if net > thr_bps else "NOT_UP"
                 labels[i] = lbl
                 label_ids[i] = float(BINARY_LABEL_TO_ID[lbl])

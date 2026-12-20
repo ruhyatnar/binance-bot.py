@@ -68,6 +68,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
 
     df, report = _load_dataset(args.dataset, args.report)
     model_names = [m.strip() for m in args.models.split(",") if m.strip()]
+    class_weight = None if args.class_weight == "none" else args.class_weight
     eval_res = train_and_evaluate(
         df,
         report,
@@ -79,6 +80,8 @@ def _cmd_train(args: argparse.Namespace) -> int:
         min_prob_margin=args.min_prob_margin,
         seed=args.seed,
         calibrate=not bool(args.no_calibrate),
+        class_weight=class_weight,
+        prior_trials=args.prior_trials,
     )
     saved = save_model_artifact(
         eval_res,
@@ -91,7 +94,9 @@ def _cmd_train(args: argparse.Namespace) -> int:
             {
                 "selected_model": eval_res["selected_model"],
                 "selected_status": eval_res["selected_status"],
+                "prior_trials": eval_res["prior_trials"],
                 "num_trials": eval_res["num_trials"],
+                "class_weight": eval_res["class_weight"],
                 "model_dir": saved["model_dir"],
                 "artifact_sha256": saved["artifact_sha256"],
                 "candidates": {
@@ -167,6 +172,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--min-prob-margin", type=float, default=0.10)
     p_train.add_argument("--seed", type=int, default=42)
     p_train.add_argument("--no-calibrate", action="store_true")
+    p_train.add_argument("--class-weight", choices=("none", "balanced"), default="none")
+    p_train.add_argument("--prior-trials", type=int, default=0)
     p_train.set_defaults(handler=_cmd_train)
 
     p_eval = sub.add_parser("evaluate", help="Evaluate a saved checksum-verified artifact on a dataset.")

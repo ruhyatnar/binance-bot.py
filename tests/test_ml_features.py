@@ -173,6 +173,76 @@ def test_labels_exact_math_binary_and_gap_invalidation():
     assert lbl_g.loc[3, "label"] == "UP"
 
 
+@pytest.mark.parametrize(
+    "gross_bps,expected_three_class,expected_id,expected_binary",
+    [
+        (0.0, "NEUTRAL", 1, "NOT_UP"),
+        (5.0, "NEUTRAL", 1, "NOT_UP"),
+        (-35.0, "NEUTRAL", 1, "NOT_UP"),
+        (-50.0, "NEUTRAL", 1, "NOT_UP"),
+        (50.0, "NEUTRAL", 1, "NOT_UP"),
+        (-55.0, "DOWN", 0, "NOT_UP"),
+        (55.0, "UP", 2, "UP"),
+    ],
+)
+def test_three_class_label_symmetry_around_zero_gross_return(
+    gross_bps: float,
+    expected_three_class: str,
+    expected_id: int,
+    expected_binary: str,
+):
+    # horizon=1, cost_bps=30, thr_bps=20 -> symmetric three_class band is [-50, +50] bps gross
+    p0 = 100.0
+    p1 = p0 * (1.0 + gross_bps / 10_000.0)
+    df = pd.DataFrame(
+        [
+            {
+                "open_time": BASE_OT,
+                "close_time": BASE_OT + IV_MS - 1,
+                "open": p0,
+                "high": max(p0, p1),
+                "low": min(p0, p1),
+                "close": p0,
+                "volume": 10.0,
+            },
+            {
+                "open_time": BASE_OT + IV_MS,
+                "close_time": BASE_OT + 2 * IV_MS - 1,
+                "open": p1,
+                "high": max(p0, p1),
+                "low": min(p0, p1),
+                "close": p1,
+                "volume": 10.0,
+            },
+        ]
+    )
+    cfg3 = LabelConfig(
+        horizon_bars=1,
+        fee_bps_per_side=10.0,
+        slippage_bps_per_side=5.0,
+        neutral_threshold_bps=20.0,
+        label_mode="three_class",
+    )
+    lbl3, gap_cnt = compute_labels(df, cfg3, interval_ms=IV_MS)
+    assert gap_cnt == 0
+    assert lbl3.loc[0, "gross_forward_return_bps"] == pytest.approx(gross_bps, abs=1e-9)
+    assert lbl3.loc[0, "net_forward_return_bps"] == pytest.approx(gross_bps - 30.0, abs=1e-9)
+    assert lbl3.loc[0, "label"] == expected_three_class
+    assert lbl3.loc[0, "label_id"] == expected_id
+
+    cfg_bin = LabelConfig(
+        horizon_bars=1,
+        fee_bps_per_side=10.0,
+        slippage_bps_per_side=5.0,
+        neutral_threshold_bps=20.0,
+        label_mode="binary",
+    )
+    lbl_b, _ = compute_labels(df, cfg_bin, interval_ms=IV_MS)
+    assert lbl_b.loc[0, "net_forward_return_bps"] == pytest.approx(gross_bps - 30.0, abs=1e-9)
+    assert lbl_b.loc[0, "label"] == expected_binary
+    assert lbl_b.loc[0, "label_id"] == (1 if expected_binary == "UP" else 0)
+
+
 def test_flat_zero_volume_candles_and_invalid_inputs():
     rows = [
         {

@@ -30,6 +30,19 @@ from strategy.validation import (
 
 MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 SUPPORTED_MODELS = ("logreg", "hist_gb", "lightgbm")
+VALID_CLASS_WEIGHTS = (None, "balanced")
+
+
+def _normalize_class_weight(class_weight: str | None) -> str | None:
+    if class_weight is None:
+        return None
+    if isinstance(class_weight, str):
+        norm = class_weight.strip().lower()
+        if norm == "none":
+            return None
+        if norm == "balanced":
+            return "balanced"
+    raise ValueError(f"Unsupported class_weight {class_weight!r}; expected None or 'balanced'")
 
 
 def _require_train_libs() -> dict[str, Any]:
@@ -259,12 +272,19 @@ def make_purged_temporal_split(
     )
 
 
-def build_estimator(model_name: str, *, seed: int = 42, params: Mapping[str, Any] | None = None) -> tuple[Any, dict[str, Any]]:
-    """Construct a reproducible baseline or LightGBM classifier."""
+def build_estimator(
+    model_name: str,
+    *,
+    seed: int = 42,
+    class_weight: str | None = None,
+    params: Mapping[str, Any] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Construct a reproducible baseline or LightGBM classifier with consistent class weighting."""
     libs = _require_train_libs()
+    cw = _normalize_class_weight(class_weight)
     overrides = dict(params or {})
     if model_name == "logreg":
-        eff = {"C": 1.0, "max_iter": 1000, "class_weight": "balanced", "random_state": seed, **overrides}
+        eff = {"C": 1.0, "max_iter": 1000, "class_weight": cw, "random_state": seed, **overrides}
         est = libs["Pipeline"](
             [
                 ("scaler", libs["StandardScaler"]()),
@@ -278,6 +298,7 @@ def build_estimator(model_name: str, *, seed: int = 42, params: Mapping[str, Any
             "learning_rate": 0.05,
             "max_iter": 200,
             "min_samples_leaf": 20,
+            "class_weight": cw,
             "random_state": seed,
             **overrides,
         }
@@ -294,6 +315,7 @@ def build_estimator(model_name: str, *, seed: int = 42, params: Mapping[str, Any
             "min_child_samples": 20,
             "subsample": 0.8,
             "colsample_bytree": 0.8,
+            "class_weight": cw,
             "n_jobs": 1,
             "random_state": seed,
             "verbosity": -1,
@@ -314,12 +336,13 @@ def _fit_with_chronological_calibration(
     seed: int,
     calibrate: bool,
     n_classes: int,
+    class_weight: str | None = None,
     params: Mapping[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any], bool, str | None]:
     libs = _require_train_libs()
     np = libs["np"]
 
-    base_est, eff_params = build_estimator(model_name, seed=seed, params=params)
+    base_est, eff_params = build_estimator(model_name, seed=seed, class_weight=class_weight, params=params)
     if not calibrate:
         base_est.fit(X_train, y_train)
         return base_est, eff_params, False, "disabled"
@@ -470,7 +493,7 @@ def _summarize_trades(trade_returns_bps: Sequence[float], *, initial_capital: fl
     }
 
 
-def simulate_strategy_returns(
+def _simulate_trade_records(
     df: Any,
     proba: Any,
     *,
@@ -478,10 +501,11 @@ def simulate_strategy_returns(
     min_prob_up: float = 0.60,
     min_prob_margin: float = 0.10,
     extra_cost_bps: float = 0.0,
-    initial_capital: float = 100.0,
-) -> dict[str, Any]:
-    """Simulate non-overlapping Spot long-only candidate trades per symbol (net of costs)."""
+) -> list[tuple[int, float]]:
+    """Return ``[(entry_row_pos, ret_bps), ...]`` for non-overlapping Spot long-only trades."""
     np, _ = require_ml_libs()
+    if len(df) == 0:
+        return []
     p = np.asarray(proba, dtype=np.float64)
     if label_mode == "three_class":
         p_up = p[:, THREE_CLASS_LABEL_TO_ID["UP"]]
@@ -497,8 +521,9 @@ def simulate_strategy_returns(
     end_ms = _label_end_ms_series(df, np)
 
     last_exit_by_sym: dict[str, int] = {}
-    taken_bps: list[float] = []
-    for i in order:
+    records: list[tuple[int, float]] = []
+    for idx in order:
+        i = int(idx)
         if not (p_up[i] >= min_prob_up and (p_up[i] - p_down[i]) >= min_prob_margin):
             continue
         sym = str(symbols[i])
@@ -507,10 +532,31 @@ def simulate_strategy_returns(
         ret_bps = float(net_bps[i]) - float(extra_cost_bps)
         if not math.isfinite(ret_bps):
             continue
-        taken_bps.append(ret_bps)
+        records.append((i, ret_bps))
         last_exit_by_sym[sym] = int(end_ms[i])
+    return records
 
-    return _summarize_trades(taken_bps, initial_capital=initial_capital)
+
+def simulate_strategy_returns(
+    df: Any,
+    proba: Any,
+    *,
+    label_mode: str,
+    min_prob_up: float = 0.60,
+    min_prob_margin: float = 0.10,
+    extra_cost_bps: float = 0.0,
+    initial_capital: float = 100.0,
+) -> dict[str, Any]:
+    """Simulate non-overlapping Spot long-only candidate trades per symbol (net of costs)."""
+    records = _simulate_trade_records(
+        df,
+        proba,
+        label_mode=label_mode,
+        min_prob_up=min_prob_up,
+        min_prob_margin=min_prob_margin,
+        extra_cost_bps=extra_cost_bps,
+    )
+    return _summarize_trades([ret_bps for _, ret_bps in records], initial_capital=initial_capital)
 
 
 def simulate_buy_and_hold_benchmark(
@@ -519,26 +565,154 @@ def simulate_buy_and_hold_benchmark(
     extra_cost_bps: float = 0.0,
     initial_capital: float = 100.0,
 ) -> dict[str, Any]:
-    """Non-overlapping long-every-H-bars benchmark net of costs per symbol."""
-    np, _ = require_ml_libs()
-    order = np.argsort(df["open_time"].to_numpy(dtype=np.int64), kind="mergesort")
-    symbols = df["symbol"].to_numpy()
-    open_times = df["open_time"].to_numpy(dtype=np.int64)
-    net_bps = df["net_forward_return_bps"].to_numpy(dtype=np.float64)
-    end_ms = _label_end_ms_series(df, np)
+    """Single entry-to-exit equal-weight Spot Buy-and-Hold benchmark deducting round-trip cost once per symbol."""
+    np, pd = require_ml_libs()
+    empty_result: dict[str, Any] = {
+        "total_trades": 0,
+        "win_rate": 0.0,
+        "net_pnl": 0.0,
+        "portfolio_return_pct": 0.0,
+        "mean_return_bps": 0.0,
+        "profit_factor": 0.0,
+        "max_drawdown_pct": 0.0,
+        "per_symbol": {},
+    }
+    if df is None or len(df) == 0 or "symbol" not in df.columns:
+        return empty_result
 
-    last_exit_by_sym: dict[str, int] = {}
-    taken_bps: list[float] = []
-    for i in order:
-        sym = str(symbols[i])
-        if open_times[i] < last_exit_by_sym.get(sym, -1):
+    sort_cols = [c for c in ("open_time", "close_time") if c in df.columns]
+    ts_col = "close_time" if "close_time" in df.columns else ("open_time" if "open_time" in df.columns else None)
+
+    sym_series_list: list[tuple[str, Any, Any, float]] = []
+    for sym in sorted(set(str(s) for s in df["symbol"])):
+        sub = df.loc[df["symbol"].astype(str) == sym]
+        if sort_cols:
+            sub = sub.sort_values(sort_cols, kind="mergesort")
+        if ts_col is not None:
+            raw_ts = sub[ts_col].to_numpy(dtype=np.int64)
+            dedup_mask = ~pd.Series(raw_ts).duplicated(keep="last").to_numpy()
+            sub = sub.loc[dedup_mask]
+            raw_ts = raw_ts[dedup_mask]
+        else:
+            raw_ts = np.arange(len(sub), dtype=np.int64)
+
+        if "close" in sub.columns:
+            raw_closes = sub["close"].to_numpy(dtype=np.float64)
+            valid = np.isfinite(raw_closes) & (raw_closes > 0.0)
+            closes = raw_closes[valid]
+            ts = raw_ts[valid]
+        elif "ret_1" in sub.columns:
+            raw_ret = sub["ret_1"].to_numpy(dtype=np.float64)
+            valid = np.isfinite(raw_ret) & ((1.0 + raw_ret) > 0.0)
+            rets = raw_ret[valid]
+            ts = raw_ts[valid]
+            if len(rets) >= 2:
+                closes = np.empty(len(rets), dtype=np.float64)
+                closes[0] = 1.0
+                closes[1:] = np.cumprod(1.0 + rets[1:])
+            else:
+                closes = np.asarray([], dtype=np.float64)
+        else:
+            closes = np.asarray([], dtype=np.float64)
+            ts = np.asarray([], dtype=np.int64)
+
+        if len(closes) < 2:
             continue
-        ret_bps = float(net_bps[i]) - float(extra_cost_bps)
-        if not math.isfinite(ret_bps):
-            continue
-        taken_bps.append(ret_bps)
-        last_exit_by_sym[sym] = int(end_ms[i])
-    return _summarize_trades(taken_bps, initial_capital=initial_capital)
+
+        sym_cost_bps = 30.0
+        if "round_trip_cost_bps" in sub.columns:
+            rc = sub["round_trip_cost_bps"].to_numpy(dtype=np.float64)
+            finite_rc = rc[np.isfinite(rc)]
+            if len(finite_rc) > 0:
+                sym_cost_bps = float(finite_rc[0])
+        eff_cost_bps = sym_cost_bps + float(extra_cost_bps)
+        sym_series_list.append((sym, ts, closes, eff_cost_bps))
+
+    k = len(sym_series_list)
+    if k == 0:
+        return empty_result
+
+    cap = float(initial_capital)
+    alloc = cap / k
+    all_ts = np.unique(np.concatenate([ts for _, ts, _, _ in sym_series_list]))
+    ew_equity = np.zeros(len(all_ts), dtype=np.float64)
+
+    per_symbol: dict[str, dict[str, Any]] = {}
+    net_bps_list: list[float] = []
+    sym_pnls: list[float] = []
+
+    for sym, ts, closes, eff_cost_bps in sym_series_list:
+        first_close = float(closes[0])
+        last_close = float(closes[-1])
+        gross_bps = ((last_close - first_close) / first_close) * 10_000.0
+        net_bps = gross_bps - eff_cost_bps
+        cost_frac = eff_cost_bps / 10_000.0
+        sym_pnl = alloc * (net_bps / 10_000.0)
+
+        # Per-symbol mark-to-market equity drawdown (entry half-cost at bar 0, exit half-cost at last bar)
+        sym_eq = alloc * (closes / first_close - 0.5 * cost_frac)
+        sym_eq[-1] = alloc * (last_close / first_close - cost_frac)
+        sym_full_eq = np.concatenate([np.asarray([alloc], dtype=np.float64), sym_eq])
+        sym_peaks = np.maximum.accumulate(sym_full_eq)
+        sym_valid_peaks = sym_peaks > 0.0
+        sym_dds = np.zeros_like(sym_full_eq)
+        sym_dds[sym_valid_peaks] = (sym_peaks[sym_valid_peaks] - sym_full_eq[sym_valid_peaks]) / sym_peaks[sym_valid_peaks] * 100.0
+        sym_max_dd = float(np.max(sym_dds)) if len(sym_dds) > 0 else 0.0
+
+        # Align leg onto portfolio timestamp grid
+        pos = np.searchsorted(ts, all_ts, side="right") - 1
+        leg_eq = np.full(len(all_ts), alloc, dtype=np.float64)
+        in_pos = (pos >= 0) & (all_ts < ts[-1])
+        if np.any(in_pos):
+            leg_eq[in_pos] = alloc * (closes[pos[in_pos]] / first_close - 0.5 * cost_frac)
+        exited = all_ts >= ts[-1]
+        if np.any(exited):
+            leg_eq[exited] = alloc * (last_close / first_close - cost_frac)
+        ew_equity += leg_eq
+
+        net_bps_list.append(net_bps)
+        sym_pnls.append(sym_pnl)
+        per_symbol[sym] = {
+            "bars": int(len(closes)),
+            "first_close": round(first_close, 8),
+            "last_close": round(last_close, 8),
+            "round_trip_cost_bps": round(eff_cost_bps, 4),
+            "gross_return_bps": round(gross_bps, 4),
+            "net_return_bps": round(net_bps, 4),
+            "allocated_capital": round(alloc, 4),
+            "net_pnl": round(sym_pnl, 4),
+            "max_drawdown_pct": round(sym_max_dd, 4),
+        }
+
+    full_eq = np.concatenate([np.asarray([cap], dtype=np.float64), ew_equity])
+    peaks = np.maximum.accumulate(full_eq)
+    valid_peaks = peaks > 0.0
+    dds = np.zeros_like(full_eq)
+    dds[valid_peaks] = (peaks[valid_peaks] - full_eq[valid_peaks]) / peaks[valid_peaks] * 100.0
+    max_dd = float(np.max(dds)) if len(dds) > 0 else 0.0
+
+    wins = [p for p in sym_pnls if p > 0.0]
+    losses = [abs(p) for p in sym_pnls if p < 0.0]
+    pf: float | None
+    if losses:
+        pf = round(sum(wins) / sum(losses), 4)
+    elif wins:
+        pf = None
+    else:
+        pf = 0.0
+
+    net_pnl = sum(sym_pnls)
+    mean_return_bps = sum(net_bps_list) / k
+    return {
+        "total_trades": k,
+        "win_rate": round(len(wins) / k, 4),
+        "net_pnl": round(net_pnl, 4),
+        "portfolio_return_pct": round((net_pnl / cap) * 100.0, 4) if cap > 0.0 else 0.0,
+        "mean_return_bps": round(mean_return_bps, 4),
+        "profit_factor": pf,
+        "max_drawdown_pct": round(max_dd, 4),
+        "per_symbol": per_symbol,
+    }
 
 
 def _breakdown_by_column(
@@ -549,19 +723,33 @@ def _breakdown_by_column(
     label_mode: str,
     min_prob_up: float,
     min_prob_margin: float,
+    extra_cost_bps: float = 0.0,
+    initial_capital: float = 100.0,
 ) -> dict[str, dict[str, Any]]:
     if col not in df.columns:
         return {}
+    col_vals = [str(v) for v in df[col]]
+    row_counts: dict[str, int] = {}
+    for v in col_vals:
+        row_counts[v] = row_counts.get(v, 0) + 1
+
+    records = _simulate_trade_records(
+        df,
+        proba,
+        label_mode=label_mode,
+        min_prob_up=min_prob_up,
+        min_prob_margin=min_prob_margin,
+        extra_cost_bps=extra_cost_bps,
+    )
+    trades_by_key: dict[str, list[float]] = {k: [] for k in row_counts}
+    for entry_pos, ret_bps in records:
+        trades_by_key[col_vals[entry_pos]].append(ret_bps)
+
     out: dict[str, dict[str, Any]] = {}
-    for key in sorted(set(str(v) for v in df[col])):
-        mask = df[col].astype(str) == key
-        sub = df.loc[mask].reset_index(drop=True)
-        sub_p = proba[mask.to_numpy()]
-        sim = simulate_strategy_returns(
-            sub, sub_p, label_mode=label_mode, min_prob_up=min_prob_up, min_prob_margin=min_prob_margin
-        )
+    for key in sorted(row_counts):
+        sim = _summarize_trades(trades_by_key[key], initial_capital=initial_capital)
         out[key] = {
-            "rows": len(sub),
+            "rows": row_counts[key],
             "total_trades": sim["total_trades"],
             "win_rate": sim["win_rate"],
             "net_pnl": sim["net_pnl"],
@@ -614,6 +802,8 @@ def _evaluate_model_candidate(
     min_prob_margin: float,
     num_trials: int,
     baseline_val_net_pnl: float | None,
+    baseline_holdout_net_pnl: float | None = None,
+    class_weight: str | None = None,
     model_params: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     libs = _require_train_libs()
@@ -629,8 +819,6 @@ def _evaluate_model_candidate(
     fold_reports: list[dict[str, Any]] = []
     val_parts: list[Any] = []
     val_probas: list[Any] = []
-    all_val_returns: list[float] = []
-    all_val_pnls: list[float] = []
 
     for f in split.folds:
         est, eff_params, calibrated, cal_reason = _fit_with_chronological_calibration(
@@ -643,6 +831,7 @@ def _evaluate_model_candidate(
             seed=seed + f.fold,
             calibrate=calibrate,
             n_classes=n_classes,
+            class_weight=class_weight,
             params=model_params,
         )
         proba = _predict_aligned_proba(est, X_all[f.val_idx], n_classes=n_classes, np=np)
@@ -653,8 +842,6 @@ def _evaluate_model_candidate(
         )
         val_parts.append(val_df)
         val_probas.append(proba)
-        all_val_returns.extend(sim["trade_returns"])
-        all_val_pnls.extend(sim["trade_pnls"])
         fold_reports.append(
             {
                 "fold": f.fold,
@@ -677,9 +864,15 @@ def _evaluate_model_candidate(
         stitched_val_proba,
         label_mode=label_mode,
     )
-    stitched_sim = _summarize_trades([r * 10_000.0 for r in all_val_returns])
-    dsr = deflated_sharpe_ratio(all_val_returns, num_trials=num_trials)
-    mc = monte_carlo_bootstrap(all_val_pnls, initial_capital=100.0, seed=seed)
+    stitched_sim = simulate_strategy_returns(
+        stitched_val_df,
+        stitched_val_proba,
+        label_mode=label_mode,
+        min_prob_up=min_prob_up,
+        min_prob_margin=min_prob_margin,
+    )
+    dsr = deflated_sharpe_ratio(stitched_sim["trade_returns"], num_trials=num_trials)
+    mc = monte_carlo_bootstrap(stitched_sim["trade_pnls"], initial_capital=100.0, seed=seed)
     wfo_payload = {
         "status": "ok",
         "windows": fold_reports,
@@ -706,6 +899,7 @@ def _evaluate_model_candidate(
         seed=seed,
         calibrate=calibrate,
         n_classes=n_classes,
+        class_weight=class_weight,
         params=model_params,
     )
     holdout_df = df.iloc[split.holdout_idx].reset_index(drop=True)
@@ -725,9 +919,20 @@ def _evaluate_model_candidate(
         stitched_sim["net_pnl"] > bh_val["net_pnl"]
         and holdout_sim["net_pnl"] > bh_holdout["net_pnl"]
     )
-    beats_baseline = True if baseline_val_net_pnl is None else (stitched_sim["net_pnl"] > baseline_val_net_pnl)
+    beats_baseline: bool | None = (
+        None if baseline_val_net_pnl is None else (stitched_sim["net_pnl"] > baseline_val_net_pnl)
+    )
+    beats_baseline_holdout: bool | None = (
+        None if baseline_holdout_net_pnl is None else (holdout_sim["net_pnl"] > baseline_holdout_net_pnl)
+    )
 
-    if val_gate["passed"] and beats_no_trade and beats_bh and beats_baseline:
+    if (
+        val_gate["passed"]
+        and beats_no_trade
+        and beats_bh
+        and (beats_baseline is True)
+        and (beats_baseline_holdout is True)
+    ):
         status = "APPROVED_FOR_SHADOW"
     elif stitched_sim["net_pnl"] > 0.0 or val_gate["checks"]["profit_factor"]:
         status = "RESEARCH_ONLY"
@@ -758,6 +963,7 @@ def _evaluate_model_candidate(
             "no_trade": beats_no_trade,
             "buy_and_hold": beats_bh,
             "baseline_logreg": beats_baseline,
+            "baseline_logreg_holdout": beats_baseline_holdout,
         },
         "by_symbol_validation": _breakdown_by_column(
             stitched_val_df, stitched_val_proba, "symbol",
@@ -785,11 +991,17 @@ def train_and_evaluate(
     min_prob_margin: float = 0.10,
     seed: int = 42,
     calibrate: bool = True,
+    class_weight: str | None = None,
+    prior_trials: int = 0,
     min_train_rows: int = 40,
     min_val_rows: int = 10,
 ) -> dict[str, Any]:
     """Run purged walk-forward + frozen-holdout training and evaluation across candidates."""
     _require_train_libs()
+    if isinstance(prior_trials, bool) or not isinstance(prior_trials, int) or prior_trials < 0:
+        raise ValueError(f"prior_trials must be an integer >= 0, got {prior_trials!r}")
+    cw = _normalize_class_weight(class_weight)
+
     names = list(dict.fromkeys(m.strip() for m in model_names if m.strip()))
     if not names:
         raise ValueError("model_names must be non-empty")
@@ -816,9 +1028,11 @@ def train_and_evaluate(
         min_val_rows=min_val_rows,
     )
 
-    num_trials = len(names)
+    eff_prior_trials = int(prior_trials)
+    num_trials = eff_prior_trials + len(names)
     results: dict[str, dict[str, Any]] = {}
     baseline_val_net_pnl: float | None = None
+    baseline_holdout_net_pnl: float | None = None
     # Ensure logreg runs first when present so candidates are compared against it.
     ordered_names = (["logreg"] if "logreg" in names else []) + [m for m in names if m != "logreg"]
     for name in ordered_names:
@@ -834,9 +1048,12 @@ def train_and_evaluate(
             min_prob_margin=min_prob_margin,
             num_trials=num_trials,
             baseline_val_net_pnl=None if name == "logreg" else baseline_val_net_pnl,
+            baseline_holdout_net_pnl=None if name == "logreg" else baseline_holdout_net_pnl,
+            class_weight=cw,
         )
         if name == "logreg":
             baseline_val_net_pnl = float(res["validation_trading"]["net_pnl"])
+            baseline_holdout_net_pnl = float(res["holdout_trading"]["net_pnl"])
         results[name] = res
 
     def _rank_key(item: tuple[str, dict[str, Any]]) -> tuple[int, float]:
@@ -855,7 +1072,9 @@ def train_and_evaluate(
     return {
         "selected_model": selected_name,
         "selected_status": results[selected_name]["status"],
+        "prior_trials": eff_prior_trials,
         "num_trials": num_trials,
+        "class_weight": cw,
         "seed": seed,
         "embargo_ms": split.embargo_ms,
         "holdout_purged_rows": split.holdout_purged_rows,
@@ -927,6 +1146,7 @@ def save_model_artifact(
             "holdout_classification": cand["holdout_classification"],
             "holdout_trading": cand["holdout_trading"],
             "dsr": cand["dsr"],
+            "prior_trials": int(eval_result.get("prior_trials", 0)),
             "num_trials": eval_result["num_trials"],
             "thresholds": eval_result["thresholds"],
         },
