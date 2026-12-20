@@ -7,6 +7,7 @@ from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
+import ssl
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -82,6 +83,15 @@ def _parse_retry_after(resp_or_exc: Any) -> Optional[float]:
         return None
 
 
+_MAINNET_PUBLIC_KLINE_BASES: tuple[str, ...] = (
+    "https://api.binance.com",
+    "https://data-api.binance.vision",
+)
+_TESTNET_PUBLIC_KLINE_BASES: tuple[str, ...] = (
+    "https://testnet.binance.vision",
+)
+
+
 def _default_kline_batch_fetcher(
     symbol: str,
     interval: str,
@@ -92,51 +102,61 @@ def _default_kline_batch_fetcher(
     client: httpx.Client | None = None,
     max_retries: int = 3,
 ) -> list[Any]:
-    base = "https://testnet.binance.vision" if testnet else "https://api.binance.com"
-    url = (
-        f"{base}/api/v3/klines?symbol={symbol.upper()}"
+    bases = _TESTNET_PUBLIC_KLINE_BASES if testnet else _MAINNET_PUBLIC_KLINE_BASES
+    query = (
+        f"/api/v3/klines?symbol={symbol.upper()}"
         f"&interval={interval}&startTime={int(start_ms)}&endTime={int(end_ms)}&limit=1000"
     )
     attempts = max(1, int(max_retries))
 
     def _run_with(active_client: httpx.Client) -> list[Any]:
-        for attempt in range(attempts):
-            try:
-                resp = active_client.get(url)
-                status_code = getattr(resp, "status_code", None)
-                if isinstance(status_code, int) and (status_code == 429 or 500 <= status_code < 600):
-                    if attempt < attempts - 1:
-                        retry_after = _parse_retry_after(resp) if status_code == 429 else None
+        for base_idx, base in enumerate(bases):
+            has_fallback = base_idx < len(bases) - 1
+            url = f"{base}{query}"
+            for attempt in range(attempts):
+                try:
+                    resp = active_client.get(url)
+                    status_code = getattr(resp, "status_code", None)
+                    if isinstance(status_code, int) and (status_code == 429 or 500 <= status_code < 600):
+                        if attempt < attempts - 1:
+                            retry_after = _parse_retry_after(resp) if status_code == 429 else None
+                            delay = min(
+                                60.0,
+                                retry_after if retry_after is not None else (0.5 * (2 ** attempt)),
+                            )
+                            time.sleep(delay)
+                            continue
+                    resp.raise_for_status()
+                    payload = _json_loads(resp.content)
+                    return list(payload) if isinstance(payload, list) else []
+                except httpx.HTTPStatusError as exc:
+                    sc = getattr(exc.response, "status_code", None)
+                    if attempt < attempts - 1 and (sc == 429 or (isinstance(sc, int) and 500 <= sc < 600)):
+                        retry_after = _parse_retry_after(exc) if sc == 429 else None
                         delay = min(
                             60.0,
                             retry_after if retry_after is not None else (0.5 * (2 ** attempt)),
                         )
                         time.sleep(delay)
                         continue
-                resp.raise_for_status()
-                payload = _json_loads(resp.content)
-                return list(payload) if isinstance(payload, list) else []
-            except httpx.HTTPStatusError as exc:
-                sc = getattr(exc.response, "status_code", None)
-                if attempt < attempts - 1 and (sc == 429 or (isinstance(sc, int) and 500 <= sc < 600)):
-                    retry_after = _parse_retry_after(exc) if sc == 429 else None
-                    delay = min(
-                        60.0,
-                        retry_after if retry_after is not None else (0.5 * (2 ** attempt)),
-                    )
-                    time.sleep(delay)
-                    continue
-                raise
-            except (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError):
-                if attempt < attempts - 1:
-                    time.sleep(0.5 * (2 ** attempt))
-                    continue
-                raise
+                    raise
+                except (httpx.ConnectError, httpx.ConnectTimeout, ssl.SSLError, ConnectionError):
+                    if has_fallback:
+                        break
+                    if attempt < attempts - 1:
+                        time.sleep(0.5 * (2 ** attempt))
+                        continue
+                    raise
+                except (httpx.TimeoutException, httpx.TransportError, TimeoutError):
+                    if attempt < attempts - 1:
+                        time.sleep(0.5 * (2 ** attempt))
+                        continue
+                    raise
         return []
 
     if client is not None:
         return _run_with(client)
-    with httpx.Client(timeout=15.0) as owned_client:
+    with httpx.Client(timeout=15.0, verify=True) as owned_client:
         return _run_with(owned_client)
 
 
@@ -165,7 +185,7 @@ def fetch_public_klines(
 
     candles: list[dict[str, Any]] = []
     cur = resolved_start
-    client = httpx.Client(timeout=15.0) if fetcher is None else None
+    client = httpx.Client(timeout=15.0, verify=True) if fetcher is None else None
     try:
         fetch_fn = fetcher or (
             lambda s, iv, st, en: _default_kline_batch_fetcher(
