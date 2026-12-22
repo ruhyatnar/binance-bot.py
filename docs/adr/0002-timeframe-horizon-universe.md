@@ -1,6 +1,6 @@
 # ADR-0002: Timeframe, horizon prediksi, universe, frekuensi inferensi
 
-- Status: **PROVISIONAL — awaiting human G2 sign-off**
+- Status: **ACCEPTED (G2 sign-off, 2026-12-22)**
 - Rujukan: `docs/ML_ROADMAP.md` §16.8
 
 ## Konteks

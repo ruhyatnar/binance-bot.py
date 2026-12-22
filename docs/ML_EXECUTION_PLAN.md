@@ -1,6 +1,6 @@
 # Plan Eksekusi & Live Milestone Tracker — `binance-bot.py`
 
-> **Single Live Milestone Tracker:** Dokumen ini adalah satu-satunya pelacak status milestone aktif untuk pengembangan operasional dan ML Decision Engine ("EA") di `binance-bot.py`. Referensi arsitektur & invariants tetap di [ML_ROADMAP.md](ML_ROADMAP.md) (revisi 2026-12-20; jika ada konflik arsitektur/invariants, roadmap menang). Snapshot baseline WP0 tersimpan di [ML_IMPLEMENTATION_NOTES.md](ML_IMPLEMENTATION_NOTES.md); spesifikasi fitur/label & hasil G3-v1 tersimpan di [ML_STRATEGY.md](ML_STRATEGY.md).
+> **Single Live Milestone Tracker:** Dokumen ini adalah satu-satunya pelacak status milestone aktif untuk pengembangan operasional dan ML Decision Engine ("EA") di `binance-bot.py`. Referensi arsitektur & invariants tetap di [ML_ROADMAP.md](ML_ROADMAP.md) (revisi 2026-12-20; jika ada konflik arsitektur/invariants, roadmap menang). Snapshot baseline WP0 tersimpan di [ML_IMPLEMENTATION_NOTES.md](ML_IMPLEMENTATION_NOTES.md); spesifikasi fitur/label & hasil G3-v1/G3-v2 tersimpan di [ML_STRATEGY.md](ML_STRATEGY.md).
 
 Tracking issue: #2. Work package: #3 (WP0), #4 (WP1), #5 (WP2), #6 (WP3), #7 (WP4), #8 (WP5), #9 (WP6), #10 (WP7). WP8 bukan issue agent.
 
@@ -9,7 +9,7 @@ Tracking issue: #2. Work package: #3 (WP0), #4 (WP1), #5 (WP2), #6 (WP3), #7 (WP
 | Track | Status | Fokus & Kondisi Saat Ini |
 |---|---|---|
 | **Track A — Operational Stability** | **ACTIVE** | Menyelesaikan batch hardening G1 yang sedang berjalan (`core/rest_client.py`, `main.py`, `scripts/doctor.py`, `scripts/restore_db.py` + test) serta menutup sisa gap non-ML prioritas tinggi dari [ML_IMPLEMENTATION_NOTES.md](ML_IMPLEMENTATION_NOTES.md). |
-| **Track B — ML Research Decision Gate** | **PAUSED (`G3 STOP`)** | WP0–WP3 **DONE**. Evaluasi pasar riil **G3-v1 berakhir `STOP`** (holdout `2026-11-14T17:59:59.999Z -> 2026-12-20T14:14:59.999Z` **SPENT**, `prior_trials = 3`). WP4–WP8 **BLOCKED / DEFERRED** sampai ada hipotesis sinyal lebih kuat + fresh holdout + model lolos `APPROVED_FOR_SHADOW`. **Dilarang menghubungkan `ml/` ke runtime sebelum `APPROVED_FOR_SHADOW`.** |
+| **Track B — ML Research Decision Gate** | **PAUSED (`G3 STOP`)** | WP0–WP3 **DONE**; G2 ADR **ACCEPTED (2026-12-22)**. Evaluasi pasar riil **G3-v1 & G3-v2 berakhir `STOP`** (holdout `2026-11-14T17:59:59.999Z -> 2026-12-20T14:14:59.999Z` **SPENT**, `prior_trials = 6` kumulatif). WP4–WP8 **BLOCKED / DEFERRED** sampai ada hipotesis sinyal lebih kuat + fresh holdout + model lolos `APPROVED_FOR_SHADOW`. **Dilarang menghubungkan `ml/` ke runtime sebelum `APPROVED_FOR_SHADOW`.** |
 | **Track C — Live / Paper Readiness** | **FUTURE (BLOCKED)** | Menunggu penyelesaian Track A + strategi tervalidasi out-of-sample (strategi non-ML atau kandidat ML yang lolos G3/G4) + persetujuan eksplisit operator (G5) dan review keamanan independen (WP8). |
 
 ### Track A — Operational Stability (Active)
@@ -34,10 +34,11 @@ Tracking issue: #2. Work package: #3 (WP0), #4 (WP1), #5 (WP2), #6 (WP3), #7 (WP
 - **WP2 (`DONE`):** fitur kausal `ml/features.py`, dataset builder `ml/dataset.py`, `requirements-ml.txt`, CI job `test-ml`, dan spesifikasi [ML_STRATEGY.md](ML_STRATEGY.md) (`1b1cef1`).
 - **WP3 (`DONE`):** training walk-forward dengan purge/embargo, kalibrasi kronologis, DSR/B&H/regime evaluation, mirror Mainnet `data-api.binance.vision`, dan artefak G3-v1 (`5b71faf`, `cb45fdb`, `18e6a64`, `c1ffa85`).
 - **G3-v1 (`STOP` — holdout SPENT):** 180 hari Spot Mainnet `15m` (`BTCUSDT,SOLUSDT,XRPUSDT`, `v1_btc`, `models/spot_15m_h4_v1btc/g3-real-v1/`, SHA `5b71faf`) menghasilkan 0 kandidat `APPROVED_FOR_SHADOW` (`logreg` `RESEARCH_ONLY`, `hist_gb` & `lightgbm` `REJECTED`; 3 trial DSR terpakai). Holdout `2026-11-14T17:59:59.999Z -> 2026-12-20T14:14:59.999Z` berstatus **SPENT** untuk promosi WP4.
+- **G3-v2 (`STOP` — audit eksplorasi di holdout SPENT):** `models/spot_15m_h4_v1btc/g3-real-v2/` (SHA `5b71faf`, `class_weight=None` seragam, deadband simetris, `prior_trials=3`, `num_trials=6`) juga menghasilkan 0 kandidat `APPROVED_FOR_SHADOW` (`hist_gb` tersimpan dengan status `REJECTED`: val `1 trade`, `net_pnl=-0.2228`, `PF=0.0`, `DSR=0.0`; `lightgbm` & `logreg` `REJECTED`; seluruh kandidat `0 trades` di holdout). Total trial DSR kumulatif menjadi **`6`**.
 - **Syarat membuka kembali Track B (sebelum WP4):**
   1. Hipotesis sinyal / fitur baru yang terjustifikasi secara ekonomi (bukan sekadar tuning ulang di holdout lama).
-  2. Jendela **fresh holdout** baru di luar periode yang sudah terpakai, dengan `--prior-trials >= 3` untuk akuntansi DSR kumulatif.
-  3. Konfirmasi sign-off manusia untuk ADR G2 yang masih berstatus `PROVISIONAL`.
+  2. Jendela **fresh holdout** baru di luar periode yang sudah terpakai, dengan `--prior-trials >= 6` untuk akuntansi DSR kumulatif.
+  3. ~~Konfirmasi sign-off manusia untuk ADR G2~~ — **DONE (`ACCEPTED`, 2026-12-22)**.
   4. Kandidat model lulus seluruh gate menjadi `APPROVED_FOR_SHADOW`.
 - **WP4–WP8 (`BLOCKED / DEFERRED`):** tidak ada wiring runtime `ml/` ke `main.py`, `server/`, atau `webui/` sebelum status `APPROVED_FOR_SHADOW` tercapai.
 
@@ -46,19 +47,19 @@ Tracking issue: #2. Work package: #3 (WP0), #4 (WP1), #5 (WP2), #6 (WP3), #7 (WP
 - Terblokir sampai **Track A** selesai (termasuk fault-injection, batas eksposur agregat, dan restore drill teruji) **dan** tersedia strategi dengan alpha tervalidasi out-of-sample (catatan: strategi bawaan repo saat ini juga belum lulus gate OOS).
 - Aktivasi paper/testnet terkontrol (WP7) dan review kesiapan Mainnet (WP8) tetap memerlukan persetujuan eksplisit manusia (G4/G5) dan review keamanan independen.
 
-### Status G2 ADR (Terbuka — Belum Disetujui Manusia)
+### Status G2 ADR (`ACCEPTED` — G2 Sign-off Manusia, 2026-12-22)
 
-Seluruh 7 ADR di `docs/adr/` masih berstatus **PROVISIONAL** (belum ada sign-off manusia; jangan ubah status menjadi disetujui tanpa keputusan eksplisit manusia):
+Seluruh 7 ADR di `docs/adr/` telah memperoleh **G2 sign-off manusia pada 2026-12-22** (caveat baseline riset/shadow sebelum paper/testnet/Mainnet tetap berlaku sesuai teks masing-masing ADR):
 
 | ADR | Topik | Status Saat Ini |
 |---|---|---|
-| [ADR-0001](adr/0001-target-market.md) | Target market & instrumen (Spot long-only) | `PROVISIONAL` — baseline riset/shadow MVP (perlu konfirmasi akhir manusia sebelum paper/testnet/Mainnet) |
-| [ADR-0002](adr/0002-timeframe-horizon-universe.md) | Timeframe (`15m` riset vs `1m` placeholder), horizon `H=4`, universe | `PROVISIONAL` — awaiting human G2 sign-off |
-| [ADR-0003](adr/0003-label-and-costs.md) | Label simetris, friksi `30 bps`, `close->close` vs `open[t+1]`, `prior_trials >= 3` | `PROVISIONAL` — awaiting human G2 sign-off |
-| [ADR-0004](adr/0004-ml-vs-strategy-responsibility.md) | Pembagian tanggung jawab ML vs strategi/position manager | `PROVISIONAL` — baseline riset/shadow MVP (perlu konfirmasi akhir manusia sebelum paper/testnet/Mainnet) |
-| [ADR-0005](adr/0005-portfolio-risk-limits.md) | Batas risiko portofolio & deduplikasi konflik sinyal | `PROVISIONAL` — baseline riset/shadow MVP (perlu konfirmasi akhir manusia sebelum paper/testnet/Mainnet) |
-| [ADR-0006](adr/0006-deployment-secrets-backup.md) | Deployment, secret, backup, `requirements-ml.txt`, mirror `data-api.binance.vision` | `PROVISIONAL` — awaiting human G2 sign-off |
-| [ADR-0007](adr/0007-promotion-rollback.md) | Kriteria promosi (`APPROVED_FOR_SHADOW`), True Spot B&H, `beats_baseline`, rollback | `PROVISIONAL` — awaiting human G2 sign-off |
+| [ADR-0001](adr/0001-target-market.md) | Target market & instrumen (Spot long-only) | `ACCEPTED (G2 sign-off, 2026-12-22)` — baseline riset/shadow MVP (perlu konfirmasi akhir manusia sebelum paper/testnet/Mainnet) |
+| [ADR-0002](adr/0002-timeframe-horizon-universe.md) | Timeframe (`15m` riset vs `1m` placeholder), horizon `H=4`, universe | `ACCEPTED (G2 sign-off, 2026-12-22)` |
+| [ADR-0003](adr/0003-label-and-costs.md) | Label simetris, friksi `30 bps`, `close->close` vs `open[t+1]`, multiple-testing DSR (kumulatif `>= 6` pasca G3-v2) | `ACCEPTED (G2 sign-off, 2026-12-22)` |
+| [ADR-0004](adr/0004-ml-vs-strategy-responsibility.md) | Pembagian tanggung jawab ML vs strategi/position manager | `ACCEPTED (G2 sign-off, 2026-12-22)` — baseline riset/shadow MVP (perlu konfirmasi akhir manusia sebelum paper/testnet/Mainnet) |
+| [ADR-0005](adr/0005-portfolio-risk-limits.md) | Batas risiko portofolio & deduplikasi konflik sinyal | `ACCEPTED (G2 sign-off, 2026-12-22)` — baseline riset/shadow MVP (perlu konfirmasi akhir manusia sebelum paper/testnet/Mainnet) |
+| [ADR-0006](adr/0006-deployment-secrets-backup.md) | Deployment, secret, backup, `requirements-ml.txt`, mirror `data-api.binance.vision` | `ACCEPTED (G2 sign-off, 2026-12-22)` |
+| [ADR-0007](adr/0007-promotion-rollback.md) | Kriteria promosi (`APPROVED_FOR_SHADOW`), True Spot B&H, `beats_baseline`, rollback | `ACCEPTED (G2 sign-off, 2026-12-22)` |
 
 ---
 
@@ -87,9 +88,9 @@ Perintah test & verifikasi sesuai [.github/workflows/ci.yml](../.github/workflow
 
 ```
 WP0 Verifikasi baseline          [DONE] ──► [G1 review gap matrix → Track A ACTIVE]
-WP1 ADR + kontrak + flag         [DONE] ──► [G2 sign-off 7 ADR: PROVISIONAL / OPEN]
+WP1 ADR + kontrak + flag         [DONE] ──► [G2 sign-off 7 ADR: ACCEPTED 2026-12-22]
 WP2 Dataset + fitur + label      [DONE]
-WP3 Training + evaluasi temporal [DONE] ──► [G3-v1 STOP — holdout SPENT; 0 kandidat lulus]
+WP3 Training + evaluasi temporal [DONE] ──► [G3-v1/v2 STOP — holdout SPENT; 0 kandidat lulus]
 ─────────────────────────────────────────── GATE BARRIER (no runtime ml/ wiring) ───────────
 WP4 Registry + predictor + decision (shadow) [BLOCKED / DEFERRED]
 WP5 API + WebUI read-only                    [BLOCKED / DEFERRED]
@@ -114,7 +115,7 @@ Ukuran: S (kecil), M, L. Paralel (maks 2 agent): hanya berlaku kembali setelah G
 
 **G1 (manusia):** review notes; tentukan gap non-ML mana yang dijadikan PR terpisah (mis. jitter backoff, kill switch entry-only).
 
-## WP1 — ADR, kontrak, feature flag (M) `[DONE — G2 ADR PROVISIONAL]`
+## WP1 — ADR, kontrak, feature flag (M) `[DONE — G2 ADR ACCEPTED 2026-12-22]`
 
 **Tujuan:** keputusan tertulis + kerangka tipe + config off-by-default.
 **Tugas:**
@@ -140,7 +141,7 @@ Ukuran: S (kecil), M, L. Paralel (maks 2 agent): hanya berlaku kembali setelah G
 **Prompt agent:**
 > Kerjakan WP2 saja. Tambah `requirements-ml.txt` dengan pin eksak (jalankan pip-audit, laporkan hasilnya), implementasi fitur/label/dataset sesuai roadmap §4–§5 dan ADR yang disetujui. Reuse `strategy/indicators.py` dan `core/history_store.py`; buat parity test jika memakai NumPy/pandas. Aplikasi harus tetap start tanpa paket ML. Jangan ubah runtime trading.
 
-## WP3 — Training dan evaluasi temporal (L) `[DONE — G3-v1 STOP]`
+## WP3 — Training dan evaluasi temporal (L) `[DONE — G3-v1/v2 STOP]`
 
 **Tugas:** baseline (Logistic Regression atau `HistGradientBoostingClassifier`) dan kandidat LightGBM; split kronologis + walk-forward dengan purge/embargo; preprocessing dan kalibrasi hanya di training fold; metrik klasifikasi + simulasi trading net-of-cost per fold; sensitivitas fee/slippage/threshold; hubungkan ke `strategy/validation.py` (WFO, DSR, MC, `evaluate_validation_gate`); catat jumlah eksperimen (multiple testing); artifact + metadata + checksum; status `REJECTED | RESEARCH_ONLY | APPROVED_FOR_SHADOW`.
 **Acceptance:** tanpa random split; laporan per fold/symbol/regime; holdout final tidak dipakai tuning; model tidak otomatis aktif.
@@ -148,11 +149,11 @@ Ukuran: S (kecil), M, L. Paralel (maks 2 agent): hanya berlaku kembali setelah G
 **Prompt agent:**
 > Kerjakan WP3 saja sesuai roadmap §5–§6 dan §16.4. Bekukan kriteria penerimaan sebelum menyentuh holdout, tulis ke `docs/ML_STRATEGY.md`. Jalankan training pada data cache lokal, simpan laporan reproducible. Laporkan hasil apa adanya, termasuk jika model tidak mengalahkan baseline atau no-trade. Jangan menyetel threshold berdasarkan holdout.
 
-**G3 (manusia) — STATUS: `STOP` (G3-v1, SHA `5b71faf` / `c1ffa85`):** Tidak ada kandidat yang lolos `APPROVED_FOR_SHADOW` pada 180 hari Spot Mainnet `15m` (`BTCUSDT,SOLUSDT,XRPUSDT`); holdout `2026-11-14T17:59:59.999Z -> 2026-12-20T14:14:59.999Z` berstatus **SPENT** dan `3` trial DSR sudah terpakai (rincian di [ML_STRATEGY.md](ML_STRATEGY.md)). Hasil negatif adalah hasil sah — pengembangan ML berhenti di sini sampai ada hipotesis sinyal baru + fresh holdout + sign-off ADR G2.
+**G3 (manusia) — STATUS: `STOP` (G3-v1 & G3-v2, SHA `5b71faf` / `c1ffa85`):** Tidak ada kandidat yang lolos `APPROVED_FOR_SHADOW` pada 180 hari Spot Mainnet `15m` (`BTCUSDT,SOLUSDT,XRPUSDT`); holdout `2026-11-14T17:59:59.999Z -> 2026-12-20T14:14:59.999Z` berstatus **SPENT** dan `6` trial DSR kumulatif sudah terpakai (`3` di G3-v1 + `3` di G3-v2; rincian di [ML_STRATEGY.md](ML_STRATEGY.md)). Hasil negatif adalah hasil sah — pengembangan ML berhenti di sini sampai ada hipotesis sinyal baru + fresh holdout (`--prior-trials >= 6`).
 
 ## WP4 — Registry, predictor, decision engine (shadow) (L) `[BLOCKED / DEFERRED]`
 
-**Status blocker:** Ditunda karena G3-v1 `STOP`. Dilarang menambahkan wiring `ml/` ke `main.py` sebelum ada kandidat `APPROVED_FOR_SHADOW` pada fresh holdout dan G2 ADR disetujui manusia.
+**Status blocker:** Ditunda karena G3-v1 & G3-v2 `STOP`. Dilarang menambahkan wiring `ml/` ke `main.py` sebelum ada kandidat `APPROVED_FOR_SHADOW` pada fresh holdout (G2 ADR sudah `ACCEPTED`, 2026-12-22).
 
 **Tugas:** `ml/registry.py` (allowlist direktori, validasi metadata/schema/checksum, tolak path traversal); `ml/predictor.py` (validasi input/output, finite probabilities, timeout, fail-closed, stale check); `strategy/ai_decision.py` (HOLD default, alasan terstruktur, idempotency key `symbol/timeframe/candle_close/model_version`); tabel SQLite baru untuk prediksi/keputusan (tidak mengubah `trade_audit`/`positions`); integrasi di `trading_engine_loop` hanya untuk **mencatat**, dibungkus agar error ML tidak menghentikan loop.
 **Acceptance:** shadow tercatat; tidak ada order dari ML; model error tidak mengganggu loop; `RiskManager`/`executor` tidak berubah.

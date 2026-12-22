@@ -1,6 +1,6 @@
 # ADR-0004: Pembagian tanggung jawab ML vs strategi/position manager
 
-- Status: **PROVISIONAL — baseline riset/shadow MVP (perlu konfirmasi akhir manusia sebelum paper/testnet/Mainnet)**
+- Status: **ACCEPTED (G2 sign-off, 2026-12-22) — baseline riset/shadow MVP (perlu konfirmasi akhir manusia sebelum paper/testnet/Mainnet)**
 - Rujukan: `docs/ML_ROADMAP.md` §16.8
 
 ## Konteks

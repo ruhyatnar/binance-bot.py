@@ -1,6 +1,6 @@
 # ADR-0007: Kriteria promosi dan rollback model
 
-- Status: **PROVISIONAL — awaiting human G2 sign-off**
+- Status: **ACCEPTED (G2 sign-off, 2026-12-22)**
 - Rujukan: `docs/ML_ROADMAP.md` §16.8, §16.4, §16.5
 
 ## Konteks

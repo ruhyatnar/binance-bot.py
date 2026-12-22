@@ -1,6 +1,6 @@
 # ADR-0003: Definisi label, biaya, slippage, harga fill simulasi
 
-- Status: **PROVISIONAL — awaiting human G2 sign-off**
+- Status: **ACCEPTED (G2 sign-off, 2026-12-22)**
 - Rujukan: `docs/ML_ROADMAP.md` §16.8, §5
 
 ## Konteks
