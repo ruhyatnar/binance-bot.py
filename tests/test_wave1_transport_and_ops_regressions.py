@@ -5,12 +5,11 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-import json
 from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 from binance_common.errors import BadRequestError, RateLimitBanError
 from fastapi.testclient import TestClient
@@ -24,7 +23,6 @@ from core.config import (
     DatabaseConfig,
     ExchangeConfig,
     RiskConfig,
-    ScreenerConfig,
     ServerConfig,
     StrategyConfig,
     load_config,

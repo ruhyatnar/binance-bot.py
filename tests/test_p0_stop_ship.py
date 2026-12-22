@@ -5,7 +5,6 @@ from decimal import Decimal
 import logging
 from pathlib import Path
 import threading
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from binance_common.errors import BadRequestError, RateLimitBanError, TooManyRequestsError

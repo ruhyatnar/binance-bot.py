@@ -5,8 +5,6 @@ import time
 from types import SimpleNamespace
 from decimal import Decimal
 
-import pytest
-
 from core.config import RiskConfig
 from core.database import DatabaseManager
 from core.risk_manager import RiskManager

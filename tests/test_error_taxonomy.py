@@ -5,8 +5,6 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import pytest
-
 from core.error_taxonomy import classify_binance_error
 from core.executor import OrderLifecycleManager
 from core.ws_client import SpeedExecutionEngine

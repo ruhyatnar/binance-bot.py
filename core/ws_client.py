@@ -455,36 +455,6 @@ class SpeedExecutionEngine:
             ),
         )
 
-    def limit_sell(
-        self,
-        symbol: str,
-        quantity: str,
-        price: str,
-        time_in_force: str = "GTC",
-        post_only: bool = False,
-        new_client_order_id: Optional[str] = None,
-    ) -> dict[str, Any]:
-        sym = symbol.upper()
-        cid = new_client_order_id or _generate_client_order_id("ls")
-        order_type = "LIMIT_MAKER" if post_only else "LIMIT"
-        place_kw: dict[str, Any] = {"quantity": quantity, "price": price}
-        if not post_only:
-            place_kw["time_in_force"] = OrderPlaceTimeInForceEnum(time_in_force.upper())
-        return self._execute_with_failover(
-            f"limit_sell({sym})",
-            sym,
-            cid,
-            self._place(sym, "SELL", order_type, cid, **place_kw),
-            lambda: self.rest_client.new_limit_sell(
-                sym,
-                quantity,
-                price,
-                time_in_force=time_in_force,
-                post_only=post_only,
-                new_client_order_id=cid,
-            ),
-        )
-
     def cancel_replace_order(
         self,
         symbol: str,

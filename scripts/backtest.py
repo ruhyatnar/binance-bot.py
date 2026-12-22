@@ -26,7 +26,7 @@ from core.config import (
     StrategyConfig,
     load_config,
 )
-from core.history_store import INTERVAL_MS, HistoricalKlineStore, fetch_public_klines, interval_to_ms
+from core.history_store import HistoricalKlineStore, fetch_public_klines, interval_to_ms
 from core.json_fast import loads as _json_loads
 from strategy.filters import (
     check_anti_chase_ema_atr,
@@ -592,7 +592,6 @@ def run_backtest(
         intrabar_curr_rsi = all_rsis[idx - rsi_p - 1] if idx >= rsi_p + 1 else None
         intrabar_prev_rsi = all_rsis[idx - rsi_p - 2] if idx >= rsi_p + 2 else None
         curr_rsi = all_rsis[idx - rsi_p] if idx >= rsi_p else None
-        prev_rsi = all_rsis[idx - rsi_p - 1] if idx >= rsi_p + 1 else None
 
         filled_at_close_this_bar = False
         filled_intrabar_this_bar = False

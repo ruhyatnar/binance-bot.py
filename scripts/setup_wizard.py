@@ -402,7 +402,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.install_service:
         return _install_systemd_service(Path.cwd())
 
-    token, generated = ensure_admin_token(env_path, example_path=example_path)
+    _token, generated = ensure_admin_token(env_path, example_path=example_path)
     if args.webui_only or args.non_interactive:
         ok, issues = check_env_drift(env_path, example_path)
         if not ok:

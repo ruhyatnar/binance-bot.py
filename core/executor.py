@@ -4565,7 +4565,6 @@ class OrderLifecycleManager:
             old_oid: Optional[int] = int(raw_oid) if raw_oid is not None else None
             pos_id = pos.get("id")
             qty = Decimal(str(pos["quantity"]))
-            entry = Decimal(str(pos["entry_price"]))
             fb_ref = Decimal(str(ref_price)) if (ref_price is not None and ref_price > 0) else None
             market_ref = self._get_market_ref_price(sym, pos, fallback=fb_ref)
         try:

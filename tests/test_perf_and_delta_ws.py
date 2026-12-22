@@ -5,7 +5,6 @@ from decimal import Decimal
 from pathlib import Path
 import threading
 import time
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from binance_sdk_spot.websocket_streams.models import PartialBookDepthResponse

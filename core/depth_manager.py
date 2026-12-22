@@ -546,10 +546,6 @@ class DepthCacheEngine:
             received_time_ms=received_time_ms,
         )
 
-    def has_agg_trade_subscription(self, symbol: str) -> bool:
-        with self._lock:
-            return symbol.upper() in self._agg_trade_handles
-
     def get_orderbook(
         self,
         symbol: str,

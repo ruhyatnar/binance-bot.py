@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import stat
-import time
 from decimal import Decimal
 from pathlib import Path
 

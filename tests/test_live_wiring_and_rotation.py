@@ -5,8 +5,6 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
-
 from core.depth_manager import DepthCacheEngine
 from core.state import SystemState
 from core.ws_client import SpeedExecutionEngine

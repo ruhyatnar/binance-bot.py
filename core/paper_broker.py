@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from decimal import Decimal, ROUND_DOWN
-import json
 import logging
 import threading
 import time
@@ -18,7 +17,6 @@ logger = logging.getLogger(__name__)
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
 _HUNDRED = Decimal("100")
-_TERMINAL_STATUSES = frozenset({"FILLED", "CANCELED", "REJECTED", "EXPIRED"})
 _WALLET_STATE_KEY = "paper_wallet_v1"
 _MAX_HISTORY = 500
 

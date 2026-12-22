@@ -4,7 +4,6 @@ import os
 import socket
 import stat
 import time
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import main

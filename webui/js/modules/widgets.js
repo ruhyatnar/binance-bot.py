@@ -1,4 +1,4 @@
-import { formatCompactUsd, formatNumber, formatPrice, formatSignedUsd } from "./format.js?v=13";
+import { formatNumber, formatPrice, formatSignedUsd } from "./format.js?v=13";
 import { state } from "./state.js?v=13";
 
 const SVG_NS = "http://www.w3.org/2000/svg";

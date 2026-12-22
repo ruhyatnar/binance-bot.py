@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from core.config import RiskConfig, load_config
@@ -144,7 +143,7 @@ def test_on_price_tick_pre_exit_free_balance_clamp(tmp_path):
 
 
 def test_open_position_persists_entry_fee_usdt_and_clamps_when_fills_empty(tmp_path):
-    executor, state, rest, ws, _ = _make_executor(
+    executor, _state, rest, ws, _ = _make_executor(
         tmp_path,
         {
             "sizing_mode": "fixed",
@@ -186,7 +185,7 @@ def test_open_position_persists_entry_fee_usdt_and_clamps_when_fills_empty(tmp_p
 
 def test_open_position_live_arming_and_notional_and_preflight_gates(tmp_path):
     # 1. Live trading not armed -> blocked
-    executor, _, rest, ws, _ = _make_executor(
+    executor, _, _rest, ws, _ = _make_executor(
         tmp_path,
         {"paper_trading": False, "armed_for_live_orders": False, "sizing_mode": "fixed", "order_quote_usdt": 50.0},
     )
@@ -373,7 +372,7 @@ def test_clamp_stop_limit_price_never_rounds_below_floor():
 
 
 def test_dust_exit_cancels_protective_order_first(tmp_path):
-    executor, state, rest, ws, db = _make_executor(tmp_path, {"enable_exchange_stop_loss": True})
+    executor, state, rest, _ws, db = _make_executor(tmp_path, {"enable_exchange_stop_loss": True})
     executor.filters.is_valid_order.return_value = (False, "below minNotional")
     state.set_position(
         "BTCUSDT",
@@ -397,7 +396,7 @@ def test_dust_exit_cancels_protective_order_first(tmp_path):
 
 
 def test_fixed_usdt_alias_respects_max_order_notional_and_executor_forwards_rsi_config(tmp_path):
-    executor, state, rest, ws, _ = _make_executor(
+    executor, _state, _rest, ws, _ = _make_executor(
         tmp_path,
         {
             "sizing_mode": "fixed_usdt",

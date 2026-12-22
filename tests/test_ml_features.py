@@ -13,7 +13,6 @@ pd = pytest.importorskip("pandas")
 from ml.features import (
     BTC_CONTEXT_FEATURE_NAMES,
     FEATURE_NAMES_BASE,
-    FEATURE_NAMES_WITH_BTC,
     FEATURE_SCHEMA_VERSION_BASE,
     FEATURE_SCHEMA_VERSION_BTC,
     LabelConfig,

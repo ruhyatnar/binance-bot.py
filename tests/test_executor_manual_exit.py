@@ -72,7 +72,7 @@ def test_manual_close_caps_qty_and_errors_distinct(tmp_path: Path) -> None:
 
 
 def test_manual_close_blocked_when_in_flight(tmp_path: Path) -> None:
-    db, state, rest, ws, ex, _ = _make_executor(tmp_path)
+    db, state, _rest, ws, ex, _ = _make_executor(tmp_path)
     with db:
         pid = _seed(db, state)
         ex._in_flight_symbols.add("BTCUSDT")
@@ -82,7 +82,7 @@ def test_manual_close_blocked_when_in_flight(tmp_path: Path) -> None:
 
 
 def test_update_stops_validation(tmp_path: Path) -> None:
-    db, state, rest, ws, ex, _ = _make_executor(tmp_path)
+    db, state, _rest, _ws, ex, _ = _make_executor(tmp_path)
     with db:
         pid = _seed(db, state)
         state.depth_by_symbol["BTCUSDT"] = {"mid_price": 50000.0, "bids": [], "asks": []}
@@ -95,7 +95,7 @@ def test_update_stops_validation(tmp_path: Path) -> None:
 
 
 def test_update_stops_blocked_when_in_flight(tmp_path: Path) -> None:
-    db, state, rest, ws, ex, _ = _make_executor(tmp_path)
+    db, state, rest, _ws, ex, _ = _make_executor(tmp_path)
     with db:
         pid = _seed(db, state, protective=2002)
         ex._in_flight_symbols.add("BTCUSDT")
@@ -129,7 +129,7 @@ def test_open_position_post_fill_failure_still_tracked(tmp_path: Path) -> None:
 
 
 def test_exec_report_protective_fill_closes_position(tmp_path: Path) -> None:
-    db, state, rest, ws, ex, _ = _make_executor(tmp_path)
+    db, state, _rest, _ws, ex, _ = _make_executor(tmp_path)
     with db:
         pid = _seed(db, state, protective=777)
         seen = []
@@ -143,7 +143,7 @@ def test_exec_report_protective_fill_closes_position(tmp_path: Path) -> None:
 
 
 def test_exec_report_db_error_does_not_abort_state(tmp_path: Path) -> None:
-    db, state, rest, ws, ex, _ = _make_executor(tmp_path)
+    db, _state, _rest, _ws, ex, _ = _make_executor(tmp_path)
     with db:
         def boom(**kw):
             raise RuntimeError("db")
@@ -155,7 +155,7 @@ def test_exec_report_db_error_does_not_abort_state(tmp_path: Path) -> None:
 
 
 def test_open_inflight_counts_toward_max(tmp_path: Path) -> None:
-    db, state, rest, ws, ex, _ = _make_executor(tmp_path)
+    db, _state, _rest, ws, ex, _ = _make_executor(tmp_path)
     with db:
         ex.risk_manager.config.max_open_positions = 1
         ex._in_flight_symbols.add("ETHUSDT")
@@ -188,7 +188,7 @@ def test_panic_records_trade_result(tmp_path: Path) -> None:
 
 
 def test_reconcile_stale_zero_balance_rechecked(tmp_path: Path) -> None:
-    db, state, rest, ws, ex, _ = _make_executor(tmp_path)
+    db, state, rest, _ws, ex, _ = _make_executor(tmp_path)
     with db:
         pid = _seed(db, state)
         rest.get_account.side_effect = [

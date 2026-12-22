@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from strategy.indicators import atr, ema, sma, wilder_rsi
+from strategy.indicators import atr, sma, wilder_rsi
 from strategy.filters import (
     check_anti_chase_ema_atr,
     check_atr_expansion,
@@ -190,7 +190,7 @@ def test_scanner_caches_mtf_regime_per_symbol(monkeypatch):
     assert call_count == 0  # failed gain check before MTF check
 
     # First pass through MTF check -> computes and caches
-    triggered, metrics = detector.evaluate(
+    triggered, _metrics = detector.evaluate(
         "BTCUSDT", 101.9, 102.1, 10.0, 5.0, timestamp=1001.0, completed_closes=uptrend_closes
     )
     assert triggered is True

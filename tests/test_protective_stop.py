@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from core.config import RiskConfig, load_config
+from core.config import load_config
 from core.database import DatabaseManager
 from core.executor import OrderLifecycleManager
 from core.filters import SymbolFilterCache, SymbolFilters

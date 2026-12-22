@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import stat
 import time
 from decimal import Decimal
@@ -22,7 +21,7 @@ from core.state import SystemState
 from core.telegram_rpc import TelegramRpcHandler
 from scripts.keygen import generate_ed25519_keypair
 from server.app import create_app
-from server.auth import AuthFailureLimiter, verify_token_value
+from server.auth import verify_token_value
 
 
 def test_p1_filters_percent_multiplier_down_and_quote_precision() -> None:

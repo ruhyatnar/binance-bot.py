@@ -10,7 +10,7 @@ H = {"Authorization": "Bearer test-secret-token"}
 
 @pytest.fixture
 def ctx(tmp_path):
-    app, db, cfg, ex = _make_test_app(tmp_path)
+    app, db, _cfg, ex = _make_test_app(tmp_path)
     try:
         with TestClient(app) as client:
             yield client, ex

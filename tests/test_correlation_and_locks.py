@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from decimal import Decimal
-import math
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -14,7 +13,6 @@ from core.config import (
     DatabaseConfig,
     ExchangeConfig,
     RiskConfig,
-    ScreenerConfig,
     ServerConfig,
     StrategyConfig,
 )

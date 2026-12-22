@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
 
-from core.config import AppConfig, load_config, validate_and_apply_runtime_patch
+from core.config import load_config, validate_and_apply_runtime_patch
 from core.database import DatabaseManager as Database
 from core.state import SystemState as BotState
 from server.app import create_app
