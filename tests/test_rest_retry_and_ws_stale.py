@@ -63,6 +63,32 @@ def test_call_with_backoff_detects_429_via_status_code_and_retries():
     mock_sleep.assert_called_once_with(0.1)
 
 
+def test_call_with_backoff_applies_jitter_without_retry_after():
+    client = BinanceRestClient.__new__(BinanceRestClient)
+    client.rate_limiter = MagicMock()
+    client.rate_limiter.acquire.return_value = True
+    client.order_tracker = MagicMock()
+
+    ok_resp = MagicMock()
+    ok_resp.headers = {}
+    ok_resp.data.return_value = {"ok": True}
+
+    fn = MagicMock(
+        side_effect=[
+            _ExcWithRetryAfter("too many requests", retry_after=None, status_code=429),
+            ok_resp,
+        ]
+    )
+    with patch("core.rest_client.random.uniform", return_value=1.2) as mock_rand, patch(
+        "core.rest_client.time.sleep"
+    ) as mock_sleep:
+        result = client._call_with_backoff(fn, max_retries=3)
+
+    assert result == {"ok": True}
+    mock_rand.assert_called_once_with(1.0, 1.25)
+    mock_sleep.assert_called_once_with(2.4)
+
+
 def _make_ws_engine() -> SpeedExecutionEngine:
     engine = SpeedExecutionEngine(
         api_key="k", api_secret="s", rest_client=MagicMock(), state=MagicMock(), testnet=True

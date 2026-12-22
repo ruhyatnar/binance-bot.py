@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import logging
+import random
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -25,6 +26,11 @@ from core.rate_limiter import OrderCountTracker, WeightGovernor
 
 logger = logging.getLogger(__name__)
 _TRANSIENT_BACKOFF_SECONDS = (0.3, 0.8)
+
+
+def _jitter_backoff(base_delay: float, *, max_delay: float = 60.0) -> float:
+    """Apply small upward jitter to exponential backoff to avoid synchronized retries."""
+    return min(max_delay, max(0.0, float(base_delay)) * random.uniform(1.0, 1.25))
 
 
 def _is_transient_rest_error(exc: Exception, status_code: Any) -> bool:
@@ -182,7 +188,11 @@ class BinanceRestClient:
                     raise
                 if (isinstance(exc, TooManyRequestsError) or status_code == 429) and not is_order and attempt < max_retries - 1:
                     retry_after = _extract_retry_after(exc)
-                    delay = min(retry_after if retry_after is not None else float(2 ** (attempt + 1)), 60.0)
+                    delay = (
+                        min(retry_after, 60.0)
+                        if retry_after is not None
+                        else _jitter_backoff(float(2 ** (attempt + 1)))
+                    )
                     logger.warning(
                         "Binance rate limit (429) on attempt %d/%d; backing off %.2fs: %s",
                         attempt + 1,
@@ -198,7 +208,8 @@ class BinanceRestClient:
                     and attempt < max_retries - 1
                     and _is_transient_rest_error(exc, status_code)
                 ):
-                    delay = _TRANSIENT_BACKOFF_SECONDS[min(attempt, len(_TRANSIENT_BACKOFF_SECONDS) - 1)]
+                    base_delay = _TRANSIENT_BACKOFF_SECONDS[min(attempt, len(_TRANSIENT_BACKOFF_SECONDS) - 1)]
+                    delay = _jitter_backoff(base_delay)
                     logger.warning(
                         "Transient REST read error on attempt %d/%d; retrying in %.2fs: %s",
                         attempt + 1,

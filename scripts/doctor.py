@@ -114,6 +114,25 @@ def check_port_available(host: str, port: int | None) -> tuple[bool, str]:
         sock.close()
 
 
+def check_api_key_restrictions(client: BinanceRestClient, *, is_testnet: bool) -> tuple[bool, str]:
+    """Check Mainnet API key restrictions when supported by the SDK (fail if withdrawals enabled)."""
+    if is_testnet:
+        return True, "skipped on testnet"
+    rest_api = getattr(getattr(client, "client", None), "rest_api", None)
+    fn = getattr(rest_api, "get_api_key_permission", None)
+    if not callable(fn):
+        return True, "skipped (SDK does not expose apiRestrictions)"
+    resp = fn(recv_window=client.recv_window_ms)
+    data = resp.data() if hasattr(resp, "data") and callable(resp.data) else resp
+    if hasattr(data, "to_dict") and callable(data.to_dict):
+        data = data.to_dict()
+    if not isinstance(data, dict):
+        return True, "skipped (unexpected apiRestrictions payload)"
+    if bool(data.get("enableWithdrawals") or data.get("enable_withdrawals")):
+        return False, "API key has withdrawals enabled; disable withdrawals immediately"
+    return True, "withdrawals disabled"
+
+
 def run_doctor(
     config_path: str = "config/config.yaml",
     env_path: str = ".env",
@@ -199,6 +218,12 @@ def run_doctor(
                 results.append(("rest_ping", False, f"clock offset {offset_ms}ms > {max_clock_offset_ms}ms"))
             else:
                 results.append(("rest_ping", True, f"REST OK, clock offset {offset_ms}ms"))
+            try:
+                perm_ok, perm_msg = check_api_key_restrictions(client, is_testnet=bool(cfg.exchange.testnet))
+                results.append(("api_key_restrictions", perm_ok, perm_msg))
+            except Exception as exc:
+                detail = _redact_secrets(f"{type(exc).__name__}: {exc}", api_key, api_secret, admin_token)
+                results.append(("api_key_restrictions", False, f"apiRestrictions check failed: {detail}"))
         except Exception as exc:
             detail = _redact_secrets(f"{type(exc).__name__}: {exc}", api_key, api_secret, admin_token)
             results.append(("rest_ping", False, f"REST ping failed: {detail}"))

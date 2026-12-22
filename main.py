@@ -1900,7 +1900,11 @@ async def run_bot() -> int:
                 await asyncio.to_thread(_load_initial_balances, rest_client, system_state)
                 await asyncio.to_thread(executor.reconcile_positions_with_exchange)
             except Exception as exc:
-                logger.warning("Failed to load initial account balances: %s", exc)
+                system_state.is_running = False
+                logger.error(
+                    "Startup balance sync / position reconciliation failed; entries paused (is_running=False): %s",
+                    exc,
+                )
         else:
             logger.warning(
                 "Binance API key is missing or placeholder; skipping authenticated balance sync."
