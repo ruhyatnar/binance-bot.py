@@ -2,7 +2,6 @@
   "name": "binance-bot.py",
   "version": "1.0.0",
   "description": "Bot trading kripto bare-metal berbasis Python 3.11+ untuk Binance Spot & Testnet. Dirancang dengan arsitektur asinkron (`asyncio` + `FastAPI`), eksekusi order latensi rendah, manajemen risiko berlapis, dan Control Center WebUI bawaan tanpa ketergantungan Docker atau layanan eksternal.",
-  "main": "index.js",
   "directories": {
     "doc": "docs",
     "test": "tests"
