@@ -1,5 +1,7 @@
 # Roadmap Pengembangan AI Crypto Trading — `binance-bot.py`
 
+> **Status Tracker:** Untuk status milestone aktif, gate manusia, dan prioritas kerja saat ini (**Track A** Operational Stability aktif; **Track B** ML paused di G3 `STOP` dengan WP4–WP8 dibekukan; **Track C** Live/Paper Readiness future), lihat single live milestone tracker di [ML_EXECUTION_PLAN.md](ML_EXECUTION_PLAN.md). Dokumen ini tetap menjadi referensi arsitektur, invariants, dan desain target.
+
 Dokumen eksekusi untuk Codex. Tujuan: melanjutkan repository yang sudah ada, bukan membangun ulang. Simpan sebagai `docs/ML_ROADMAP.md` (nama yang dirujuk prompt §14).
 
 - Repository: https://github.com/ruhyatnar/binance-bot.py

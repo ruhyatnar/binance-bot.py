@@ -1,5 +1,7 @@
 # ML Implementation Notes — WP0 (Verifikasi Baseline)
 
+> **Historical Snapshot (WP0 Completed):** Dokumen ini adalah arsip snapshot verifikasi baseline WP0 (di atas commit `2e775eb` / `0350b85`) dan dipertahankan di lokasi ini agar seluruh tautan dari ADR dan dokumentasi tetap valid. Untuk status milestone aktif (Track A, Track B / G3 `STOP`, Track C), lihat [ML_EXECUTION_PLAN.md](ML_EXECUTION_PLAN.md); untuk spesifikasi WP2/WP3 dan hasil G3-v1, lihat [ML_STRATEGY.md](ML_STRATEGY.md).
+
 Tidak ada perubahan kode runtime pada WP0. Dokumen ini adalah satu-satunya output WP0.
 
 ## 1. Baseline
