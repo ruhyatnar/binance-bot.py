@@ -34,7 +34,7 @@ from core.readiness import evaluate_production_readiness
 from core.rest_client import BinanceRestClient
 from core.state import SystemState
 from core.telemetry import ProcessTelemetry
-from scripts.backtest import INTERVAL_MS as _BACKTEST_INTERVAL_MS
+from core.history_store import INTERVAL_MS as _BACKTEST_INTERVAL_MS
 from scripts.keygen import generate_ed25519_keypair
 from scripts.setup_wizard import save_setup_config_atomic, validate_env_value, write_env_atomic
 from server import ai_analyst
