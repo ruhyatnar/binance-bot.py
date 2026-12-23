@@ -28,7 +28,9 @@ let renderedLogFilterKey = null;
 let posLiveNodes = [];
 let screenerTimerId = null;
 let screenerVisBound = false;
-let equityThemeBound = false;
+let liveEquityThemeUnsub = null;
+let liveEquityResizeObserver = null;
+let liveEquityResizeRaf = null;
 let liveEquityZeroLine = null;
 let lastLiveEquityVal = 0;
 let tradesMetricsReqSeq = 0;
@@ -66,6 +68,31 @@ const DIAGNOSTIC_REASON_LABELS = {
 function humanizeDiagnosticLabel(value) {
   const text = String(value || "").trim();
   return text.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function statusBadgeVariant(value) {
+  const s = String(value || "").trim().toUpperCase();
+  if (["OPEN", "FILLED", "RUNNING", "ACTIVE"].includes(s)) return "badge-running";
+  if (["NEW", "PARTIALLY_FILLED", "PENDING", "PENDING_ENTRY", "CLOSING", "EXITING"].includes(s)) {
+    return "badge-warn";
+  }
+  if (["CANCELED", "CANCELLED", "REJECTED", "EXPIRED", "FAILED", "ERROR"].includes(s)) {
+    return "badge-fail";
+  }
+  return "badge-muted";
+}
+
+function createBadgeCell(text, variant) {
+  const td = document.createElement("td");
+  if (!text || text === "--") {
+    td.textContent = "--";
+    return td;
+  }
+  const badge = document.createElement("span");
+  badge.className = "badge " + variant;
+  badge.textContent = text;
+  td.appendChild(badge);
+  return td;
 }
 
 function diagnosticFeedStatus(diagnostic) {
@@ -127,6 +154,47 @@ export function resetTableCaches() {
   syncScreenerCountdownTimer();
 }
 
+function disconnectLiveEquityResize() {
+  if (liveEquityResizeRaf !== null) {
+    if (typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(liveEquityResizeRaf);
+    }
+    liveEquityResizeRaf = null;
+  }
+  if (liveEquityResizeObserver) {
+    try {
+      liveEquityResizeObserver.disconnect();
+    } catch {
+      // ignore
+    }
+    liveEquityResizeObserver = null;
+  }
+}
+
+function cleanupLiveEquityChart() {
+  disconnectLiveEquityResize();
+  if (typeof liveEquityThemeUnsub === "function") {
+    liveEquityThemeUnsub();
+    liveEquityThemeUnsub = null;
+  }
+  if (state.liveEquityChart) {
+    try {
+      state.liveEquityChart.remove();
+    } catch {
+      // ignore
+    }
+    state.liveEquityChart = null;
+  }
+  state.liveEquitySeries = null;
+  liveEquityZeroLine = null;
+  lastLiveEquityVal = 0;
+  const eqEl = document.getElementById("live-equity-chart");
+  if (eqEl) {
+    eqEl.textContent = "";
+    eqEl.classList.add("hidden");
+  }
+}
+
 export function resetAnalyticsAndAuditViews() {
   ["an-sharpe", "an-sortino", "an-expectancy", "an-avg-win", "an-avg-loss", "an-trades-total"].forEach((id) => {
     const el = document.getElementById(id);
@@ -137,15 +205,7 @@ export function resetAnalyticsAndAuditViews() {
   });
   const breakdownEl = document.getElementById("trades-exit-breakdown");
   if (breakdownEl) breakdownEl.textContent = "";
-  const eqEl = document.getElementById("live-equity-chart");
-  if (eqEl) eqEl.classList.add("hidden");
-  if (state.liveEquitySeries) {
-    try {
-      state.liveEquitySeries.setData([]);
-    } catch {
-      // ignore
-    }
-  }
+  cleanupLiveEquityChart();
   const tcaMeta = document.getElementById("tca-sample-meta");
   if (tcaMeta) tcaMeta.textContent = "0 filled orders";
   ["tca-mean-slip", "tca-p95-slip", "tca-maker-rate", "tca-latency", "tca-fee-drag", "tca-total-fees"].forEach(
@@ -485,10 +545,12 @@ export function renderPositions(positions, onUnauthorized) {
           ? { btn: flight.drawerClose, label: "Market Close" }
           : null,
       ].filter(Boolean);
+      const symLabel = String(pos.symbol || "--").toUpperCase();
       for (const t of targets) {
         t.btn.disabled = !state.token;
         if (t.btn.textContent === "Closing...") {
           t.btn.textContent = t.label;
+          t.btn.setAttribute("aria-label", `${t.label} position #${pos.id} (${symLabel})`);
         }
       }
     }
@@ -504,6 +566,7 @@ export function renderPositions(positions, onUnauthorized) {
     const tr = document.createElement("tr");
     tr.className = "pos-row" + (isExpanded ? " is-expanded" : "");
     tr.tabIndex = 0;
+    tr.setAttribute("aria-expanded", String(isExpanded));
     const toggleExpand = () => {
       state.expandedPositionId = isExpanded ? null : posId;
       lastPositionsSig = null;
@@ -542,6 +605,7 @@ export function renderPositions(positions, onUnauthorized) {
     pnlEl.textContent = "--";
     const track = document.createElement("div");
     track.className = "pos-bracket-track";
+    track.setAttribute("aria-hidden", "true");
     const fill = document.createElement("div");
     fill.className = "pos-bracket-fill";
     track.appendChild(fill);
@@ -563,7 +627,6 @@ export function renderPositions(positions, onUnauthorized) {
       { text: formatPrice(pos.high_water_mark), num: true },
       { text: formatPrice(pos.stop_loss_price), num: true },
       { text: formatPrice(pos.take_profit_price), num: true },
-      { text: pos.status ? String(pos.status) : "--" },
     ];
     for (const c of trailCells) {
       const td = document.createElement("td");
@@ -571,12 +634,15 @@ export function renderPositions(positions, onUnauthorized) {
       td.textContent = c.text;
       tr.appendChild(td);
     }
+    const statusText = pos.status ? String(pos.status) : "--";
+    tr.appendChild(createBadgeCell(statusText, statusBadgeVariant(statusText)));
 
     const actionTd = document.createElement("td");
     const actionGroup = document.createElement("div");
     actionGroup.className = "action-group";
 
     const posKey = posId !== undefined && posId !== null ? String(posId) : "";
+    const posTargetLabel = posKey ? `position #${posKey} (${sym})` : sym;
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "btn btn-panic btn-xs";
@@ -584,6 +650,7 @@ export function renderPositions(positions, onUnauthorized) {
     if (flightEntry) {
       closeBtn.dataset.armed = "0";
       closeBtn.textContent = "Closing...";
+      closeBtn.setAttribute("aria-label", `Closing ${posTargetLabel}`);
       closeBtn.disabled = true;
       flightEntry.closeBtn = closeBtn;
     } else {
@@ -592,11 +659,13 @@ export function renderPositions(positions, onUnauthorized) {
       if (existingCloseArmed && existingCloseArmed.expiresAt > Date.now()) {
         closeBtn.dataset.armed = "1";
         closeBtn.textContent = "Confirm?";
+        closeBtn.setAttribute("aria-label", `Confirm close ${posTargetLabel}`);
         existingCloseArmed.btn = closeBtn;
       } else {
         if (posKey && existingCloseArmed) armedCloseTimers.delete(posKey);
         closeBtn.dataset.armed = "0";
         closeBtn.textContent = "Close";
+        closeBtn.setAttribute("aria-label", `Close ${posTargetLabel}`);
       }
     }
     closeBtn.addEventListener("click", (ev) => {
@@ -608,6 +677,7 @@ export function renderPositions(positions, onUnauthorized) {
         armedCloseTimers.delete(posKey);
         closeBtn.dataset.armed = "0";
         closeBtn.textContent = "Closing...";
+        closeBtn.setAttribute("aria-label", `Closing ${posTargetLabel}`);
         closeBtn.disabled = true;
         requestClosePosition(pos, closeBtn, "Close");
         return;
@@ -615,12 +685,14 @@ export function renderPositions(positions, onUnauthorized) {
       if (armed) clearTimeout(armed.timerId);
       closeBtn.dataset.armed = "1";
       closeBtn.textContent = "Confirm?";
+      closeBtn.setAttribute("aria-label", `Confirm close ${posTargetLabel}`);
       const timerId = setTimeout(() => {
         const cur = armedCloseTimers.get(posKey);
         armedCloseTimers.delete(posKey);
         if (cur && cur.btn && cur.btn.isConnected && !cur.btn.disabled) {
           cur.btn.dataset.armed = "0";
           cur.btn.textContent = "Close";
+          cur.btn.setAttribute("aria-label", `Close ${posTargetLabel}`);
         }
       }, 4000);
       armedCloseTimers.set(posKey, { expiresAt: Date.now() + 4000, timerId, btn: closeBtn });
@@ -630,6 +702,7 @@ export function renderPositions(positions, onUnauthorized) {
     editBtn.type = "button";
     editBtn.className = "btn btn-ghost btn-xs";
     editBtn.textContent = "Edit SL/TP";
+    editBtn.setAttribute("aria-label", `Edit SL/TP for ${posTargetLabel}`);
     editBtn.disabled = !state.token || posId === undefined || posId === null;
     editBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -660,6 +733,9 @@ export function renderPositions(positions, onUnauthorized) {
       const slIn = document.createElement("input");
       slIn.type = "number";
       slIn.step = "any";
+      slIn.min = "0";
+      slIn.placeholder = "Stop Loss";
+      slIn.setAttribute("aria-label", `Stop Loss price for ${posTargetLabel}`);
       slIn.value =
         draft.sl !== undefined
           ? draft.sl
@@ -678,6 +754,9 @@ export function renderPositions(positions, onUnauthorized) {
       const tpIn = document.createElement("input");
       tpIn.type = "number";
       tpIn.step = "any";
+      tpIn.min = "0";
+      tpIn.placeholder = "Take Profit";
+      tpIn.setAttribute("aria-label", `Take Profit price for ${posTargetLabel}`);
       tpIn.value =
         draft.tp !== undefined
           ? draft.tp
@@ -756,6 +835,7 @@ export function renderPositions(positions, onUnauthorized) {
       const drawerFlight = posKey ? inFlightClosePositions.get(posKey) : null;
       if (drawerFlight) {
         drawerClose.textContent = "Closing...";
+        drawerClose.setAttribute("aria-label", `Closing ${posTargetLabel}`);
         drawerClose.disabled = true;
         drawerFlight.drawerClose = drawerClose;
       } else {
@@ -763,11 +843,13 @@ export function renderPositions(positions, onUnauthorized) {
         const existingDrawerArmed = posKey ? armedDrawerCloseTimers.get(posKey) : null;
         if (existingDrawerArmed && existingDrawerArmed.expiresAt > Date.now()) {
           drawerClose.textContent = "Confirm Close?";
+          drawerClose.setAttribute("aria-label", `Confirm market close ${posTargetLabel}`);
           drawerClose.classList.add("is-confirming");
           existingDrawerArmed.btn = drawerClose;
         } else {
           if (posKey && existingDrawerArmed) armedDrawerCloseTimers.delete(posKey);
           drawerClose.textContent = "Market Close";
+          drawerClose.setAttribute("aria-label", `Market close ${posTargetLabel}`);
         }
       }
       drawerClose.addEventListener("click", () => {
@@ -775,12 +857,14 @@ export function renderPositions(positions, onUnauthorized) {
         if (!armed || armed.expiresAt <= Date.now()) {
           if (armed) clearTimeout(armed.timerId);
           drawerClose.textContent = "Confirm Close?";
+          drawerClose.setAttribute("aria-label", `Confirm market close ${posTargetLabel}`);
           drawerClose.classList.add("is-confirming");
           const timerId = setTimeout(() => {
             const cur = armedDrawerCloseTimers.get(posKey);
             armedDrawerCloseTimers.delete(posKey);
             if (cur && cur.btn && cur.btn.isConnected && !cur.btn.disabled) {
               cur.btn.textContent = "Market Close";
+              cur.btn.setAttribute("aria-label", `Market close ${posTargetLabel}`);
               cur.btn.classList.remove("is-confirming");
             }
           }, 5000);
@@ -790,6 +874,7 @@ export function renderPositions(positions, onUnauthorized) {
         clearTimeout(armed.timerId);
         armedDrawerCloseTimers.delete(posKey);
         drawerClose.textContent = "Closing...";
+        drawerClose.setAttribute("aria-label", `Closing ${posTargetLabel}`);
         drawerClose.classList.remove("is-confirming");
         requestClosePosition(pos, drawerClose, "Market Close");
       });
@@ -830,17 +915,24 @@ export function renderOpenOrders(openOrders, onUnauthorized) {
     const ord = list[i] || {};
     const tr = document.createElement("tr");
 
+    const sideText = String(ord.side ?? "--");
+    const sideUpper = sideText.toUpperCase();
+    const ordStatusText = String(ord.status ?? "--");
     const cells = [
       { text: String(ord.orderId ?? ord.order_id ?? ord.id ?? "--") },
       { text: String(ord.symbol ?? "--") },
-      { text: String(ord.side ?? "--") },
+      { badge: sideText, variant: sideUpper === "BUY" ? "badge-running" : sideUpper === "SELL" ? "badge-danger" : "badge-muted" },
       { text: String(ord.type ?? "--") },
       { text: formatPrice(ord.price), num: true },
       { text: formatQty(ord.origQty ?? ord.quantity ?? ord.qty), num: true },
-      { text: String(ord.status ?? "--") },
+      { badge: ordStatusText, variant: statusBadgeVariant(ordStatusText) },
     ];
 
     for (let j = 0; j < cells.length; j++) {
+      if (cells[j].badge !== undefined) {
+        tr.appendChild(createBadgeCell(cells[j].badge, cells[j].variant));
+        continue;
+      }
       const td = document.createElement("td");
       if (cells[j].num) td.className = "num";
       td.textContent = cells[j].text;
@@ -850,6 +942,7 @@ export function renderOpenOrders(openOrders, onUnauthorized) {
     const ordId = ord.orderId ?? ord.order_id ?? ord.id;
     const ordSymbol = ord.symbol;
     const ordKey = ordSymbol && ordId !== undefined && ordId !== null ? `${ordSymbol}:${ordId}` : "";
+    const ordTargetLabel = ordKey ? `order ${ordId} (${ordSymbol})` : "order";
     const actionTd = document.createElement("td");
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
@@ -858,6 +951,7 @@ export function renderOpenOrders(openOrders, onUnauthorized) {
     if (cancelFlight) {
       cancelBtn.dataset.armed = "0";
       cancelBtn.textContent = "Canceling...";
+      cancelBtn.setAttribute("aria-label", `Canceling ${ordTargetLabel}`);
       cancelBtn.disabled = true;
       inFlightCancelOrders.set(ordKey, cancelBtn);
     } else {
@@ -866,11 +960,13 @@ export function renderOpenOrders(openOrders, onUnauthorized) {
       if (existingCancelArmed && existingCancelArmed.expiresAt > Date.now()) {
         cancelBtn.dataset.armed = "1";
         cancelBtn.textContent = "Confirm?";
+        cancelBtn.setAttribute("aria-label", `Confirm cancel ${ordTargetLabel}`);
         existingCancelArmed.btn = cancelBtn;
       } else {
         if (ordKey && existingCancelArmed) armedOrderCancelTimers.delete(ordKey);
         cancelBtn.dataset.armed = "0";
         cancelBtn.textContent = "Cancel";
+        cancelBtn.setAttribute("aria-label", `Cancel ${ordTargetLabel}`);
       }
     }
     cancelBtn.addEventListener("click", async () => {
@@ -880,12 +976,14 @@ export function renderOpenOrders(openOrders, onUnauthorized) {
         if (armed) clearTimeout(armed.timerId);
         cancelBtn.dataset.armed = "1";
         cancelBtn.textContent = "Confirm?";
+        cancelBtn.setAttribute("aria-label", `Confirm cancel ${ordTargetLabel}`);
         const timerId = setTimeout(() => {
           const cur = armedOrderCancelTimers.get(ordKey);
           armedOrderCancelTimers.delete(ordKey);
           if (cur && cur.btn && cur.btn.isConnected && !cur.btn.disabled) {
             cur.btn.dataset.armed = "0";
             cur.btn.textContent = "Cancel";
+            cur.btn.setAttribute("aria-label", `Cancel ${ordTargetLabel}`);
           }
         }, 4000);
         armedOrderCancelTimers.set(ordKey, { expiresAt: Date.now() + 4000, timerId, btn: cancelBtn });
@@ -896,6 +994,7 @@ export function renderOpenOrders(openOrders, onUnauthorized) {
       cancelBtn.dataset.armed = "0";
       cancelBtn.disabled = true;
       cancelBtn.textContent = "Canceling...";
+      cancelBtn.setAttribute("aria-label", `Canceling ${ordTargetLabel}`);
       if (ordKey) inFlightCancelOrders.set(ordKey, cancelBtn);
       try {
         await apiFetch(
@@ -918,6 +1017,7 @@ export function renderOpenOrders(openOrders, onUnauthorized) {
             if (!b) continue;
             b.dataset.armed = "0";
             b.textContent = "Cancel";
+            b.setAttribute("aria-label", `Cancel ${ordTargetLabel}`);
             b.disabled = !state.token;
           }
         }
@@ -982,6 +1082,7 @@ export function renderSignalDiagnostics(diagnostics, onSelectSymbol) {
           (symbol === state.selectedSymbol ? " is-selected" : "");
         card.tabIndex = 0;
         card.setAttribute("role", "button");
+        card.setAttribute("aria-pressed", String(symbol === state.selectedSymbol));
         card.addEventListener("click", () => {
           if (typeof onSelectSymbol === "function") onSelectSymbol(symbol);
         });
@@ -1060,6 +1161,7 @@ export function renderSignalDiagnostics(diagnostics, onSelectSymbol) {
     tr.className = "diag-row" + (symbol === state.selectedSymbol ? " is-selected" : "");
     tr.tabIndex = 0;
     tr.setAttribute("role", "button");
+    tr.setAttribute("aria-pressed", String(symbol === state.selectedSymbol));
     tr.addEventListener("click", () => {
       if (typeof onSelectSymbol === "function") onSelectSymbol(symbol);
     });
@@ -1178,6 +1280,7 @@ export function renderRiskGuards(guards, onUnauthorized) {
     if (Number.isFinite(limit)) {
       if (limit <= 0) {
         setRg(rollingDdEl, "OFF", "rg-ok");
+        rollingDdEl.title = "Rolling drawdown limit is disabled";
       } else if (Number.isFinite(dd)) {
         const active = Boolean(g.rolling_drawdown_active) || dd >= limit;
         const warn = !active && dd >= limit * 0.7;
@@ -1186,6 +1289,11 @@ export function renderRiskGuards(guards, onUnauthorized) {
           `${formatSignedUsd(dd, 2)} / ${formatSignedUsd(limit, 2)}`,
           active ? "rg-block" : warn ? "rg-warn" : "rg-ok"
         );
+        rollingDdEl.title = active
+          ? "Rolling drawdown limit reached — new entries paused"
+          : warn
+            ? "Approaching rolling drawdown limit"
+            : "Within rolling drawdown limit";
       } else {
         setRg(rollingDdEl, "--", "");
       }
@@ -1202,6 +1310,12 @@ export function renderRiskGuards(guards, onUnauthorized) {
       const blocked = limitNum > 0 && Number(count) >= limitNum;
       const limitLabel = limitNum === 0 ? "∞" : String(limit);
       setRg(dailyEl, `${count} / ${limitLabel}`, blocked ? "rg-block" : "rg-ok");
+      dailyEl.title =
+        limitNum === 0
+          ? "No daily trade entry cap"
+          : blocked
+            ? "Daily entry limit reached — new entries paused"
+            : "Entries opened today vs daily cap";
     } else if (count !== undefined) {
       setRg(dailyEl, String(count), "rg-ok");
     } else {
@@ -1235,6 +1349,7 @@ export function renderRiskGuards(guards, onUnauthorized) {
     const q = g.pair_quarantined ?? g.quarantined_symbols ?? g.quarantined;
     if (Array.isArray(q)) {
       setRg(quarEl, q.length > 0 ? `${q.length} (${q.join(", ")})` : "0", q.length > 0 ? "rg-warn" : "rg-ok");
+      quarEl.title = q.length > 0 ? `Temporarily quarantined pairs: ${q.join(", ")}` : "No pairs quarantined";
     } else if (typeof q === "number") {
       setRg(quarEl, String(q), q > 0 ? "rg-warn" : "rg-ok");
     } else if (typeof q === "boolean") {
@@ -1413,6 +1528,7 @@ export function renderScreener(screener, onSelectSymbol) {
     tr.className = "screener-row" + (sym === state.selectedSymbol ? " is-selected" : "");
     tr.tabIndex = 0;
     tr.setAttribute("role", "button");
+    tr.setAttribute("aria-pressed", String(sym === state.selectedSymbol));
     tr.addEventListener("click", () => {
       if (typeof onSelectSymbol === "function") onSelectSymbol(sym);
     });
@@ -1442,6 +1558,14 @@ export function renderScreener(screener, onSelectSymbol) {
             ? "screener-role-rejected"
             : "screener-role-candidate");
     roleBadge.textContent = roleVal;
+    roleBadge.title =
+      roleVal === "CORE"
+        ? "Core configured symbol"
+        : roleVal === "DYNAMIC" || roleVal === "ACTIVE"
+          ? "Dynamically selected by screener"
+          : roleVal === "REJECTED"
+            ? "Rejected by screener filters"
+            : "Evaluated screener candidate";
     roleTd.appendChild(roleBadge);
     tr.appendChild(roleTd);
 
@@ -1578,8 +1702,15 @@ export function renderLogs(logs, forceFull = false) {
           tapeContainer.scrollHeight - tapeContainer.scrollTop - tapeContainer.clientHeight < 36;
       }
       const tapeFrag = document.createDocumentFragment();
-      for (const item of recent) {
-        tapeFrag.appendChild(buildLogElement(item));
+      if (recent.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty-cell";
+        empty.textContent = tapeCat === "all" ? "No execution events yet" : `No ${tapeCat} events yet`;
+        tapeFrag.appendChild(empty);
+      } else {
+        for (const item of recent) {
+          tapeFrag.appendChild(buildLogElement(item));
+        }
       }
       tapeContainer.replaceChildren(tapeFrag);
       if (tapePinnedBottom && tapeContainer.clientHeight > 0) {
@@ -1612,8 +1743,17 @@ export function renderLogs(logs, forceFull = false) {
     if (dom.logsCount) dom.logsCount.textContent = filtered.length + " entries";
 
     const frag = document.createDocumentFragment();
-    for (let i = 0; i < filtered.length; i++) {
-      frag.appendChild(buildLogElement(filtered[i]));
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-cell";
+      empty.dataset.emptyLog = "1";
+      empty.textContent =
+        list.length === 0 ? "No log entries yet" : "No log entries match the current filters";
+      frag.appendChild(empty);
+    } else {
+      for (let i = 0; i < filtered.length; i++) {
+        frag.appendChild(buildLogElement(filtered[i]));
+      }
     }
     container.replaceChildren(frag);
     if (logsPinnedBottom && container.clientHeight > 0) {
@@ -1643,6 +1783,8 @@ export function renderLogs(logs, forceFull = false) {
   }
   renderedLogSeq = latestSeq;
   if (appended > 0) {
+    const emptyNode = container.querySelector("[data-empty-log='1']");
+    if (emptyNode) emptyNode.remove();
     container.appendChild(frag);
     while (container.childElementCount > 200) {
       container.removeChild(container.firstElementChild);
@@ -1663,6 +1805,26 @@ export function scrollLogsToBottomIfPinned() {
   if (tapeContainer && tapeContainer.clientHeight > 0 && tapePinnedBottom) {
     tapeContainer.scrollTop = tapeContainer.scrollHeight;
   }
+}
+
+function hexToRgba(hex, alpha) {
+  const clean = String(hex || "").trim().replace(/^#/, "");
+  const full = clean.length === 3 ? clean.replace(/(.)/g, "$1$1") : clean;
+  if (!/^[0-9a-f]{6}$/i.test(full)) return hex;
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function getEquityAreaOptions(palette, isPositive, theme = getTheme()) {
+  const lineColor = isPositive ? palette.up : palette.down;
+  const topAlpha = theme === "light" ? 0.22 : 0.28;
+  return {
+    lineColor,
+    topColor: hexToRgba(lineColor, topAlpha),
+    bottomColor: hexToRgba(lineColor, 0.02),
+  };
 }
 
 function renderLiveEquityAndAnalytics(metrics) {
@@ -1732,8 +1894,19 @@ function renderLiveEquityAndAnalytics(metrics) {
   }
   chartEl.classList.remove("hidden");
 
-  const palette = getChartPalette(getTheme());
+  const theme = getTheme();
+  const palette = getChartPalette(theme);
+  const lastEq = Number(eqData[eqData.length - 1].value || 0);
+  lastLiveEquityVal = lastEq;
+  const areaOpts = getEquityAreaOptions(palette, lastEq >= 0, theme);
+
   if (!state.liveEquityChart) {
+    disconnectLiveEquityResize();
+    if (typeof liveEquityThemeUnsub === "function") {
+      liveEquityThemeUnsub();
+      liveEquityThemeUnsub = null;
+    }
+    chartEl.textContent = "";
     const initWidth = Math.max(
       240,
       chartEl.clientWidth || Math.min(640, (document.documentElement?.clientWidth || 640) - 48)
@@ -1747,52 +1920,50 @@ function renderLiveEquityAndAnalytics(metrics) {
       height: 200,
     });
     const series = ch.addAreaSeries({
-      lineColor: palette.up,
-      topColor: "rgba(47, 163, 124, 0.28)",
-      bottomColor: "rgba(47, 163, 124, 0.02)",
+      ...areaOpts,
       lineWidth: 2,
     });
     liveEquityZeroLine = series.createPriceLine({ price: 0, color: palette.text, lineWidth: 1, lineStyle: 1 });
     state.liveEquityChart = ch;
     state.liveEquitySeries = series;
-    if (!equityThemeBound) {
-      equityThemeBound = true;
-      onThemeChange((nextPal) => {
-        if (!state.liveEquityChart) return;
-        state.liveEquityChart.applyOptions({
-          layout: { background: { color: nextPal.bg }, textColor: nextPal.text },
-          grid: { vertLines: { color: nextPal.grid }, horzLines: { color: nextPal.grid } },
-          rightPriceScale: { borderColor: nextPal.border },
-          timeScale: { borderColor: nextPal.border },
-        });
-        if (state.liveEquitySeries) {
-          state.liveEquitySeries.applyOptions({
-            lineColor: lastLiveEquityVal >= 0 ? nextPal.up : nextPal.down,
-          });
-        }
-        if (liveEquityZeroLine) {
-          liveEquityZeroLine.applyOptions({ color: nextPal.text });
+    liveEquityThemeUnsub = onThemeChange((nextPal, nextTheme) => {
+      if (state.liveEquityChart !== ch) return;
+      ch.applyOptions({
+        layout: { background: { color: nextPal.bg }, textColor: nextPal.text },
+        grid: { vertLines: { color: nextPal.grid }, horzLines: { color: nextPal.grid } },
+        rightPriceScale: { borderColor: nextPal.border },
+        timeScale: { borderColor: nextPal.border },
+      });
+      if (state.liveEquitySeries === series) {
+        series.applyOptions(
+          getEquityAreaOptions(nextPal, lastLiveEquityVal >= 0, nextTheme || getTheme())
+        );
+      }
+      if (liveEquityZeroLine) {
+        liveEquityZeroLine.applyOptions({ color: nextPal.text });
+      }
+    });
+    if (typeof ResizeObserver === "function") {
+      liveEquityResizeObserver = new ResizeObserver(() => {
+        if (liveEquityResizeRaf !== null) return;
+        const applyWidth = () => {
+          liveEquityResizeRaf = null;
+          if (state.liveEquityChart === ch && chartEl.clientWidth > 0) {
+            ch.applyOptions({ width: chartEl.clientWidth });
+          }
+        };
+        if (typeof requestAnimationFrame === "function") {
+          liveEquityResizeRaf = requestAnimationFrame(applyWidth);
+        } else {
+          applyWidth();
         }
       });
-      if (typeof ResizeObserver === "function") {
-        const ro = new ResizeObserver(() => {
-          if (state.liveEquityChart && chartEl.clientWidth > 0) {
-            state.liveEquityChart.applyOptions({ width: chartEl.clientWidth });
-          }
-        });
-        ro.observe(chartEl);
-      }
+      liveEquityResizeObserver.observe(chartEl);
     }
+  } else if (state.liveEquitySeries) {
+    state.liveEquitySeries.applyOptions(areaOpts);
   }
 
-  const lastEq = Number(eqData[eqData.length - 1].value || 0);
-  lastLiveEquityVal = lastEq;
-  const lineCol = lastEq >= 0 ? palette.up : palette.down;
-  state.liveEquitySeries.applyOptions({
-    lineColor: lineCol,
-    topColor: lastEq >= 0 ? "rgba(47, 163, 124, 0.28)" : "rgba(229, 83, 75, 0.28)",
-    bottomColor: lastEq >= 0 ? "rgba(47, 163, 124, 0.02)" : "rgba(229, 83, 75, 0.02)",
-  });
   state.liveEquitySeries.setData(eqData);
   state.liveEquityChart.timeScale().fitContent();
 }
@@ -2036,17 +2207,24 @@ export async function loadAuditOrders(onUnauthorized) {
     const frag = document.createDocumentFragment();
     for (const ord of list) {
       const tr = document.createElement("tr");
+      const sideText = String(ord.side ?? "--");
+      const sideUpper = sideText.toUpperCase();
+      const statusText = String(ord.status ?? "--");
       const cells = [
         { text: String(ord.order_id ?? ord.orderId ?? "--") },
         { text: String(ord.client_order_id ?? ord.clientOrderId ?? "--") },
         { text: String(ord.symbol ?? "--") },
-        { text: String(ord.side ?? "--") },
-        { text: String(ord.status ?? "--") },
+        { badge: sideText, variant: sideUpper === "BUY" ? "badge-running" : sideUpper === "SELL" ? "badge-danger" : "badge-muted" },
+        { badge: statusText, variant: statusBadgeVariant(statusText) },
         { text: formatQty(ord.quantity ?? ord.executed_qty ?? ord.qty ?? ord.origQty), num: true },
         { text: formatNumber(ord.cummulative_quote_qty ?? ord.quote_qty ?? ord.cummulativeQuoteQty, 2), num: true },
         { text: formatTimestamp(ord.timestamp ?? ord.created_at ?? ord.time) },
       ];
       for (const c of cells) {
+        if (c.badge !== undefined) {
+          tr.appendChild(createBadgeCell(c.badge, c.variant));
+          continue;
+        }
         const td = document.createElement("td");
         if (c.num) td.className = "num";
         td.textContent = c.text;

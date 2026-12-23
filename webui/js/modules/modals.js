@@ -5,9 +5,14 @@ export function showBanner(message, type) {
   if (!dom.statusBanner) return;
   if (!message) {
     dom.statusBanner.className = "status-banner hidden";
+    dom.statusBanner.setAttribute("role", "status");
+    dom.statusBanner.setAttribute("aria-live", "polite");
     dom.statusBanner.textContent = "";
     return;
   }
+  const isError = type === "error";
+  dom.statusBanner.setAttribute("role", isError ? "alert" : "status");
+  dom.statusBanner.setAttribute("aria-live", isError ? "assertive" : "polite");
   dom.statusBanner.className = "status-banner " + (type ? "banner-" + type : "");
   dom.statusBanner.textContent = message;
 }
@@ -18,6 +23,9 @@ export function showToast(message, type = "info", durationMs = 3400) {
 
   const toast = document.createElement("div");
   toast.className = `toast-item toast-${type}`;
+  toast.setAttribute("role", type === "error" ? "alert" : "status");
+  toast.title = "Click to dismiss";
+  toast.style.cursor = "pointer";
   toast.textContent = String(message);
   stack.appendChild(toast);
 
@@ -26,19 +34,36 @@ export function showToast(message, type = "info", durationMs = 3400) {
     stack.removeChild(stack.firstElementChild);
   }
 
-  setTimeout(() => {
+  let dismissed = false;
+  let hideTimer = null;
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    clearTimeout(hideTimer);
     toast.classList.add("is-leaving");
     setTimeout(() => {
       if (toast.parentNode) toast.parentNode.removeChild(toast);
     }, 220);
-  }, durationMs);
+  };
+  toast.addEventListener("click", dismiss);
+  hideTimer = setTimeout(dismiss, durationMs);
 }
 
 let activeStopsPos = null;
 
+function clearStopsInvalidState() {
+  for (const id of ["stops-sl-input", "stops-tp-input"]) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.removeAttribute("aria-invalid");
+    el.removeAttribute("aria-describedby");
+  }
+}
+
 export function closeStopsModal() {
   const modal = document.getElementById("stops-modal");
   const backdrop = document.getElementById("stops-backdrop");
+  clearStopsInvalidState();
   if (modal) modal.classList.add("hidden");
   if (backdrop) backdrop.classList.add("hidden");
   activeStopsPos = null;
@@ -64,6 +89,7 @@ export function openStopsModal(pos) {
     tpInput.value = pos.take_profit_price != null ? String(pos.take_profit_price) : "";
   }
   if (errEl) errEl.textContent = "";
+  clearStopsInvalidState();
   if (!modal.contains(document.activeElement) && document.activeElement instanceof HTMLElement) {
     modal._returnFocusEl = document.activeElement;
   }
@@ -79,21 +105,38 @@ export function initStopsModal(onUnauthorized) {
 
   if (cancelBtn) cancelBtn.addEventListener("click", closeStopsModal);
   if (backdrop) backdrop.addEventListener("click", closeStopsModal);
+  for (const id of ["stops-sl-input", "stops-tp-input"]) {
+    const input = document.getElementById(id);
+    if (input) {
+      input.addEventListener("input", () => {
+        input.removeAttribute("aria-invalid");
+        input.removeAttribute("aria-describedby");
+      });
+    }
+  }
 
   if (form) {
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (!state.token || !activeStopsPos || activeStopsPos.id == null) return;
-      const slRaw = (document.getElementById("stops-sl-input")?.value || "").trim();
-      const tpRaw = (document.getElementById("stops-tp-input")?.value || "").trim();
+      const slInput = document.getElementById("stops-sl-input");
+      const tpInput = document.getElementById("stops-tp-input");
+      const slRaw = (slInput?.value || "").trim();
+      const tpRaw = (tpInput?.value || "").trim();
       const errEl = document.getElementById("stops-modal-error");
       const saveBtn = document.getElementById("btn-stops-save");
 
+      clearStopsInvalidState();
       const payload = {};
       if (slRaw !== "") {
         const slNum = Number(slRaw);
         if (!Number.isFinite(slNum) || slNum <= 0) {
-          if (errEl) errEl.textContent = "Invalid Stop Loss price.";
+          if (errEl) errEl.textContent = "Invalid Stop Loss price. Enter a positive number.";
+          if (slInput) {
+            slInput.setAttribute("aria-invalid", "true");
+            slInput.setAttribute("aria-describedby", "stops-modal-error");
+            slInput.focus();
+          }
           return;
         }
         payload.stop_loss_price = slNum;
@@ -101,7 +144,12 @@ export function initStopsModal(onUnauthorized) {
       if (tpRaw !== "") {
         const tpNum = Number(tpRaw);
         if (!Number.isFinite(tpNum) || tpNum <= 0) {
-          if (errEl) errEl.textContent = "Invalid Take Profit price.";
+          if (errEl) errEl.textContent = "Invalid Take Profit price. Enter a positive number.";
+          if (tpInput) {
+            tpInput.setAttribute("aria-invalid", "true");
+            tpInput.setAttribute("aria-describedby", "stops-modal-error");
+            tpInput.focus();
+          }
           return;
         }
         payload.take_profit_price = tpNum;

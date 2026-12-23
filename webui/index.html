@@ -13,7 +13,7 @@
 <body>
   <header class="topbar">
     <div class="topbar-left">
-      <button type="button" class="btn btn-ghost btn-icon mobile-nav-toggle" id="btn-mobile-nav" aria-label="Toggle navigation menu">
+      <button type="button" class="btn btn-ghost btn-icon mobile-nav-toggle" id="btn-mobile-nav" aria-label="Toggle navigation menu" aria-controls="nav-rail" aria-expanded="false">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
           <line x1="3" y1="6" x2="21" y2="6"></line>
           <line x1="3" y1="12" x2="21" y2="12"></line>
@@ -24,10 +24,10 @@
         <span class="brand-dot" id="conn-dot" title="WebSocket status"></span>
         <h1>Binance Spot Bot</h1>
       </div>
-      <div class="topbar-badges">
-        <span class="badge badge-muted" id="env-badge">UNKNOWN</span>
-        <span class="badge badge-muted" id="mode-badge">UNKNOWN</span>
-        <span class="badge badge-muted" id="run-badge">LOCKED</span>
+      <div class="topbar-badges" role="group" aria-label="Bot environment and status">
+        <span class="badge badge-muted" id="env-badge" title="Trading environment (Testnet or Live)">UNKNOWN</span>
+        <span class="badge badge-muted" id="mode-badge" title="Execution mode (Paper, Live Disarmed, or Live Armed)">UNKNOWN</span>
+        <span class="badge badge-muted" id="run-badge" title="Bot status (Locked, Paused, or Running)">LOCKED</span>
       </div>
       <div class="symbol-picker">
         <label for="symbol-select">Symbol</label>
@@ -41,8 +41,8 @@
 
     <div class="topbar-right">
       <div class="ws-telemetry-wrap">
-        <button type="button" class="ws-telemetry-pill" id="btn-ws-telemetry" aria-label="WebSocket stream telemetry and latency thresholds" title="Click to configure RTT thresholds">
-          <span class="ws-rtt-dot"></span>
+        <button type="button" class="ws-telemetry-pill" id="btn-ws-telemetry" aria-label="WebSocket stream telemetry and latency thresholds" aria-haspopup="dialog" aria-expanded="false" aria-controls="ws-latency-popover" title="Click to configure RTT thresholds">
+          <span class="ws-rtt-dot" aria-hidden="true"></span>
           <span class="num" id="ws-rtt-label">-- ms</span>
           <svg id="ws-sparkline-svg" class="ws-sparkline" viewBox="0 0 26 14" width="26" height="14" aria-hidden="true">
             <rect x="0" y="12" width="3" height="2" rx="1"></rect>
@@ -57,9 +57,9 @@
         <div id="ws-latency-popover" class="ws-latency-popover hidden" role="dialog" aria-label="WebSocket latency thresholds">
           <div class="ws-popover-title">Stream RTT Thresholds</div>
           <div class="ws-preset-list">
-            <button type="button" class="btn btn-ghost btn-xs" data-ws-preset="strict">Strict · 25 / 75ms</button>
-            <button type="button" class="btn btn-ghost btn-xs" data-ws-preset="default">Default · 150 / 400ms</button>
-            <button type="button" class="btn btn-ghost btn-xs" data-ws-preset="relaxed">Relaxed · 300 / 800ms</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-ws-preset="strict" aria-pressed="false">Strict · 25 / 75ms</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-ws-preset="default" aria-pressed="false">Default · 150 / 400ms</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-ws-preset="relaxed" aria-pressed="false">Relaxed · 300 / 800ms</button>
           </div>
           <button type="button" class="btn btn-ghost btn-xs" id="btn-ws-popover-close">Done</button>
         </div>
@@ -76,7 +76,7 @@
       </button>
 
       <div class="control-actions">
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-config" disabled>Config</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-config" aria-haspopup="dialog" aria-expanded="false" aria-controls="config-modal" disabled>Config</button>
         <button type="button" class="btn btn-ghost btn-sm" id="btn-enable-alerts" title="Enable browser notifications">Enable Alerts</button>
       </div>
     </div>
@@ -84,7 +84,7 @@
 
   <section id="operator-auth-bar" class="operator-auth-bar" aria-label="Operator authentication">
     <div id="auth-active-status" class="auth-active-status hidden">
-      <span class="auth-active-dot"></span>
+      <span class="auth-active-dot" aria-hidden="true"></span>
       <span>Operator session active · Token held in memory</span>
     </div>
     <form id="auth-form" class="auth-form" autocomplete="off">
@@ -98,7 +98,7 @@
             autocomplete="off"
             spellcheck="false"
           >
-          <button type="button" class="btn btn-ghost btn-xs" id="btn-token-help" title="Where to find Admin Token">?</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-token-help" aria-label="Token help" aria-expanded="false" aria-controls="token-help-hint" title="Where to find Admin Token">?</button>
           <div id="token-help-hint" class="token-help-hint hidden" role="tooltip">
             Find token in <code>.env</code>: <code>grep BOT_ADMIN_TOKEN .env</code>
           </div>
@@ -113,7 +113,7 @@
     <div id="nav-rail-backdrop" class="nav-rail-backdrop hidden"></div>
     <aside id="nav-rail" class="nav-rail" aria-label="Primary navigation">
       <nav class="tab-nav" aria-label="Dashboard sections">
-        <button type="button" class="tab-btn active" data-tab="terminal" aria-label="Live Terminal" title="Live Terminal">
+        <button type="button" class="tab-btn active" data-tab="terminal" aria-label="Live Terminal" aria-current="page" title="Live Terminal">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
           </svg>
@@ -170,7 +170,7 @@
       </div>
 
       <main class="dashboard">
-        <section id="tab-terminal" class="tab-panel active">
+        <section id="tab-terminal" class="tab-panel active" aria-label="Live Terminal">
         <section id="exposure-horizon" class="exposure-horizon" aria-label="Account summary and execution controls">
           <div class="exposure-hero-row">
             <div class="exposure-hero-primary">
@@ -205,7 +205,7 @@
                   <span class="dd-rail-text num" id="dd-rail-label">0% DD budget</span>
                 </div>
                 <div class="dd-rail-track">
-                  <div id="dd-rail-fill" class="dd-rail-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+                  <div id="dd-rail-fill" class="dd-rail-fill" role="progressbar" aria-label="Daily drawdown budget used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
                 </div>
               </div>
               <div class="exposure-action-btns">
@@ -215,7 +215,7 @@
             </div>
           </div>
 
-          <div id="panic-confirm-bar" class="panic-confirm-bar hidden" role="alert">
+          <div id="panic-confirm-bar" class="panic-confirm-bar hidden" role="alert" aria-live="assertive">
             <div class="panic-confirm-msg">
               <strong>Confirm Emergency Liquidation:</strong>
               <span id="panic-confirm-text">Close 0 open position(s) at market and cancel 0 open order(s)?</span>
@@ -312,36 +312,36 @@
           <div class="panel-header chart-header">
             <div class="chart-title-group">
               <h2 id="chart-title">BTCUSDT Candlestick Chart</h2>
-              <span class="panel-meta" id="chart-meta">Enter Admin Token to load live market data</span>
+              <span class="panel-meta" id="chart-meta" aria-live="polite">Enter Admin Token to load live market data</span>
             </div>
             <div class="chart-toolbar" id="chart-toolbar">
               <div class="segmented-group" role="group" aria-label="Timeframe">
-                <button type="button" class="seg-btn" data-chart-tf="1m">1m</button>
-                <button type="button" class="seg-btn" data-chart-tf="3m">3m</button>
-                <button type="button" class="seg-btn" data-chart-tf="5m">5m</button>
-                <button type="button" class="seg-btn" data-chart-tf="15m">15m</button>
-                <button type="button" class="seg-btn" data-chart-tf="30m">30m</button>
-                <button type="button" class="seg-btn" data-chart-tf="1h">1h</button>
-                <button type="button" class="seg-btn" data-chart-tf="4h">4h</button>
+                <button type="button" class="seg-btn" data-chart-tf="1m" aria-pressed="false">1m</button>
+                <button type="button" class="seg-btn" data-chart-tf="3m" aria-pressed="false">3m</button>
+                <button type="button" class="seg-btn" data-chart-tf="5m" aria-pressed="false">5m</button>
+                <button type="button" class="seg-btn" data-chart-tf="15m" aria-pressed="false">15m</button>
+                <button type="button" class="seg-btn" data-chart-tf="30m" aria-pressed="false">30m</button>
+                <button type="button" class="seg-btn" data-chart-tf="1h" aria-pressed="false">1h</button>
+                <button type="button" class="seg-btn" data-chart-tf="4h" aria-pressed="false">4h</button>
               </div>
               <div class="segmented-group" role="group" aria-label="Chart overlays">
-                <button type="button" class="seg-btn active" data-chart-overlay="vol" aria-pressed="true">Vol</button>
-                <button type="button" class="seg-btn active" data-chart-overlay="ema" aria-pressed="true">EMA</button>
-                <button type="button" class="seg-btn active" data-chart-overlay="brackets" aria-pressed="true">Brackets</button>
-                <button type="button" class="seg-btn active" data-chart-overlay="markers" aria-pressed="true">Markers</button>
+                <button type="button" class="seg-btn active" data-chart-overlay="vol" aria-pressed="true" title="Toggle volume histogram">Vol</button>
+                <button type="button" class="seg-btn active" data-chart-overlay="ema" aria-pressed="true" title="Toggle EMA 9 and EMA 21 lines">EMA</button>
+                <button type="button" class="seg-btn active" data-chart-overlay="brackets" aria-pressed="true" title="Toggle entry, stop loss, and take profit lines">Brackets</button>
+                <button type="button" class="seg-btn active" data-chart-overlay="markers" aria-pressed="true" title="Toggle trade entry and exit markers">Markers</button>
               </div>
             </div>
           </div>
           <div class="chart-wrapper">
-            <div id="chart-container" class="chart-container"></div>
-            <div id="chart-fallback" class="chart-fallback hidden"></div>
+            <div id="chart-container" class="chart-container" role="region" aria-label="Candlestick price chart"></div>
+            <div id="chart-fallback" class="chart-fallback hidden" role="alert"></div>
           </div>
           <div class="chart-indicator-strip" id="chart-indicator-strip" aria-label="Chart technical indicators">
-            <div class="ind-cell"><span class="ind-label">ADX</span><strong class="num" id="ind-adx">--</strong></div>
-            <div class="ind-cell"><span class="ind-label">RSI(14)</span><strong class="num" id="ind-rsi">--</strong></div>
-            <div class="ind-cell"><span class="ind-label">ATR%</span><strong class="num" id="ind-atr">--</strong></div>
-            <div class="ind-cell"><span class="ind-label">Vol Ratio</span><strong class="num" id="ind-vol-ratio">--</strong></div>
-            <div class="ind-cell"><span class="ind-label">Spread</span><strong class="num" id="ind-spread-bps">--</strong></div>
+            <div class="ind-cell" title="Average Directional Index (14)"><span class="ind-label">ADX</span><strong class="num" id="ind-adx">--</strong></div>
+            <div class="ind-cell" title="Relative Strength Index (14)"><span class="ind-label">RSI(14)</span><strong class="num" id="ind-rsi">--</strong></div>
+            <div class="ind-cell" title="Average True Range as percentage of close price"><span class="ind-label">ATR%</span><strong class="num" id="ind-atr">--</strong></div>
+            <div class="ind-cell" title="Current bar volume relative to lookback average"><span class="ind-label">Vol Ratio</span><strong class="num" id="ind-vol-ratio">--</strong></div>
+            <div class="ind-cell" title="Orderbook bid-ask spread in basis points"><span class="ind-label">Spread</span><strong class="num" id="ind-spread-bps">--</strong></div>
           </div>
         </article>
 
@@ -351,19 +351,19 @@
             <div class="asset-balances" id="asset-balances"></div>
           </div>
           <div class="table-wrap">
-            <table class="data-table">
+            <table class="data-table" aria-label="Active positions">
               <thead>
                 <tr>
-                  <th>ID</th>
-                  <th>Symbol</th>
-                  <th class="num">Entry</th>
-                  <th class="num">Qty</th>
-                  <th class="num">Unr. PnL</th>
-                  <th class="num">HWM</th>
-                  <th class="num">Stop Loss</th>
-                  <th class="num">Take Profit</th>
-                  <th>Status</th>
-                  <th>Actions</th>
+                  <th scope="col">ID</th>
+                  <th scope="col">Symbol</th>
+                  <th scope="col" class="num">Entry</th>
+                  <th scope="col" class="num">Qty</th>
+                  <th scope="col" class="num">Unr. PnL</th>
+                  <th scope="col" class="num">HWM</th>
+                  <th scope="col" class="num">Stop Loss</th>
+                  <th scope="col" class="num">Take Profit</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Actions</th>
                 </tr>
               </thead>
               <tbody id="positions-body">
@@ -388,17 +388,17 @@
             </div>
           </div>
           <div class="table-wrap">
-            <table class="data-table">
+            <table class="data-table" aria-label="Dynamic pair screener">
               <thead>
                 <tr>
-                  <th>Symbol</th>
-                  <th>Role</th>
-                  <th class="num">Score</th>
-                  <th>Trend / ADX</th>
-                  <th class="num">RSI</th>
-                  <th class="num">24h Chg</th>
-                  <th class="num">24h Vol</th>
-                  <th class="num">Spread</th>
+                  <th scope="col">Symbol</th>
+                  <th scope="col">Role</th>
+                  <th scope="col" class="num">Score</th>
+                  <th scope="col">Trend / ADX</th>
+                  <th scope="col" class="num">RSI</th>
+                  <th scope="col" class="num">24h Chg</th>
+                  <th scope="col" class="num">24h Vol</th>
+                  <th scope="col" class="num">Spread</th>
                 </tr>
               </thead>
               <tbody id="screener-tbody">
@@ -416,23 +416,23 @@
             <div class="panel-actions">
               <span class="panel-meta" id="signal-diagnostics-meta">0 symbols</span>
               <div class="segmented-group" role="group" aria-label="Diagnostics view mode">
-                <button type="button" class="seg-btn active" id="btn-diag-view-cards">Cards</button>
-                <button type="button" class="seg-btn" id="btn-diag-view-table">Table</button>
+                <button type="button" class="seg-btn active" id="btn-diag-view-cards" aria-pressed="true">Cards</button>
+                <button type="button" class="seg-btn" id="btn-diag-view-table" aria-pressed="false">Table</button>
               </div>
             </div>
           </div>
           <div id="signal-diagnostics-cards" class="diag-cards-grid"></div>
           <div id="signal-diagnostics-table-wrap" class="table-wrap hidden">
-            <table class="data-table">
+            <table class="data-table" aria-label="Signal diagnostics">
               <thead>
                 <tr>
-                  <th>Symbol</th>
-                  <th>Status</th>
-                  <th>Reason</th>
-                  <th class="num">Gain %</th>
-                  <th class="num">Vol Ratio</th>
-                  <th class="num">Spread %</th>
-                  <th>Checks</th>
+                  <th scope="col">Symbol</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Reason</th>
+                  <th scope="col" class="num">Gain %</th>
+                  <th scope="col" class="num">Vol Ratio</th>
+                  <th scope="col" class="num">Spread %</th>
+                  <th scope="col">Checks</th>
                 </tr>
               </thead>
               <tbody id="signal-diagnostics-body">
@@ -450,17 +450,17 @@
             <span class="panel-meta" id="open-orders-meta">0 open</span>
           </div>
           <div class="table-wrap">
-            <table class="data-table">
+            <table class="data-table" aria-label="Open orders">
               <thead>
                 <tr>
-                  <th>Order ID</th>
-                  <th>Symbol</th>
-                  <th>Side</th>
-                  <th>Type</th>
-                  <th class="num">Price</th>
-                  <th class="num">Qty</th>
-                  <th>Status</th>
-                  <th>Actions</th>
+                  <th scope="col">Order ID</th>
+                  <th scope="col">Symbol</th>
+                  <th scope="col">Side</th>
+                  <th scope="col">Type</th>
+                  <th scope="col" class="num">Price</th>
+                  <th scope="col" class="num">Qty</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Actions</th>
                 </tr>
               </thead>
               <tbody id="orders-body">
@@ -484,22 +484,22 @@
             <span class="num">Size</span>
             <span class="num">Total</span>
           </div>
-          <div id="orderbook-asks" class="orderbook-side asks"></div>
+          <div id="orderbook-asks" class="orderbook-side asks" role="group" aria-label="Sell asks (lowest at bottom)"></div>
           <div class="orderbook-spread">
-            <span id="ob-mid-price">--</span>
+            <span id="ob-mid-price" title="Mid price">--</span>
             <span id="ob-spread-pct" class="muted">Spread: --</span>
           </div>
-          <div id="orderbook-bids" class="orderbook-side bids"></div>
+          <div id="orderbook-bids" class="orderbook-side bids" role="group" aria-label="Buy bids (highest at top)"></div>
         </article>
 
         <article class="panel execution-tape-panel" id="execution-tape-panel">
           <div class="panel-header">
             <h2>Execution Tape</h2>
             <div class="segmented-group" role="group" aria-label="Filter execution tape">
-              <button type="button" class="seg-btn active" data-tape-filter="all">All</button>
-              <button type="button" class="seg-btn" data-tape-filter="fills">Fills</button>
-              <button type="button" class="seg-btn" data-tape-filter="blocks">Blocks</button>
-              <button type="button" class="seg-btn" data-tape-filter="system">Sys</button>
+              <button type="button" class="seg-btn active" data-tape-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="seg-btn" data-tape-filter="fills" aria-pressed="false">Fills</button>
+              <button type="button" class="seg-btn" data-tape-filter="blocks" aria-pressed="false">Blocks</button>
+              <button type="button" class="seg-btn" data-tape-filter="system" aria-pressed="false">Sys</button>
             </div>
           </div>
           <div id="terminal-tape-container" class="logs-container terminal-tape-logs" role="log" aria-live="off"></div>
@@ -508,7 +508,7 @@
     </section>
     </section>
 
-    <section id="tab-trades" class="tab-panel">
+    <section id="tab-trades" class="tab-panel" aria-label="Trades and Audit">
     <section class="panel trades-analytics-panel" id="trades-analytics-panel">
       <div class="panel-header">
         <h2>Performance Analytics &amp; Equity Curve</h2>
@@ -543,15 +543,15 @@
       </div>
       <div class="tca-breakdown-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:12px;margin-top:12px;">
         <div class="table-wrap">
-          <table class="data-table">
+          <table class="data-table" aria-label="TCA breakdown by symbol">
             <thead>
               <tr>
-                <th>Symbol</th>
-                <th class="num">Orders</th>
-                <th class="num">Mean Slip (bps)</th>
-                <th class="num">Maker %</th>
-                <th class="num">p50 Lat (ms)</th>
-                <th class="num">Fees (USDT)</th>
+                <th scope="col">Symbol</th>
+                <th scope="col" class="num">Orders</th>
+                <th scope="col" class="num">Mean Slip (bps)</th>
+                <th scope="col" class="num">Maker %</th>
+                <th scope="col" class="num">p50 Lat (ms)</th>
+                <th scope="col" class="num">Fees (USDT)</th>
               </tr>
             </thead>
             <tbody id="tca-by-symbol-body">
@@ -560,15 +560,15 @@
           </table>
         </div>
         <div class="table-wrap">
-          <table class="data-table">
+          <table class="data-table" aria-label="TCA breakdown by order type">
             <thead>
               <tr>
-                <th>Order Type</th>
-                <th class="num">Orders</th>
-                <th class="num">Mean Slip (bps)</th>
-                <th class="num">Maker %</th>
-                <th class="num">p50 Lat (ms)</th>
-                <th class="num">Fees (USDT)</th>
+                <th scope="col">Order Type</th>
+                <th scope="col" class="num">Orders</th>
+                <th scope="col" class="num">Mean Slip (bps)</th>
+                <th scope="col" class="num">Maker %</th>
+                <th scope="col" class="num">p50 Lat (ms)</th>
+                <th scope="col" class="num">Fees (USDT)</th>
               </tr>
             </thead>
             <tbody id="tca-by-type-body">
@@ -593,15 +593,15 @@
         </div>
       </div>
       <div class="table-wrap">
-        <table class="data-table">
+        <table class="data-table" aria-label="Closed trade history">
           <thead>
             <tr>
-              <th>Symbol</th>
-              <th>Qty</th>
-              <th>Entry</th>
-              <th>Realized PnL</th>
-              <th>Reason</th>
-              <th>Closed</th>
+              <th scope="col">Symbol</th>
+              <th scope="col" class="num">Qty</th>
+              <th scope="col" class="num">Entry</th>
+              <th scope="col" class="num">Realized PnL</th>
+              <th scope="col">Reason</th>
+              <th scope="col">Closed</th>
             </tr>
           </thead>
           <tbody id="trades-body">
@@ -622,17 +622,17 @@
         </div>
       </div>
       <div class="table-wrap">
-        <table class="data-table">
+        <table class="data-table" aria-label="Order audit trail">
           <thead>
             <tr>
-              <th>Order ID</th>
-              <th>Client Order ID</th>
-              <th>Symbol</th>
-              <th>Side</th>
-              <th>Status</th>
-              <th class="num">Qty</th>
-              <th class="num">Quote Qty</th>
-              <th>Created At</th>
+              <th scope="col">Order ID</th>
+              <th scope="col">Client Order ID</th>
+              <th scope="col">Symbol</th>
+              <th scope="col">Side</th>
+              <th scope="col">Status</th>
+              <th scope="col" class="num">Qty</th>
+              <th scope="col" class="num">Quote Qty</th>
+              <th scope="col">Created At</th>
             </tr>
           </thead>
           <tbody id="audit-orders-body">
@@ -645,11 +645,11 @@
     </section>
     </section>
 
-    <section id="tab-backtest" class="tab-panel">
+    <section id="tab-backtest" class="tab-panel" aria-label="Strategy Backtest">
       <section class="panel backtest-panel">
         <div class="panel-header">
           <h2>Strategy Backtest</h2>
-          <span class="panel-meta" id="backtest-status">Ready</span>
+          <span class="panel-meta" id="backtest-status" role="status" aria-live="polite">Ready</span>
         </div>
         <form id="backtest-form" class="backtest-form">
           <label class="bt-field">
@@ -716,16 +716,16 @@
         <div id="backtest-metrics" class="backtest-metrics hidden"></div>
         <div id="bt-compare-panel" class="bt-compare-panel hidden">
           <div class="table-wrap">
-            <table class="data-table">
+            <table class="data-table" aria-label="Backtest preset comparison">
               <thead>
                 <tr>
-                  <th>Rank / Preset</th>
-                  <th class="num">Trades</th>
-                  <th class="num">Win Rate</th>
-                  <th class="num">Net PnL</th>
-                  <th class="num">Return %</th>
-                  <th class="num">Profit Factor</th>
-                  <th class="num">Max DD</th>
+                  <th scope="col">Rank / Preset</th>
+                  <th scope="col" class="num">Trades</th>
+                  <th scope="col" class="num">Win Rate</th>
+                  <th scope="col" class="num">Net PnL</th>
+                  <th scope="col" class="num">Return %</th>
+                  <th scope="col" class="num">Profit Factor</th>
+                  <th scope="col" class="num">Max DD</th>
                 </tr>
               </thead>
               <tbody id="bt-compare-body"></tbody>
@@ -734,17 +734,17 @@
         </div>
         <div id="bt-equity-chart" class="bt-equity-chart hidden"></div>
         <div class="table-wrap">
-          <table class="data-table">
+          <table class="data-table" aria-label="Backtest simulated trades">
             <thead>
               <tr>
-                <th>Entry Time</th>
-                <th>Exit Time</th>
-                <th>Side</th>
-                <th class="num">Entry Price</th>
-                <th class="num">Exit Price</th>
-                <th class="num">Qty</th>
-                <th class="num">PnL</th>
-                <th>Reason</th>
+                <th scope="col">Entry Time</th>
+                <th scope="col">Exit Time</th>
+                <th scope="col">Side</th>
+                <th scope="col" class="num">Entry Price</th>
+                <th scope="col" class="num">Exit Price</th>
+                <th scope="col" class="num">Qty</th>
+                <th scope="col" class="num">PnL</th>
+                <th scope="col">Reason</th>
               </tr>
             </thead>
             <tbody id="backtest-trades-body">
@@ -757,7 +757,7 @@
       </section>
     </section>
 
-    <section id="tab-system" class="tab-panel">
+    <section id="tab-system" class="tab-panel" aria-label="System and Diagnostics">
       <section class="panel" aria-label="AI analyst">
         <div class="panel-header">
           <h2>AI Analyst (agy, read-only)</h2>
@@ -832,18 +832,18 @@
               <span class="dd-rail-text num" id="hardening-weight-label">0 / 1200 (0%)</span>
             </div>
             <div class="dd-rail-track">
-              <div id="hardening-weight-fill" class="dd-rail-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+              <div id="hardening-weight-fill" class="dd-rail-fill" role="progressbar" aria-label="Binance API weight used per minute" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
             </div>
           </div>
           <div class="table-wrap">
-            <table class="data-table">
+            <table class="data-table" aria-label="Exchange symbol filters">
               <thead>
                 <tr>
-                  <th>Symbol</th>
-                  <th class="num">Tick Size</th>
-                  <th class="num">Step Size</th>
-                  <th class="num">Min Qty</th>
-                  <th class="num">Min Notional</th>
+                  <th scope="col">Symbol</th>
+                  <th scope="col" class="num">Tick Size</th>
+                  <th scope="col" class="num">Step Size</th>
+                  <th scope="col" class="num">Min Qty</th>
+                  <th scope="col" class="num">Min Notional</th>
                 </tr>
               </thead>
               <tbody id="hardening-filters-body">
@@ -877,7 +877,7 @@
             <h2>Reconcile &amp; Pair Locks</h2>
             <button type="button" class="btn btn-ghost btn-sm" id="btn-manual-reconcile">Reconcile Now</button>
           </div>
-          <div id="reconcile-result-meta" class="panel-meta sys-reconcile-meta"></div>
+          <div id="reconcile-result-meta" class="panel-meta sys-reconcile-meta" role="status" aria-live="polite"></div>
           <form id="pair-lock-form" class="pair-lock-form">
             <input type="text" id="lock-symbol-input" placeholder="PAIR or *" aria-label="Lock symbol or wildcard" required>
             <input type="number" id="lock-minutes-input" value="30" min="1" max="10080" aria-label="Lock duration minutes" required>
@@ -900,7 +900,7 @@
             <button type="button" class="btn btn-ghost btn-sm" id="btn-test-notification">Test Notification</button>
           </div>
         </div>
-        <div id="system-diag-output" class="system-diag-output">
+        <div id="system-diag-output" class="system-diag-output" role="status" aria-live="polite">
           <p class="muted">Run Doctor, Preflight, or Test Notification to inspect system health.</p>
         </div>
       </section>
@@ -910,10 +910,10 @@
         <h2>Execution Logs</h2>
         <div class="panel-actions">
           <div class="segmented-group" role="group" aria-label="Filter log stream category">
-            <button type="button" class="seg-btn active" data-tape-filter="all">All</button>
-            <button type="button" class="seg-btn" data-tape-filter="fills">Fills</button>
-            <button type="button" class="seg-btn" data-tape-filter="blocks">Blocks</button>
-            <button type="button" class="seg-btn" data-tape-filter="system">System</button>
+            <button type="button" class="seg-btn active" data-tape-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="seg-btn" data-tape-filter="fills" aria-pressed="false">Fills</button>
+            <button type="button" class="seg-btn" data-tape-filter="blocks" aria-pressed="false">Blocks</button>
+            <button type="button" class="seg-btn" data-tape-filter="system" aria-pressed="false">System</button>
           </div>
           <select id="logs-level-filter" aria-label="Filter logs by level">
             <option value="ALL" selected>ALL</option>
@@ -937,28 +937,28 @@
     <div class="panel-header">
       <div>
         <h2 id="config-modal-title">Live Config Editor</h2>
-        <span class="dirty-badge" id="config-dirty-badge">No changes</span>
+        <span class="dirty-badge" id="config-dirty-badge" aria-live="polite">No changes</span>
       </div>
       <button type="button" class="btn btn-ghost btn-sm" id="btn-config-close">Close</button>
     </div>
     <div class="config-toolbar">
       <input type="search" id="config-search" placeholder="Search settings (e.g. take_profit, screener, limit)..." aria-label="Search config settings">
-      <div id="config-filter-tabs" class="config-filter-tabs" role="tablist">
-        <button type="button" class="cfg-cat-btn active" data-group="all">All</button>
-        <button type="button" class="cfg-cat-btn" data-group="scanner">Scanner</button>
-        <button type="button" class="cfg-cat-btn" data-group="guards">Guards</button>
-        <button type="button" class="cfg-cat-btn" data-group="sizing">Sizing &amp; Orders</button>
-        <button type="button" class="cfg-cat-btn" data-group="circuit">Circuit</button>
-        <button type="button" class="cfg-cat-btn" data-group="exchange">Exchange</button>
-        <button type="button" class="cfg-cat-btn" data-group="screener">Screener</button>
-        <button type="button" class="cfg-cat-btn" data-group="runtime">Server &amp; Storage</button>
+      <div id="config-filter-tabs" class="config-filter-tabs" role="tablist" aria-label="Configuration categories">
+        <button type="button" class="cfg-cat-btn active" role="tab" aria-selected="true" aria-controls="config-fields" tabindex="0" data-group="all">All</button>
+        <button type="button" class="cfg-cat-btn" role="tab" aria-selected="false" aria-controls="config-fields" tabindex="-1" data-group="scanner">Scanner</button>
+        <button type="button" class="cfg-cat-btn" role="tab" aria-selected="false" aria-controls="config-fields" tabindex="-1" data-group="guards">Guards</button>
+        <button type="button" class="cfg-cat-btn" role="tab" aria-selected="false" aria-controls="config-fields" tabindex="-1" data-group="sizing">Sizing &amp; Orders</button>
+        <button type="button" class="cfg-cat-btn" role="tab" aria-selected="false" aria-controls="config-fields" tabindex="-1" data-group="circuit">Circuit</button>
+        <button type="button" class="cfg-cat-btn" role="tab" aria-selected="false" aria-controls="config-fields" tabindex="-1" data-group="exchange">Exchange</button>
+        <button type="button" class="cfg-cat-btn" role="tab" aria-selected="false" aria-controls="config-fields" tabindex="-1" data-group="screener">Screener</button>
+        <button type="button" class="cfg-cat-btn" role="tab" aria-selected="false" aria-controls="config-fields" tabindex="-1" data-group="runtime">Server &amp; Storage</button>
       </div>
       <div class="panel-meta">Credentials stay in .env. Exchange, server, storage, and notification changes require a restart.</div>
     </div>
     <form id="config-form" class="config-drawer-form">
-      <div id="config-fields" class="config-fields-grid"></div>
+      <div id="config-fields" class="config-fields-grid" role="tabpanel" aria-label="Configuration settings"></div>
       <div class="config-drawer-footer">
-        <div id="config-status" class="panel-meta config-status-msg"></div>
+        <div id="config-status" class="panel-meta config-status-msg" role="status" aria-live="polite"></div>
         <div class="config-footer-actions">
           <button type="button" class="btn btn-ghost" id="btn-config-reset">Reset</button>
           <button type="submit" class="btn btn-primary" id="btn-config-save">Save Configuration</button>
@@ -982,7 +982,7 @@
         <label for="stops-tp-input">Take Profit Price (USDT)</label>
         <input type="number" step="any" min="0" id="stops-tp-input" placeholder="Leave blank to keep current">
       </div>
-      <div id="stops-modal-error" class="panel-meta stops-error"></div>
+      <div id="stops-modal-error" class="panel-meta stops-error" role="alert" aria-live="assertive"></div>
       <div class="setup-actions">
         <button type="submit" class="btn btn-primary" id="btn-stops-save">Save SL/TP</button>
       </div>
@@ -1057,7 +1057,7 @@
 
         <div class="setup-test-row">
           <button type="button" class="btn btn-ghost btn-sm" id="btn-setup-test">Test Connection</button>
-          <span id="setup-test-result" class="panel-meta"></span>
+          <span id="setup-test-result" class="panel-meta" role="status" aria-live="polite"></span>
         </div>
       </fieldset>
 
@@ -1084,7 +1084,7 @@
         </div>
       </details>
 
-      <div id="setup-save-status" class="panel-meta"></div>
+      <div id="setup-save-status" class="panel-meta" role="status" aria-live="polite"></div>
       <div class="setup-actions">
         <button type="submit" class="btn btn-primary" id="btn-setup-save">Save &amp; Restart Bot</button>
       </div>

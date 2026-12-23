@@ -22,6 +22,7 @@ function createSidePool(container, sideClass, emptyText) {
 
     const bar = document.createElement("div");
     bar.className = "ob-depth-bar";
+    bar.setAttribute("aria-hidden", "true");
 
     const priceEl = document.createElement("span");
     priceEl.className = "ob-price";
@@ -216,6 +217,6 @@ export function renderOrderbook(depthBySymbol) {
     if (topBids[i][1] > maxQty) maxQty = topBids[i][1];
   }
 
-  patchSidePool(asksPool, topAsks, maxQty, "Empty");
-  patchSidePool(bidsPool, topBids, maxQty, "Empty");
+  patchSidePool(asksPool, topAsks, maxQty, "No ask depth for " + sym);
+  patchSidePool(bidsPool, topBids, maxQty, "No bid depth for " + sym);
 }

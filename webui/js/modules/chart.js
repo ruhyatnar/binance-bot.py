@@ -5,8 +5,12 @@ import { dom, state } from "./state.js?v=13";
 import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=13";
 
 const OVERLAY_STORAGE_KEY = "bb_chart_overlays";
+const EMA_FAST_PERIOD = 9;
+const EMA_SLOW_PERIOD = 21;
 let activePriceLines = [];
 let chartThemeUnsub = null;
+let emaFastState = null;
+let emaSlowState = null;
 
 export function getChartOverlays() {
   const defaults = { vol: true, ema: true, brackets: true, markers: true };
@@ -43,6 +47,46 @@ function computeEmaSeries(candles, period) {
     out.push({ time: c.time, value: ema });
   }
   return out;
+}
+
+function seedEmaState(series) {
+  if (!Array.isArray(series) || series.length === 0) return null;
+  const last = series[series.length - 1];
+  const prev = series.length >= 2 ? series[series.length - 2] : null;
+  return {
+    time: last.time,
+    prevValue: prev ? prev.value : null,
+    value: last.value,
+  };
+}
+
+function resetEmaStates() {
+  emaFastState = null;
+  emaSlowState = null;
+}
+
+function stepEmaState(emaState, period, bar, hist) {
+  if (!bar || !Number.isFinite(bar.close)) return null;
+  const k = 2 / (period + 1);
+  if (!emaState || emaState.time === null) {
+    if (Array.isArray(hist) && hist.length > 1) {
+      return seedEmaState(computeEmaSeries(hist, period));
+    }
+    return { time: bar.time, prevValue: null, value: bar.close };
+  }
+  if (bar.time === emaState.time) {
+    const value =
+      emaState.prevValue === null
+        ? bar.close
+        : bar.close * k + emaState.prevValue * (1 - k);
+    return { time: bar.time, prevValue: emaState.prevValue, value };
+  }
+  if (bar.time > emaState.time) {
+    const prevValue = emaState.value;
+    const value = bar.close * k + prevValue * (1 - k);
+    return { time: bar.time, prevValue, value };
+  }
+  return seedEmaState(computeEmaSeries(hist, period));
 }
 
 function computeLocalRsi14(candles) {
@@ -184,10 +228,18 @@ function renderSeriesDataFromHistory(candles) {
     );
   }
   if (state.emaFastSeries) {
-    state.emaFastSeries.setData(computeEmaSeries(candles, 9));
+    const ema9 = computeEmaSeries(candles, EMA_FAST_PERIOD);
+    emaFastState = seedEmaState(ema9);
+    state.emaFastSeries.setData(ema9);
+  } else {
+    emaFastState = null;
   }
   if (state.emaSlowSeries) {
-    state.emaSlowSeries.setData(computeEmaSeries(candles, 21));
+    const ema21 = computeEmaSeries(candles, EMA_SLOW_PERIOD);
+    emaSlowState = seedEmaState(ema21);
+    state.emaSlowSeries.setData(ema21);
+  } else {
+    emaSlowState = null;
   }
 }
 
@@ -197,6 +249,7 @@ export function clearChartSeries() {
   state.candleHistory = [];
   state.candleLoadedSymbol = "";
   state.candleLoadingSymbol = "";
+  resetEmaStates();
   if (state.candleSeries) {
     try {
       state.candleSeries.setData([]);
@@ -408,7 +461,9 @@ export function updateChartIndicatorStrip() {
 
   const activeTf = state.chartViewInterval || state.klineInterval || (snap && snap.kline_interval) || "";
   document.querySelectorAll("[data-chart-tf]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.chartTf === activeTf);
+    const isActive = btn.dataset.chartTf === activeTf;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-pressed", String(isActive));
   });
 }
 
@@ -436,6 +491,7 @@ function bindChartToolbarControls(onUnauthorized = null) {
       const prevTf = state.chartViewInterval;
       const prevFitKey = state.chartFittedKey;
       btn.disabled = true;
+      btn.setAttribute("aria-busy", "true");
       try {
         const ok = await loadHistoricalCandles(state.selectedSymbol, onUnauthorized, tf);
         if (ok) {
@@ -449,6 +505,7 @@ function bindChartToolbarControls(onUnauthorized = null) {
         }
       } finally {
         btn.disabled = false;
+        btn.removeAttribute("aria-busy");
       }
     });
   });
@@ -543,6 +600,7 @@ export function initChart(onUnauthorized = null) {
   state.volumeSeries = volumeSeries;
   state.emaFastSeries = emaFastSeries;
   state.emaSlowSeries = emaSlowSeries;
+  resetEmaStates();
 
   bindChartToolbarControls(onUnauthorized);
   applyOverlayVisibility();
@@ -602,8 +660,8 @@ export function initChart(onUnauthorized = null) {
     const applySize = () => {
       state.chartResizeRaf = null;
       if (!state.chart || !dom.chartContainer) return;
-      const w = dom.chartContainer.clientWidth || 600;
-      const h = dom.chartContainer.clientHeight || 380;
+      const w = dom.chartContainer.clientWidth;
+      const h = dom.chartContainer.clientHeight;
       if (w > 0 && h > 0) {
         state.chart.applyOptions({ width: w, height: h });
       }
@@ -675,6 +733,7 @@ export async function loadHistoricalCandles(symbol, onUnauthorized, overrideInte
     state.lastCandleTime = latest ? latest.time : null;
     state.lastCandleBar = latest ? Object.assign({}, latest) : null;
     state.candleLoadedSymbol = symbol;
+    resetEmaStates();
 
     if (state.candleSeries) {
       renderSeriesDataFromHistory(candles);
@@ -756,12 +815,18 @@ export function updateLatestCandle(latestCandles) {
       });
     }
     if (state.emaFastSeries && hist.length > 0) {
-      const ema9 = computeEmaSeries(hist, 9);
-      state.emaFastSeries.update(ema9[ema9.length - 1]);
+      const nextFast = stepEmaState(emaFastState, EMA_FAST_PERIOD, bar, hist);
+      if (nextFast) {
+        state.emaFastSeries.update({ time: nextFast.time, value: nextFast.value });
+        emaFastState = nextFast;
+      }
     }
     if (state.emaSlowSeries && hist.length > 0) {
-      const ema21 = computeEmaSeries(hist, 21);
-      state.emaSlowSeries.update(ema21[ema21.length - 1]);
+      const nextSlow = stepEmaState(emaSlowState, EMA_SLOW_PERIOD, bar, hist);
+      if (nextSlow) {
+        state.emaSlowSeries.update({ time: nextSlow.time, value: nextSlow.value });
+        emaSlowState = nextSlow;
+      }
     }
     state.lastCandleTime = bar.time;
     state.lastCandleBar = Object.assign({}, bar);

@@ -309,12 +309,16 @@ function updateDirtyState() {
     const key = input.dataset.key;
     const baseVal = lastLoadedConfig[sec] ? lastLoadedConfig[sec][key] : undefined;
     let curVal;
+    let isInvalid = false;
     try {
       curVal = readFieldValue(input);
     } catch {
       curVal = input.value;
+      isInvalid = true;
     }
-    const isDirty = !valuesEqual(curVal, baseVal);
+    if (isInvalid) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+    const isDirty = isInvalid || !valuesEqual(curVal, baseVal);
     wrap.classList.toggle("is-dirty", isDirty);
     if (isDirty) dirtyCount++;
   }
@@ -331,7 +335,10 @@ function setActiveCategoryFilter(groupId) {
   activeCategoryFilter = target;
   const catButtons = document.querySelectorAll("#config-filter-tabs .cfg-cat-btn");
   for (const b of catButtons) {
-    b.classList.toggle("active", (b.dataset.group || "all") === target);
+    const isActive = (b.dataset.group || "all") === target;
+    b.classList.toggle("active", isActive);
+    b.setAttribute("aria-selected", String(isActive));
+    b.setAttribute("tabindex", isActive ? "0" : "-1");
   }
 }
 
@@ -339,6 +346,7 @@ function applyFieldFilters() {
   if (!dom.configFields) return;
   const q = (dom.configSearch ? dom.configSearch.value : "").trim().toLowerCase();
   const headings = dom.configFields.querySelectorAll(".config-category");
+  let totalVisible = 0;
 
   for (const heading of headings) {
     const groupId = heading.dataset.group || "other";
@@ -347,6 +355,10 @@ function applyFieldFilters() {
     let visibleCount = 0;
 
     while (nextEl && !nextEl.classList.contains("config-category")) {
+      if (nextEl.dataset.emptyFilter === "1") {
+        nextEl = nextEl.nextElementSibling;
+        continue;
+      }
       const labelText = (nextEl.dataset.search || "").toLowerCase();
       const matchesSearch = !q || labelText.includes(q);
       const show = groupMatch && matchesSearch;
@@ -355,6 +367,23 @@ function applyFieldFilters() {
       nextEl = nextEl.nextElementSibling;
     }
     heading.classList.toggle("hidden", visibleCount === 0);
+    totalVisible += visibleCount;
+  }
+
+  let emptyEl = dom.configFields.querySelector("[data-empty-filter='1']");
+  if (totalVisible === 0) {
+    if (!emptyEl) {
+      emptyEl = document.createElement("p");
+      emptyEl.className = "empty-cell";
+      emptyEl.dataset.emptyFilter = "1";
+      dom.configFields.appendChild(emptyEl);
+    }
+    emptyEl.textContent = q
+      ? `No settings match "${q}".`
+      : "No settings available in this category.";
+    emptyEl.classList.remove("hidden");
+  } else if (emptyEl) {
+    emptyEl.classList.add("hidden");
   }
 }
 
@@ -466,6 +495,9 @@ export function renderConfigFields(cfg) {
           control = input;
         }
       }
+      const controlId = `cfg-${it.section}-${it.key}`.replace(/[^a-zA-Z0-9_-]/g, "-");
+      control.id = controlId;
+      wrap.htmlFor = controlId;
       control.addEventListener("input", updateDirtyState);
       control.addEventListener("change", updateDirtyState);
       wrap.appendChild(control);
@@ -473,7 +505,9 @@ export function renderConfigFields(cfg) {
       if (schemaHint) {
         const hintEl = document.createElement("span");
         hintEl.className = "cfg-field-hint";
+        hintEl.id = `${controlId}-hint`;
         hintEl.textContent = schemaHint;
+        control.setAttribute("aria-describedby", hintEl.id);
         wrap.appendChild(hintEl);
       }
       dom.configFields.appendChild(wrap);
@@ -538,6 +572,7 @@ export function closeConfigDrawer() {
     dom.configModal.classList.remove("is-open");
   }
   if (dom.configBackdrop) dom.configBackdrop.classList.add("hidden");
+  if (dom.btnConfig) dom.btnConfig.setAttribute("aria-expanded", "false");
 }
 
 export async function openConfigDrawer(closeSetupFn, onUnauthorized, opts = {}) {
@@ -553,6 +588,7 @@ export async function openConfigDrawer(closeSetupFn, onUnauthorized, opts = {}) 
   if (dom.configBackdrop) dom.configBackdrop.classList.remove("hidden");
   dom.configModal.classList.remove("hidden");
   dom.configModal.classList.add("is-open");
+  if (dom.btnConfig) dom.btnConfig.setAttribute("aria-expanded", "true");
 
   const reqSeq = ++configLoadSeq;
   try {
@@ -621,12 +657,29 @@ export function initConfigDrawer(onUnauthorized, closeSetupFn) {
     dom.configSearch.addEventListener("input", applyFieldFilters);
   }
 
-  const catButtons = document.querySelectorAll("#config-filter-tabs .cfg-cat-btn");
+  const tablist = document.getElementById("config-filter-tabs");
+  const catButtons = Array.from(document.querySelectorAll("#config-filter-tabs .cfg-cat-btn"));
   for (const btn of catButtons) {
     btn.addEventListener("click", () => {
-      activeCategoryFilter = btn.dataset.group || "all";
-      for (const b of catButtons) b.classList.toggle("active", b === btn);
+      setActiveCategoryFilter(btn.dataset.group || "all");
       applyFieldFilters();
+    });
+  }
+  if (tablist && catButtons.length > 0) {
+    tablist.addEventListener("keydown", (event) => {
+      const idx = catButtons.indexOf(document.activeElement);
+      if (idx === -1) return;
+      let nextIdx = -1;
+      if (event.key === "ArrowRight") nextIdx = (idx + 1) % catButtons.length;
+      else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + catButtons.length) % catButtons.length;
+      else if (event.key === "Home") nextIdx = 0;
+      else if (event.key === "End") nextIdx = catButtons.length - 1;
+      if (nextIdx === -1) return;
+      event.preventDefault();
+      const target = catButtons[nextIdx];
+      setActiveCategoryFilter(target.dataset.group || "all");
+      applyFieldFilters();
+      target.focus();
     });
   }
 
@@ -635,22 +688,35 @@ export function initConfigDrawer(onUnauthorized, closeSetupFn) {
       e.preventDefault();
       if (!state.token || !dom.configFields) return;
 
+      const flagFieldError = (sec, key, message) => {
+        if (dom.configStatus) dom.configStatus.textContent = message;
+        const field = dom.configFields.querySelector(`[data-section="${sec}"][data-key="${key}"]`);
+        if (field) {
+          field.setAttribute("aria-invalid", "true");
+          if (typeof field.focus === "function") field.focus();
+        }
+      };
+
       const patch = {};
       const fields = dom.configFields.querySelectorAll("input, select, textarea");
-      try {
-        for (const field of fields) {
-          const sec = field.dataset.section;
-          const key = field.dataset.key;
-          if (!sec || !key) continue;
-          const curVal = readFieldValue(field);
-          const baseVal = lastLoadedConfig && lastLoadedConfig[sec] ? lastLoadedConfig[sec][key] : undefined;
-          if (lastLoadedConfig && valuesEqual(curVal, baseVal)) continue;
-          if (!patch[sec]) patch[sec] = {};
-          patch[sec][key] = curVal;
+      for (const field of fields) {
+        field.removeAttribute("aria-invalid");
+        const sec = field.dataset.section;
+        const key = field.dataset.key;
+        if (!sec || !key) continue;
+        let curVal;
+        try {
+          curVal = readFieldValue(field);
+        } catch (parseErr) {
+          field.setAttribute("aria-invalid", "true");
+          if (typeof field.focus === "function") field.focus();
+          if (dom.configStatus) dom.configStatus.textContent = "Invalid input: " + parseErr.message;
+          return;
         }
-      } catch (parseErr) {
-        if (dom.configStatus) dom.configStatus.textContent = "Invalid input: " + parseErr.message;
-        return;
+        const baseVal = lastLoadedConfig && lastLoadedConfig[sec] ? lastLoadedConfig[sec][key] : undefined;
+        if (lastLoadedConfig && valuesEqual(curVal, baseVal)) continue;
+        if (!patch[sec]) patch[sec] = {};
+        patch[sec][key] = curVal;
       }
 
       if (Object.keys(patch).length === 0) {
@@ -663,33 +729,25 @@ export function initConfigDrawer(onUnauthorized, closeSetupFn) {
       const effScr = Object.assign({}, (lastLoadedConfig && lastLoadedConfig.screener) || {}, patch.screener || {});
       if (typeof effRisk.stop_loss_pct === "number" && typeof effRisk.take_profit_pct === "number") {
         if (!(effRisk.stop_loss_pct < effRisk.take_profit_pct)) {
-          if (dom.configStatus) {
-            dom.configStatus.textContent = "Validation error: stop_loss_pct must be less than take_profit_pct.";
-          }
+          flagFieldError("risk", "stop_loss_pct", "Validation error: stop_loss_pct must be less than take_profit_pct.");
           return;
         }
       }
       if (typeof effScr.min_rsi === "number" && typeof effScr.max_rsi === "number") {
         if (!(effScr.min_rsi < effScr.max_rsi)) {
-          if (dom.configStatus) {
-            dom.configStatus.textContent = "Validation error: screener.min_rsi must be less than screener.max_rsi.";
-          }
+          flagFieldError("screener", "min_rsi", "Validation error: screener.min_rsi must be less than screener.max_rsi.");
           return;
         }
       }
       if (typeof effScr.ema_fast_period === "number" && typeof effScr.ema_slow_period === "number") {
         if (!(effScr.ema_fast_period < effScr.ema_slow_period)) {
-          if (dom.configStatus) {
-            dom.configStatus.textContent = "Validation error: screener.ema_fast_period must be less than screener.ema_slow_period.";
-          }
+          flagFieldError("screener", "ema_fast_period", "Validation error: screener.ema_fast_period must be less than screener.ema_slow_period.");
           return;
         }
       }
       if (typeof effScr.atr_score_min_pct === "number" && typeof effScr.atr_score_max_pct === "number") {
         if (!(effScr.atr_score_min_pct < effScr.atr_score_max_pct)) {
-          if (dom.configStatus) {
-            dom.configStatus.textContent = "Validation error: screener.atr_score_min_pct must be less than screener.atr_score_max_pct.";
-          }
+          flagFieldError("screener", "atr_score_min_pct", "Validation error: screener.atr_score_min_pct must be less than screener.atr_score_max_pct.");
           return;
         }
       }

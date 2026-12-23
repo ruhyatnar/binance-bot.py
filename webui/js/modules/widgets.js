@@ -1,13 +1,50 @@
 import { formatNumber, formatPrice, formatSignedUsd } from "./format.js?v=13";
 import { state } from "./state.js?v=13";
+import { getChartPalette, getTheme, onThemeChange } from "./theme.js?v=13";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const SLICE_COLORS = ["#4c8df6", "#2fa37c", "#d99b38", "#06b6d4", "#a855f7", "#8fa1b5"];
 
 const priceTrails = new Map();
 let lastPerfSig = null;
 let lastPortfolioSig = null;
 let lastHeatmapSig = null;
+let lastSelectSymbolHandler = null;
+let widgetThemeBound = false;
+
+function getSliceColors(theme = getTheme()) {
+  const palette = getChartPalette(theme);
+  const isLight = theme === "light";
+  return [
+    palette.emaFast,
+    palette.up,
+    palette.emaSlow,
+    isLight ? "#0e7490" : "#06b6d4",
+    isLight ? "#7c3aed" : "#a855f7",
+    palette.text,
+  ];
+}
+
+function hexToRgba(hex, alpha) {
+  const clean = String(hex || "").replace("#", "");
+  if (clean.length !== 6) return "";
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return "";
+  return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(2)})`;
+}
+
+function ensureWidgetThemeListener() {
+  if (widgetThemeBound) return;
+  widgetThemeBound = true;
+  onThemeChange(() => {
+    lastPortfolioSig = null;
+    lastHeatmapSig = null;
+    const snap = state.lastSnapshot;
+    renderPortfolioCard(snap, lastSelectSymbolHandler);
+    renderHeatmapCard(snap, lastSelectSymbolHandler);
+  });
+}
 
 function svgEl(tag, attrs = {}) {
   const el = document.createElementNS(SVG_NS, tag);
@@ -74,7 +111,17 @@ function renderPerfCard() {
   const donutWrap = document.createElement("div");
   donutWrap.className = "bento-donut-wrap";
 
-  const svg = svgEl("svg", { viewBox: "0 0 96 96", width: 88, height: 88, class: "bento-donut-svg" });
+  const svg = svgEl("svg", {
+    viewBox: "0 0 96 96",
+    width: 88,
+    height: 88,
+    class: "bento-donut-svg",
+    role: "img",
+    "aria-label":
+      total > 0
+        ? `Win and loss breakdown: ${total} trades, ${wins} wins, ${losses} losses, ${winRate.toFixed(1)}% win rate`
+        : "No closed trades yet",
+  });
   const r = 34;
   const circ = 2 * Math.PI * r;
   svg.appendChild(
@@ -164,7 +211,13 @@ function renderPerfCard() {
   const pfLabel = pf >= 999.99 ? "∞" : pf.toFixed(2);
   subline.textContent = `PF ${pfLabel} · Exp ${exp > 0 ? "+" : ""}${formatSignedUsd(exp, 2)}`;
 
-  const spark = svgEl("svg", { viewBox: "0 0 140 28", width: 140, height: 28, class: "bento-spark" });
+  const spark = svgEl("svg", {
+    viewBox: "0 0 140 28",
+    width: 140,
+    height: 28,
+    class: "bento-spark",
+    "aria-hidden": "true",
+  });
   const eqValues = curve.map((p) => Number(p.equity || 0)).slice(-20);
   if (eqValues.length >= 2) {
     const minV = Math.min(...eqValues);
@@ -282,8 +335,11 @@ function renderPortfolioCard(snap, onSelectSymbol) {
     if (otherVal >= 0.01) topSlices.push({ asset: "Other", usdtVal: otherVal });
   }
 
+  const theme = getTheme();
+  const sliceColors = getSliceColors(theme);
   const totalUsd = topSlices.reduce((acc, s) => acc + s.usdtVal, 0);
   const sig = JSON.stringify([
+    theme,
     totalUsd.toFixed(2),
     topSlices.map((s) => [s.asset, s.usdtVal.toFixed(2)]),
   ]);
@@ -302,7 +358,13 @@ function renderPortfolioCard(snap, onSelectSymbol) {
   const wrap = document.createElement("div");
   wrap.className = "portfolio-wrap";
 
-  const svg = svgEl("svg", { viewBox: "0 0 112 112", width: 96, height: 96, class: "portfolio-svg" });
+  const svg = svgEl("svg", {
+    viewBox: "0 0 112 112",
+    width: 96,
+    height: 96,
+    class: "portfolio-svg",
+    "aria-hidden": "true",
+  });
   const r = 40;
   const circ = 2 * Math.PI * r;
 
@@ -353,7 +415,7 @@ function renderPortfolioCard(snap, onSelectSymbol) {
   topSlices.forEach((slice, idx) => {
     const share = slice.usdtVal / totalUsd;
     const dashLen = Math.max(2, circ * share);
-    const color = SLICE_COLORS[idx % SLICE_COLORS.length];
+    const color = sliceColors[idx % sliceColors.length];
     const seg = svgEl("circle", {
       cx: 56,
       cy: 56,
@@ -387,9 +449,19 @@ function renderPortfolioCard(snap, onSelectSymbol) {
     const row = document.createElement("button");
     row.type = "button";
     row.className = "portfolio-leg-row";
+    row.setAttribute(
+      "aria-label",
+      slice.clickable
+        ? `Select ${slice.targetPair}: ${slice.asset} ${pct.toFixed(0)}%, $${formatNumber(slice.usdtVal, 2)}`
+        : `${slice.asset} ${pct.toFixed(0)}%, $${formatNumber(slice.usdtVal, 2)}`
+    );
+    row.title = slice.clickable
+      ? `Switch chart to ${slice.targetPair}`
+      : `${slice.asset} wallet balance`;
     const swatch = document.createElement("span");
     swatch.className = "portfolio-swatch";
-    swatch.style.backgroundColor = SLICE_COLORS[idx % SLICE_COLORS.length];
+    swatch.setAttribute("aria-hidden", "true");
+    swatch.style.backgroundColor = sliceColors[idx % sliceColors.length];
     const name = document.createElement("span");
     name.className = "portfolio-asset";
     name.textContent = slice.asset;
@@ -458,7 +530,9 @@ function renderHeatmapCard(snap, onSelectSymbol) {
     return { sym, mid, chgPct, volRangePct, volSource, trail };
   });
 
+  const theme = getTheme();
   const sig = JSON.stringify([
+    theme,
     state.selectedSymbol,
     extraCount,
     tilesData.map((t) => [t.sym, t.mid, t.chgPct.toFixed(2), t.volRangePct.toFixed(2), t.trail.length]),
@@ -467,20 +541,39 @@ function renderHeatmapCard(snap, onSelectSymbol) {
   lastHeatmapSig = sig;
 
   grid.textContent = "";
+  if (tilesData.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted bento-empty";
+    empty.textContent = "No market symbols available";
+    grid.appendChild(empty);
+    return;
+  }
+  const palette = getChartPalette(theme);
+  const isLight = theme === "light";
+  const maxAlpha = isLight ? 0.22 : 0.32;
+  const minAlpha = isLight ? 0.05 : 0.06;
+  const alphaScale = isLight ? 0.06 : 0.08;
   const frag = document.createDocumentFragment();
   for (const t of tilesData) {
     const btn = document.createElement("button");
     btn.type = "button";
+    const isSelected = t.sym === state.selectedSymbol;
     btn.className =
       "heatmap-tile" +
-      (t.sym === state.selectedSymbol ? " is-selected" : "") +
+      (isSelected ? " is-selected" : "") +
       (t.chgPct > 0.02 ? " hm-pos" : t.chgPct < -0.02 ? " hm-neg" : " hm-flat");
-    btn.title = `${t.sym} · Range ${t.volRangePct.toFixed(2)}% (${t.volSource})`;
-    const alpha = Math.min(0.32, Math.max(0.06, Math.abs(t.chgPct) * 0.08));
+    btn.setAttribute("aria-pressed", String(isSelected));
+    const chgText = `${t.chgPct > 0 ? "+" : ""}${t.chgPct.toFixed(2)}%`;
+    const pxText = t.mid > 0 ? formatPrice(t.mid) : "unavailable";
+    btn.setAttribute(
+      "aria-label",
+      `${t.sym} ${chgText}, price ${pxText}, volatility range ${t.volRangePct.toFixed(2)}%`
+    );
+    const alpha = Math.min(maxAlpha, Math.max(minAlpha, Math.abs(t.chgPct) * alphaScale));
     if (t.chgPct > 0.02) {
-      btn.style.backgroundColor = `rgba(47, 163, 124, ${alpha.toFixed(2)})`;
+      btn.style.backgroundColor = hexToRgba(palette.up, alpha);
     } else if (t.chgPct < -0.02) {
-      btn.style.backgroundColor = `rgba(229, 83, 75, ${alpha.toFixed(2)})`;
+      btn.style.backgroundColor = hexToRgba(palette.down, alpha);
     }
 
     const head = document.createElement("div");
@@ -493,7 +586,13 @@ function renderHeatmapCard(snap, onSelectSymbol) {
     chgSpan.textContent = `${t.chgPct > 0 ? "+" : ""}${t.chgPct.toFixed(2)}%`;
     head.append(symSpan, chgSpan);
 
-    const spark = svgEl("svg", { viewBox: "0 0 68 18", width: 68, height: 18, class: "hm-spark" });
+    const spark = svgEl("svg", {
+      viewBox: "0 0 68 18",
+      width: 68,
+      height: 18,
+      class: "hm-spark",
+      "aria-hidden": "true",
+    });
     const ptsArr = t.trail.length >= 2 ? t.trail : t.mid > 0 ? [t.mid, t.mid] : [];
     const isHighVol = t.volRangePct >= 1.0;
     const strokeColor = isHighVol
@@ -546,9 +645,14 @@ function renderHeatmapCard(snap, onSelectSymbol) {
 }
 
 export function renderBentoWidgets(onSelectSymbol) {
+  if (typeof onSelectSymbol === "function") {
+    lastSelectSymbolHandler = onSelectSymbol;
+  }
+  ensureWidgetThemeListener();
   const snap = state.lastSnapshot;
+  const selectFn = typeof onSelectSymbol === "function" ? onSelectSymbol : lastSelectSymbolHandler;
   recordSymbolTrails(snap);
   renderPerfCard();
-  renderPortfolioCard(snap, onSelectSymbol);
-  renderHeatmapCard(snap, onSelectSymbol);
+  renderPortfolioCard(snap, selectFn);
+  renderHeatmapCard(snap, selectFn);
 }

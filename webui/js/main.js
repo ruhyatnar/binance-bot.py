@@ -109,7 +109,12 @@ function activateTab(tabName) {
   const targetId = "tab-" + tabName;
   state.activeTab = tabName;
 
-  buttons.forEach((b) => b.classList.toggle("active", (b.dataset.tab || "terminal") === tabName));
+  buttons.forEach((b) => {
+    const isActive = (b.dataset.tab || "terminal") === tabName;
+    b.classList.toggle("active", isActive);
+    if (isActive) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  });
   panels.forEach((p) => p.classList.toggle("active", p.id === targetId));
   closeMobileNav();
 
@@ -194,28 +199,42 @@ function initChromeControls() {
     if (!dom.wsLatencyPopover) return;
     const active = getWsThresholds().key;
     dom.wsLatencyPopover.querySelectorAll("[data-ws-preset]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.wsPreset === active);
+      const isActive = btn.dataset.wsPreset === active;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
     });
   };
 
   if (dom.btnWsTelemetry && dom.wsLatencyPopover) {
+    const setWsPopoverOpen = (open, restoreFocus = false) => {
+      const hadFocusInside =
+        !open &&
+        document.activeElement &&
+        dom.wsLatencyPopover.contains(document.activeElement);
+      dom.wsLatencyPopover.classList.toggle("hidden", !open);
+      dom.btnWsTelemetry.setAttribute("aria-expanded", String(open));
+      if (restoreFocus && hadFocusInside && typeof dom.btnWsTelemetry.focus === "function") {
+        dom.btnWsTelemetry.focus();
+      }
+    };
     syncPresetHighlight();
     dom.btnWsTelemetry.addEventListener("click", (event) => {
       event.stopPropagation();
-      syncPresetHighlight();
-      dom.wsLatencyPopover.classList.toggle("hidden");
+      const willOpen = dom.wsLatencyPopover.classList.contains("hidden");
+      if (willOpen) syncPresetHighlight();
+      setWsPopoverOpen(willOpen, !willOpen);
     });
     dom.wsLatencyPopover.querySelectorAll("[data-ws-preset]").forEach((btn) => {
       btn.addEventListener("click", () => {
         setWsThresholdsPreset(btn.dataset.wsPreset || "default");
         syncPresetHighlight();
-        dom.wsLatencyPopover.classList.add("hidden");
+        setWsPopoverOpen(false, true);
       });
     });
     const closePop = document.getElementById("btn-ws-popover-close");
     if (closePop) {
       closePop.addEventListener("click", () => {
-        dom.wsLatencyPopover.classList.add("hidden");
+        setWsPopoverOpen(false, true);
       });
     }
     document.addEventListener("click", (event) => {
@@ -224,7 +243,7 @@ function initChromeControls() {
         !dom.wsLatencyPopover.contains(event.target) &&
         !dom.btnWsTelemetry.contains(event.target)
       ) {
-        dom.wsLatencyPopover.classList.add("hidden");
+        setWsPopoverOpen(false, false);
       }
     });
   }
@@ -238,6 +257,8 @@ function initChromeControls() {
       state.signalViewMode = mode;
       btnDiagCards.classList.toggle("active", mode === "cards");
       btnDiagTable.classList.toggle("active", mode === "table");
+      btnDiagCards.setAttribute("aria-pressed", String(mode === "cards"));
+      btnDiagTable.setAttribute("aria-pressed", String(mode === "table"));
       diagCardsEl.classList.toggle("hidden", mode !== "cards");
       diagTableWrap.classList.toggle("hidden", mode !== "table");
     };
@@ -250,7 +271,9 @@ function initChromeControls() {
       const cat = btn.dataset.tapeFilter || "all";
       state.logsTapeCategory = cat;
       document.querySelectorAll("[data-tape-filter]").forEach((b) => {
-        b.classList.toggle("active", (b.dataset.tapeFilter || "all") === cat);
+        const isActive = (b.dataset.tapeFilter || "all") === cat;
+        b.classList.toggle("active", isActive);
+        b.setAttribute("aria-pressed", String(isActive));
       });
       if (state.lastSnapshot) renderLogs(state.lastSnapshot.logs, true);
     });
@@ -260,7 +283,9 @@ function initChromeControls() {
 function bindTopbarAndActions() {
   if (dom.btnTokenHelp && dom.tokenHelpHint) {
     dom.btnTokenHelp.addEventListener("click", () => {
-      dom.tokenHelpHint.classList.toggle("hidden");
+      const opening = dom.tokenHelpHint.classList.contains("hidden");
+      dom.tokenHelpHint.classList.toggle("hidden", !opening);
+      dom.btnTokenHelp.setAttribute("aria-expanded", String(opening));
     });
   }
 
@@ -299,6 +324,7 @@ function bindTopbarAndActions() {
       state.token = entered;
       saveStoredToken(entered);
       if (dom.tokenHelpHint) dom.tokenHelpHint.classList.add("hidden");
+      if (dom.btnTokenHelp) dom.btnTokenHelp.setAttribute("aria-expanded", "false");
       await bootstrapSession();
       if (state.activeTab === "system" && state.token) refreshSystemOps(handleUnauthorized);
     });
@@ -371,12 +397,16 @@ function bindTopbarAndActions() {
         dom.panicConfirmText.textContent = `Close ${posCount} open position(s) at market and cancel ${ordCount} open order(s)?`;
       }
       dom.panicConfirmBar.classList.remove("hidden");
+      if (dom.btnPanicCancel && typeof dom.btnPanicCancel.focus === "function") {
+        dom.btnPanicCancel.focus();
+      }
     });
   }
 
   if (dom.btnPanicCancel) {
     dom.btnPanicCancel.addEventListener("click", () => {
       if (dom.panicConfirmBar) dom.panicConfirmBar.classList.add("hidden");
+      if (dom.btnPanic && typeof dom.btnPanic.focus === "function") dom.btnPanic.focus();
     });
   }
 
@@ -451,13 +481,29 @@ function bindTopbarAndActions() {
       if (isSetupRestarting()) return;
       if (dom.tokenHelpHint && !dom.tokenHelpHint.classList.contains("hidden")) {
         dom.tokenHelpHint.classList.add("hidden");
+        if (dom.btnTokenHelp) dom.btnTokenHelp.setAttribute("aria-expanded", "false");
       }
       closeConfigDrawer();
       closeSetupModal();
       closeStopsModal();
       closeMobileNav();
-      if (dom.panicConfirmBar) dom.panicConfirmBar.classList.add("hidden");
-      if (dom.wsLatencyPopover) dom.wsLatencyPopover.classList.add("hidden");
+      if (dom.panicConfirmBar && !dom.panicConfirmBar.classList.contains("hidden")) {
+        const panicFocused = dom.panicConfirmBar.contains(document.activeElement);
+        dom.panicConfirmBar.classList.add("hidden");
+        if (panicFocused && dom.btnPanic && typeof dom.btnPanic.focus === "function") {
+          dom.btnPanic.focus();
+        }
+      }
+      if (dom.wsLatencyPopover && !dom.wsLatencyPopover.classList.contains("hidden")) {
+        const popFocused = dom.wsLatencyPopover.contains(document.activeElement);
+        dom.wsLatencyPopover.classList.add("hidden");
+        if (dom.btnWsTelemetry) {
+          dom.btnWsTelemetry.setAttribute("aria-expanded", "false");
+          if (popFocused && typeof dom.btnWsTelemetry.focus === "function") {
+            dom.btnWsTelemetry.focus();
+          }
+        }
+      }
       return;
     }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
