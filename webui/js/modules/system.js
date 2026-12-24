@@ -155,7 +155,7 @@ function renderReadinessScorecard(data) {
     const badge = document.createElement("span");
     badge.className =
       "badge " + (st === "PASS" ? "badge-running" : st === "WARN" ? "badge-warn" : "badge-fail");
-    badge.textContent = `${st} · ${chk.weight ?? 0}`;
+    badge.textContent = `${st} · ${chk.weight ? chk.weight : "gate"}`;
 
     top.append(nameEl, badge);
 

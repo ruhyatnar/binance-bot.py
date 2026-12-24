@@ -51,6 +51,7 @@ Penjelasan lengkap matriks, isolasi database/lock, dan readiness gate tersedia d
 | `./venv/bin/python main.py download-data` | Mengunduh klines historis publik ke `data/market_history.db`. |
 | `./venv/bin/python -m scripts.backtest --help` | Backtest historis, intra-bar detail TF, WFO, Monte Carlo, dan DSR. |
 | `./venv/bin/python -m scripts.strategy_research --help` | Screen strategi harian/4h ter-preregistrasi dengan holdout 30% dan uji friksi. |
+| `./venv/bin/python -m scripts.validate_strategy` | Uji walk-forward konfigurasi strategi saat ini; wajib lulus sebelum Live Mainnet bisa membuka posisi. |
 | `./venv/bin/python -m scripts.soak_watchdog --help` | Pemantau soak paper/shadow jangka panjang via HTTP API. |
 
 Detail opsi lengkap, REST API, WebSocket, Telegram RPC, dan `systemd` tersedia di [Panduan Operasional](docs/OPERATIONS.md).
