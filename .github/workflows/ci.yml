@@ -45,6 +45,51 @@ jobs:
       - name: Check WebUI JS syntax
         run: npm run check:js
 
+  test-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      # playwright.config.ts starts the offline test server with ./venv/bin/python
+      - name: Install runtime dependencies
+        run: |
+          python -m venv venv
+          venv/bin/pip install -r requirements.txt
+
+      # Playwright 1.65 is no longer tested on Node 20
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install Playwright and Chromium
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run browser tests
+        run: npm run test:e2e -- --reporter=list,html
+
+      - name: Upload failure report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
   test-ml:
     runs-on: ubuntu-latest
 
