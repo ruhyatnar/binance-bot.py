@@ -114,22 +114,23 @@ def check_port_available(host: str, port: int | None) -> tuple[bool, str]:
         sock.close()
 
 
-def check_api_key_restrictions(client: BinanceRestClient, *, is_testnet: bool) -> tuple[bool, str]:
-    """Check Mainnet API key restrictions when supported by the SDK (fail if withdrawals enabled)."""
+def check_api_key_restrictions(
+    client: BinanceRestClient, *, is_testnet: bool, has_api_key: bool = True
+) -> tuple[bool, str]:
+    """Fail on Mainnet unless Binance confirms withdrawals are disabled for the API key."""
     if is_testnet:
         return True, "skipped on testnet"
-    rest_api = getattr(getattr(client, "client", None), "rest_api", None)
-    fn = getattr(rest_api, "get_api_key_permission", None)
-    if not callable(fn):
-        return True, "skipped (SDK does not expose apiRestrictions)"
-    resp = fn(recv_window=client.recv_window_ms)
-    data = resp.data() if hasattr(resp, "data") and callable(resp.data) else resp
-    if hasattr(data, "to_dict") and callable(data.to_dict):
-        data = data.to_dict()
-    if not isinstance(data, dict):
-        return True, "skipped (unexpected apiRestrictions payload)"
-    if bool(data.get("enableWithdrawals") or data.get("enable_withdrawals")):
+    if not has_api_key:
+        return True, "skipped (no API key configured)"
+    # binance-sdk-spot has no wallet methods, so sign the /sapi request through its generic sender.
+    data = client.client.rest_api.send_signed_request(
+        "/sapi/v1/account/apiRestrictions", "GET", {"recvWindow": client.recv_window_ms}
+    ).data()
+    enabled = data.get("enableWithdrawals") if isinstance(data, dict) else None
+    if enabled is True:
         return False, "API key has withdrawals enabled; disable withdrawals immediately"
+    if enabled is not False:
+        return False, "could not verify withdrawal permission (unexpected apiRestrictions payload)"
     return True, "withdrawals disabled"
 
 
@@ -219,7 +220,9 @@ def run_doctor(
             else:
                 results.append(("rest_ping", True, f"REST OK, clock offset {offset_ms}ms"))
             try:
-                perm_ok, perm_msg = check_api_key_restrictions(client, is_testnet=bool(cfg.exchange.testnet))
+                perm_ok, perm_msg = check_api_key_restrictions(
+                    client, is_testnet=bool(cfg.exchange.testnet), has_api_key=bool(api_key)
+                )
                 results.append(("api_key_restrictions", perm_ok, perm_msg))
             except Exception as exc:
                 detail = _redact_secrets(f"{type(exc).__name__}: {exc}", api_key, api_secret, admin_token)

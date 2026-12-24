@@ -334,7 +334,7 @@ Opsi `main.py download-data` (`core/history_store.py`):
 
 ### Skrip Diagnostik & Drift
 
-- `scripts/doctor.py`: `--config`, `--env`, `--env-example`, `--max-clock-offset-ms` (default `1000`), `--skip-rest`, `--skip-port`.
+- `scripts/doctor.py`: `--config`, `--env`, `--env-example`, `--max-clock-offset-ms` (default `1000`), `--skip-rest`, `--skip-port`. Pada Mainnet dengan API key terisi, `doctor` memanggil `GET /sapi/v1/account/apiRestrictions` dan **gagal** bila izin withdrawal aktif atau tidak dapat diverifikasi (dilewati di Testnet, tanpa API key, atau dengan `--skip-rest`).
 - `scripts/preflight_probe.py`: `--config`, `--env`, `--max-clock-offset-ms` (default `1000`).
 - `scripts/check_env_drift.py`: `--env` (default `.env`), `--example` (default `.env.example`).
 
