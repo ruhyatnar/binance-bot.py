@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock
 
+import pytest
+
 from binance_sdk_spot.websocket_streams.models import PartialBookDepthResponse
 
 from core.depth_manager import DepthCacheEngine
@@ -33,7 +35,7 @@ def test_orderbook_snapshot_includes_age_and_marks_missing_or_stale_book():
     e._on_depth("BTCUSDT", PAYLOAD)
     snapshot = e.get_orderbook_snapshot("BTCUSDT", now=e._last_update_ts["BTCUSDT"] + 0.5)
     assert snapshot.version == 1
-    assert snapshot.age_seconds == 0.5
+    assert snapshot.age_seconds == pytest.approx(0.5)
     assert not snapshot.stale
     assert e.get_orderbook_snapshot("BTCUSDT", now=e._last_update_ts["BTCUSDT"] + 1.1).stale
     missing = e.get_orderbook_snapshot("ETHUSDT", now=10.0)

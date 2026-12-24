@@ -112,6 +112,7 @@ const CONFIG_GROUPS = [
       "kelly_min_trades",
       "max_symbol_allocation_pct",
       "max_order_notional_usdt",
+      "max_total_exposure_usdt",
       "sl_mode",
       "stop_loss_pct",
       "take_profit_pct",

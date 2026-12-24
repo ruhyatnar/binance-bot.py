@@ -346,6 +346,18 @@ class RiskManager:
                     return True
         return False
 
+    def check_total_exposure(self, new_and_pending_usdt: Decimal) -> tuple[bool, Decimal]:
+        """Return ``(allowed, total)`` for open positions (at mid) plus new and pending buys.
+
+        ``risk.max_total_exposure_usdt <= 0`` disables the cap. Never consulted on exits.
+        """
+        cap = Decimal(str(getattr(self.config, "max_total_exposure_usdt", 0.0) or 0.0))
+        if cap <= _ZERO:
+            return True, _ZERO
+        open_usdt = self._get_cash_usdt_and_spot_mtm()[1]
+        total = Decimal(str(round(open_usdt, 8))) + new_and_pending_usdt
+        return total <= cap, total
+
     def can_open_position(
         self,
         symbol: str,
