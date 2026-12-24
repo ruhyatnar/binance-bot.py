@@ -1145,7 +1145,7 @@ def test_w4_6_readiness_shadow_soak_pnl_gate_and_mainnet_shadow_progress(tmp_pat
             db=mdb,
             executor=SimpleNamespace(filters=flt),
         )
-        assert len(res_neg["checks"]) == 8
+        assert len(res_neg["checks"]) == 9
         assert sum(c["weight"] for c in res_neg["checks"]) == 100
         cred_neg = next(c for c in res_neg["checks"] if c["id"] == "credentials")
         assert cred_neg["status"] == "FAIL"
@@ -1183,7 +1183,7 @@ def test_w4_6_readiness_shadow_soak_pnl_gate_and_mainnet_shadow_progress(tmp_pat
             db=mdb,
             executor=SimpleNamespace(filters=flt),
         )
-        assert len(res_shadow["checks"]) == 8
+        assert len(res_shadow["checks"]) == 9
         cred_shadow = next(c for c in res_shadow["checks"] if c["id"] == "credentials")
         assert cred_shadow["status"] == "PASS"
         assert "3/30" in cred_shadow["detail"]

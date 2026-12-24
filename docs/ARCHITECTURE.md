@@ -44,7 +44,7 @@ Untuk panduan instalasi, konfigurasi, endpoint REST/WebSocket, WebUI, Telegram R
 | `core/notifier.py` | `NotifierManager`, `TelegramProvider`, `DiscordProvider`, `WebhookProvider`, serta `validate_webhook_url()`: pengiriman notifikasi sinkron/asinkron dengan cooldown per event, redaksi token, dan proteksi SSRF ketat (HTTPS publik saja, tanpa redirect). |
 | `core/paper_broker.py` | `PaperExecutionBroker` & `PaperRestProxy`: simulator broker lokal polimorfik (mengimplementasikan kontrak `SpeedExecutionEngine` + proxy REST) memakai orderbook L2 live, simulasi latency & maker/taker fee, lock saldo, fill `LIMIT`/`STOP_LOSS_LIMIT` berbasis depth tick, serta persistensi dompet di `risk_state` (`paper_wallet_v1`). |
 | `core/rate_limiter.py` | `WeightGovernor` (kuota 1 menit dengan *priority lane* `high` vs `normal` dan sinkronisasi header `X-MBX-USED-WEIGHT-1M`) serta `OrderCountTracker` (kuota rolling 10 detik dan 1 menit pada soft limit 80%). |
-| `core/readiness.py` | `evaluate_production_readiness()`: evaluator skor kesiapan operasional 8 check (0–100, status `READY`/`CAUTION`/`BLOCKED`) beserta verifikasi statistik soak shadow untuk Hard Readiness Arming Gate. |
+| `core/readiness.py` | `evaluate_production_readiness()`: evaluator skor kesiapan operasional 9 check (0–100, status `READY`/`CAUTION`/`BLOCKED`) beserta verifikasi statistik soak shadow untuk Hard Readiness Arming Gate. |
 | `core/rest_client.py` | `BinanceRestClient`: pembungkus `binance-sdk-spot` REST API dengan konversi model Pydantic ke plain dict/list, rate governor, fail-fast HTTP 418, backoff HTTP 429 (`Retry-After`), deteksi clock drift `-1021`, dan retry terbatas khusus operasi baca transient (`5xx`/network). |
 | `core/risk_manager.py` | `RiskManager`: seluruh guard pra-entry (daily max loss MTM, daily profit lock, max open positions, max trades/day, pair lock, pair daily quarantine, UTC session window, BTC crash guard fail-closed, loss streak pause, rolling drawdown, CUSUM pause, symbol cooldown), position sizing (`fixed`, `fixed_fractional`/`risk_based`, `volatility_targeted`, `fractional_kelly`), serta kalkulasi proteksi TP/SL. |
 | `core/state.py` | `SystemState`: store runtime thread-safe berbasis `RLock` dengan copy-on-write, pelacakan versi per section (`meta`, `balances`, `symbols`, `positions`, `open_orders`, `diagnostics`, `screener`, `depth`, `candles`, `config`), `snapshot_readonly()`, `build_delta()`, dan listener wakeup WebSocket. |
@@ -238,7 +238,7 @@ use_paper_broker = (not ex_testnet and rk_paper) or (ex_testnet and rk_paper and
 
 ## 6. Hard Readiness Arming Gate
 
-`core/readiness.py` (`evaluate_production_readiness`) menghitung skor 0–100 dari **8 pemeriksaan berbobot**:
+`core/readiness.py` (`evaluate_production_readiness`) menghitung skor 0–100 dari **9 pemeriksaan** (8 berbobot + 1 gerbang wajib berbobot 0):
 
 | ID Check | Nama | Bobot | Kriteria `PASS` / `WARN` / `FAIL` |
 |---|---|---|---|
@@ -250,6 +250,9 @@ use_paper_broker = (not ex_testnet and rk_paper) or (ex_testnet and rk_paper and
 | `credentials` | Exchange Credentials | 10 | Pada mode exchange non-shadow: wajib API key valid + HMAC secret atau file Ed25519 (`FAIL` jika tidak ada). Pada **Live Mainnet** dengan `min_shadow_soak_trades > 0`: membaca `shadow_db_path` (read-only), mewajibkan jumlah trade tertutup `>= min_shadow_soak_trades` **dan** total realized net PnL soak **`> 0.0` USDT** (jika kurang atau `<= 0` -> `FAIL`). |
 | `sqlite_backup` | SQLite Backup Freshness | 10 | Memeriksa `data/backups/shadow` (untuk DB shadow) atau `data/backups` (untuk DB reguler): `PASS` jika snapshot terbaru `<= 24 jam`, `WARN` jika `> 24 jam` atau belum ada backup. |
 | `notifications` | Outbound Alerting | 10 | `PASS` jika Telegram (`bot_token` + `chat_id`), Discord webhook, atau Alert webhook terkonfigurasi; `WARN` jika belum ada. |
+| `strategy_validation` | Out-of-Sample Validation | 0 | Gerbang wajib, hanya di **Live Mainnet**: `FAIL` kecuali `data/reports/strategy_validation.json` menyatakan lulus untuk semua simbol, cocok dengan konfigurasi saat ini, berumur `<= 90 hari`, dan mencakup `>= 180 hari` data. `FAIL` juga bila `screener.enabled=true`. Di mode lain selalu `PASS`. |
+
+Laporan validasi dibuat dengan `python -m scripts.validate_strategy` (klines publik, tanpa order). Konfigurasi diuji apa adanya (tanpa pencarian parameter) lewat walk-forward 4 lipatan, fee minimal 0,1%/sisi, slippage minimal 5 bps, dan setiap simbol wajib lolos `evaluate_validation_gate()`. Laporan terikat pada hash `strategy`, setting `risk` yang menentukan entry/exit (bukan ukuran order), daftar simbol, serta kode `scanner.py`/`filters.py`/`indicators.py`/`trade_policy.py`; perubahan salah satunya membatalkan laporan. Ini pagar pengaman, bukan perlindungan terhadap file yang diedit manual. Replay memakai close bar, sehingga hanya mendekati scanner live berbasis tick, dan hitungan soak shadow belum terikat pada hash ini.
 
 Aturan status keseluruhan:
 - **`BLOCKED`**: ada minimal 1 check berstatus `FAIL` **atau** total skor `< 50` (`live_arming_allowed = false`).

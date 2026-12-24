@@ -175,7 +175,7 @@ def test_rate_limiter_snapshots_and_readiness_scorecard(tmp_path):
     )
     assert ready["status"] == "READY"
     assert ready["score"] == 100
-    assert len(ready["checks"]) == 8
+    assert len(ready["checks"]) == 9
 
     # Missing signing secret on live testnet paper (non-local broker) triggers BLOCKED
     no_secret_cfg = _make_cfg(tmp_path, binance_api_secret="")
@@ -344,7 +344,7 @@ def test_fase4_ops_locks_reconcile_backups_hardening_and_backtest_compare_api(tm
         r_rdy = client.get("/api/v1/system/readiness", headers=headers)
         assert r_rdy.status_code == 200
         assert 0 <= r_rdy.json()["score"] <= 100
-        assert len(r_rdy.json()["checks"]) == 8
+        assert len(r_rdy.json()["checks"]) == 9
 
         r_hrd = client.get("/api/v1/system/hardening", headers=headers)
         assert r_hrd.status_code == 200

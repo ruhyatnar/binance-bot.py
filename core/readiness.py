@@ -1,4 +1,4 @@
-"""Production readiness 8-check weighted scorecard evaluator."""
+"""Production readiness 9-check weighted scorecard evaluator."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Optional
 import urllib.parse
+
+from core.validation_report import check_validation_report
 
 
 def _query_shadow_soak_stats(shadow_db: Path) -> tuple[int, float]:
@@ -72,8 +74,9 @@ def evaluate_production_readiness(
     executor: Any = None,
     rest_client: Any = None,
     backup_dir: Optional[str | Path] = None,
+    validation_report: Optional[str | Path] = None,
 ) -> dict[str, Any]:
-    """Compute an 8-check 0-100 operational readiness scorecard."""
+    """Compute a 9-check 0-100 operational readiness scorecard."""
     checks: list[dict[str, Any]] = []
 
     def _add(cid: str, label: str, status: str, weight: int, detail: str) -> None:
@@ -306,6 +309,13 @@ def evaluate_production_readiness(
         _add("notifications", "Outbound Alerting", "PASS", 10, "Telegram or Webhook active")
     else:
         _add("notifications", "Outbound Alerting", "WARN", 10, "No alert channel configured")
+
+    # 9. Out-of-sample strategy validation: a hard gate on Live Mainnet, weight 0 so the score is unchanged
+    if is_live_mainnet:
+        ok, detail = check_validation_report(config, validation_report)
+        _add("strategy_validation", "Out-of-Sample Validation", "PASS" if ok else "FAIL", 0, detail)
+    else:
+        _add("strategy_validation", "Out-of-Sample Validation", "PASS", 0, "Not required outside Live Mainnet")
 
     mult = {"PASS": 1.0, "WARN": 0.55, "FAIL": 0.0}
     total_w = sum(c["weight"] for c in checks) or 100

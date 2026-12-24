@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from datetime import datetime, timezone
+import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -20,6 +22,7 @@ from core.database import DatabaseManager
 from core.executor import OrderLifecycleManager
 from core.filters import SymbolFilterCache, SymbolFilters
 from core.readiness import evaluate_production_readiness
+from core.validation_report import strategy_fingerprint
 from core.risk_manager import RiskManager
 from core.state import SystemState
 from strategy.drift_monitor import CusumDriftMonitor
@@ -226,7 +229,7 @@ def test_hard_readiness_arming_gate_blocks_live_mainnet_only(tmp_path: Path) -> 
     executor = OrderLifecycleManager(live_bad_cfg, ws, MagicMock(), filters, db, rm, state)
 
     rdy_bad = evaluate_production_readiness(config=live_bad_cfg, state=state, db=db, executor=executor, backup_dir=bdir)
-    assert len(rdy_bad["checks"]) == 8
+    assert len(rdy_bad["checks"]) == 9
     assert rdy_bad["status"] == "BLOCKED"
     assert rdy_bad["live_arming_allowed"] is False
     # open_position refuses live execution even when armed_for_live_orders=True!
@@ -264,7 +267,17 @@ def test_hard_readiness_arming_gate_blocks_live_mainnet_only(tmp_path: Path) -> 
         sdb.close_position(pid, realized_pnl=1.0, exit_reason="take_profit")
     sdb.close()
 
-    rdy_ok = evaluate_production_readiness(config=live_soak_cfg, state=state, db=db, executor=executor, backup_dir=bdir)
+    report = tmp_path / "validation.json"
+    report.write_text(json.dumps({
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "fingerprint": strategy_fingerprint(live_soak_cfg),
+        "days": 365,
+        "passed": True,
+        "symbols": {"BTCUSDT": {"gate": {"passed": True}}},
+    }))
+    rdy_ok = evaluate_production_readiness(
+        config=live_soak_cfg, state=state, db=db, executor=executor, backup_dir=bdir, validation_report=report
+    )
     assert rdy_ok["status"] != "BLOCKED"
     assert rdy_ok["live_arming_allowed"] is True
     db.close()
