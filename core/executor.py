@@ -111,6 +111,8 @@ class OrderLifecycleManager:
         self._lock = threading.RLock()
         self._tracked_orders: dict[int, dict[str, Any]] = {}
         self._pending_entries: dict[str, dict[str, Any]] = {}
+        # Quote size of each buy; outlives the pending entry until its position exists.
+        self._buy_reservations: dict[str, Decimal] = {}
         self._early_buy_reports: OrderedDict[int, tuple[float, dict[str, Any]]] = OrderedDict()
         self._pending_retry_after: dict[str, float] = {}
         self._in_flight_symbols: set[str] = set()
@@ -790,6 +792,7 @@ class OrderLifecycleManager:
                     "status": status,
                 }
                 self._pending_entries[sym] = pending_entry
+                self._buy_reservations[sym] = target_quote
                 self._tracked_orders[oid_int] = tracked
                 self.state.upsert_order(oid_int, tracked)
                 restored_pending += 1
@@ -1392,6 +1395,29 @@ class OrderLifecycleManager:
             with self._lock:
                 self._in_flight_symbols.discard(sym)
 
+    def _exposure_allows(self, sym: str, quote_usdt: Decimal) -> bool:
+        """True if buying ``quote_usdt`` of ``sym`` stays within the aggregate exposure cap."""
+        if float(getattr(self.config.risk, "max_total_exposure_usdt", 0.0) or 0.0) <= 0:
+            return True
+        with self._lock:
+            committed = quote_usdt
+            for other in self._in_flight_symbols | set(self._pending_entries):
+                if other == sym or self.state.get_position(other) is not None:
+                    continue
+                entry = self._pending_entries.get(other)
+                committed += _to_decimal(
+                    entry.get("target_quote_usdt") if entry else self._buy_reservations.get(other)
+                )
+            allowed, total = self.risk_manager.check_total_exposure(committed)
+        if not allowed:
+            logger.info(
+                "Skipping buy for %s: exposure %.2f would exceed max_total_exposure_usdt=%s",
+                sym,
+                total,
+                self.config.risk.max_total_exposure_usdt,
+            )
+        return allowed
+
     def open_position(
         self,
         symbol: str,
@@ -1649,6 +1675,9 @@ class OrderLifecycleManager:
             arr_mid_dec, spread_bps_val = self._current_depth_snapshot(sym)
             if arr_mid_dec is None or arr_mid_dec <= _ZERO:
                 arr_mid_dec = mid_dec
+            if not self._exposure_allows(sym, quote_qty):
+                return None
+            self._buy_reservations[sym] = quote_qty
             self._in_flight_symbols.add(sym)
 
         try:
@@ -2110,7 +2139,7 @@ class OrderLifecycleManager:
             )
             valid_fb, _ = self.filters.is_valid_order(sym, ref_price, est_rem_qty, order_type="MARKET")
             slip_ok, _ = self._check_pre_trade_slippage(sym, rem_quote)
-            if valid_fb and slip_ok:
+            if valid_fb and slip_ok and self._exposure_allows(sym, total_quote + rem_quote):
                 try:
                     fb_arr_mid, fb_spread = self._current_depth_snapshot(sym)
                     if fb_arr_mid is None:
@@ -2379,6 +2408,22 @@ class OrderLifecycleManager:
                 new_price = self._compute_limit_buy_price(sym, ref_price, post_only=post_only)
                 known_filled = entry["prior_executed_qty"] + entry["current_executed_qty"]
                 remaining_qty = self.filters.round_qty(sym, max(_ZERO, entry["target_qty"] - known_filled))
+                if float(getattr(self.config.risk, "max_total_exposure_usdt", 0.0) or 0.0) > 0:
+                    # A reprice is a new buy: re-check the cap and never pay above the reserved quote.
+                    if not self._exposure_allows(sym, entry["target_quote_usdt"]):
+                        outcome = self._cancel_and_settle_pending(
+                            sym,
+                            entry,
+                            allow_market_fallback=False,
+                            ref_price=ref_price,
+                            reason="total_exposure_cap",
+                        )
+                        if outcome in summary:
+                            summary[outcome] += 1
+                        continue
+                    spent = entry["prior_quote_qty"] + entry["current_quote_qty"]
+                    affordable = max(_ZERO, entry["target_quote_usdt"] - spent) / new_price
+                    remaining_qty = min(remaining_qty, self.filters.round_qty(sym, affordable))
                 rem_valid, _ = self.filters.is_valid_order(sym, new_price, remaining_qty)
                 if not rem_valid:
                     outcome = self._cancel_and_settle_pending(

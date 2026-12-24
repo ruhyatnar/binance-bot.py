@@ -20,7 +20,7 @@ Tracking issue: #2. Work package: #3 (WP0), #4 (WP1), #5 (WP2), #6 (WP3), #7 (WP
    - `scripts/doctor.py`: pemeriksaan izin API key Mainnet (`apiRestrictions` / `enableWithdrawals` wajib off; menutup gap #12).
    - `scripts/restore_db.py` + `tests/test_restore_db.py`: CLI restore SQLite aman dengan `PRAGMA quick_check` dan atomic replace (memulai penutupan gap #17).
 2. **Sisa gap non-ML prioritas tinggi dari [ML_IMPLEMENTATION_NOTES.md](ML_IMPLEMENTATION_NOTES.md) (PR terpisah sebelum WP7 / Live):**
-   - **Eksposur agregat portofolio (gap #1, prasyarat WP7):** tambahkan batas eksposur/open risk agregat total di `core/risk_manager.py`.
+   - **Eksposur agregat portofolio (gap #1, prasyarat WP7):** batas eksposur (notional) agregat total tersedia via `risk.max_total_exposure_usdt` (default `0.0` = nonaktif, perlu ditinjau operator). Batas *open risk* (jarak ke stop) agregat belum ada.
    - **State machine posisi/order eksplisit (gap #2):** audit dan eksplisitkan status `unknown/reconciliation_required` di `core/executor.py`.
    - **Pemisahan key Testnet vs Mainnet (gap #13):** validasi eksplisit tipe key terhadap mode `exchange.testnet`.
    - **Fault-injection suite menyeluruh (gap #9, prasyarat WP7):** uji WS reconnect, partial fill, cancel race, dan protective stop secara terpadu.

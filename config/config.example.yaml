@@ -97,6 +97,7 @@ risk:
   paper_trading: true
   armed_for_live_orders: false
   max_order_notional_usdt: 100.0
+  max_total_exposure_usdt: 0.0 # cap on open positions + pending buys in USDT; 0 = off
   enable_order_test_preflight: true
   btc_crash_drop_pct: 3.0
   btc_crash_window_seconds: 900
