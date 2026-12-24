@@ -8,7 +8,7 @@ Tracking issue: #2. Work package: #3 (WP0), #4 (WP1), #5 (WP2), #6 (WP3), #7 (WP
 
 | Track | Status | Fokus & Kondisi Saat Ini |
 |---|---|---|
-| **Track A — Operational Stability** | **ACTIVE** | Batch hardening G1 sudah masuk `main` (`4c6b0f3`), tetapi cek izin API key belum berfungsi (gap #12 masih terbuka). Fokus: menutup gap #12 dan sisa gap non-ML prioritas tinggi dari [ML_IMPLEMENTATION_NOTES.md](ML_IMPLEMENTATION_NOTES.md). |
+| **Track A — Operational Stability** | **ACTIVE** | Batch hardening G1 sudah masuk `main` (`4c6b0f3`), dan cek izin API key (gap #12) sudah diperbaiki. Fokus: menutup sisa gap non-ML prioritas tinggi dari [ML_IMPLEMENTATION_NOTES.md](ML_IMPLEMENTATION_NOTES.md). |
 | **Track B — ML Research Decision Gate** | **PAUSED (`G3 STOP`)** | WP0–WP3 **DONE**; G2 ADR **ACCEPTED (2026-12-22)**. Evaluasi pasar riil **G3-v1 & G3-v2 berakhir `STOP`** (holdout `2026-11-14T17:59:59.999Z -> 2026-12-20T14:14:59.999Z` **SPENT**, `prior_trials = 6` kumulatif). WP4–WP8 **BLOCKED / DEFERRED** sampai ada hipotesis sinyal lebih kuat + fresh holdout + model lolos `APPROVED_FOR_SHADOW`. **Dilarang menghubungkan `ml/` ke runtime sebelum `APPROVED_FOR_SHADOW`.** |
 | **Track C — Live / Paper Readiness** | **FUTURE (BLOCKED)** | Menunggu penyelesaian Track A + strategi tervalidasi out-of-sample (strategi non-ML atau kandidat ML yang lolos G3/G4) + persetujuan eksplisit operator (G5) dan review keamanan independen (WP8). |
 
@@ -17,10 +17,9 @@ Tracking issue: #2. Work package: #3 (WP0), #4 (WP1), #5 (WP2), #6 (WP3), #7 (WP
 1. **Batch hardening G1 (sudah di `main` via `4c6b0f3`; diverifikasi ulang terhadap `ea2e714`):**
    - **`DONE` (gap #5):** upward jitter pada REST retry/backoff di `core/rest_client.py`, diuji di `tests/test_rest_retry_and_ws_stale.py`. Jika server mengirim `Retry-After`, nilai itu dipakai tanpa jitter.
    - **`DONE` dengan batasan (gap #10):** `main.py` set `system_state.is_running = False` bila startup balance sync / position reconciliation melempar exception. Belum ada test langsung untuk jalur ini; `/resume` Telegram dapat mengaktifkan entry lagi tanpa reconcile ulang; kegagalan recheck/probe per simbol di dalam reconcile hanya dicatat sebagai warning.
-   - **`OPEN` (gap #12):** `check_api_key_restrictions` di `scripts/doctor.py` mencari `rest_api.get_api_key_permission`, yang tidak ada di `binance-sdk-spot==15.1.0`. Pada Mainnet hasilnya selalu `PASS` dengan pesan `skipped (SDK does not expose apiRestrictions)`, sehingga izin withdrawal **tidak pernah diperiksa**. Belum ada test. Sampai diperbaiki, operator harus memeriksa izin key secara manual di Binance.
+   - **`DONE` (gap #12):** `scripts/doctor.py` memanggil `GET /sapi/v1/account/apiRestrictions` lewat `send_signed_request` SDK (versi `4c6b0f3` sebelumnya tidak pernah memeriksa apa pun) dan gagal bila withdrawal aktif atau tidak dapat diverifikasi; diuji di `tests/test_doctor_api_key.py`.
    - **`DONE` (gap #17, sebagian):** `scripts/restore_db.py` (`PRAGMA quick_check`, atomic replace) + `tests/test_restore_db.py`. Prosedur dan drill restore belum didokumentasikan.
 2. **Sisa gap non-ML prioritas tinggi dari [ML_IMPLEMENTATION_NOTES.md](ML_IMPLEMENTATION_NOTES.md) (PR terpisah sebelum WP7 / Live):**
-   - **Cek izin API key Mainnet (gap #12):** panggil endpoint `apiRestrictions` dengan cara yang benar-benar tersedia, gagalkan `doctor` bila tidak bisa diverifikasi atau withdrawal aktif, dan tambahkan test.
    - **Eksposur agregat portofolio (gap #1, prasyarat WP7):** batas eksposur (notional) agregat total tersedia via `risk.max_total_exposure_usdt` (default `0.0` = nonaktif, perlu ditinjau operator). Batas *open risk* (jarak ke stop) agregat belum ada.
    - **State machine posisi/order eksplisit (gap #2):** audit dan eksplisitkan status `unknown/reconciliation_required` di `core/executor.py`.
    - **Pemisahan key Testnet vs Mainnet (gap #13):** validasi eksplisit tipe key terhadap mode `exchange.testnet`.
