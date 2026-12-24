@@ -91,7 +91,7 @@ Do not retune these rules on 2024 to 2026. If any of them is followed up, run it
 
 ## 3. Should the readiness gate require an out-of-sample pass?
 
-**Recommendation: yes.** This does not depend on the results above. `core/readiness.py` is not changed here.
+**Recommendation: yes.** This does not depend on the results above. Status: points 1 and 2 below were implemented separately in PR #16; point 3 is still open. The description of the gate that follows is as it was before that change.
 
 What the gate checks today:
 
