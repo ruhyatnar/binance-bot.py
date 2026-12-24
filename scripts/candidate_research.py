@@ -23,6 +23,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from core import history_store
 from core.history_store import HistoricalKlineStore, interval_to_ms
 from scripts import strategy_research as sr
 from strategy.validation import deflated_sharpe_ratio
@@ -234,6 +235,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cache-db", default="data/market_history.db")
     parser.add_argument("--output", type=Path, default=Path("data/reports/candidate_research.json"))
     args = parser.parse_args(argv)
+
+    # Binance's market-data-only host. api.binance.com answers HTTP 451 in some regions,
+    # which the shared fetcher does not fall back from.
+    history_store._MAINNET_PUBLIC_KLINE_BASES = ("https://data-api.binance.vision",)
 
     report: dict[str, Any] = {}
     with HistoricalKlineStore(args.cache_db) as store:
