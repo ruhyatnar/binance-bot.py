@@ -351,7 +351,7 @@ test.describe("WebUI Modular SPA, Smoothness & Live Config E2E", () => {
     await expect(page.locator("#system-readiness-panel")).toBeVisible();
     await expect(page.locator("#readiness-score-badge")).toContainText(/\/\s*100/);
     await expect(page.locator("#readiness-status-badge")).toContainText(/READY|CAUTION|BLOCKED/);
-    await expect(page.locator("#readiness-checks-grid .readiness-card")).toHaveCount(8);
+    await expect(page.locator("#readiness-checks-grid .readiness-card")).toHaveCount(9);
 
     // Go-Live Checklist interactive toggle + cleanup
     const firstCheck = page.locator('#golive-checklist input[type="checkbox"]').first();
