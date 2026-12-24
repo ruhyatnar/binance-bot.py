@@ -8,24 +8,25 @@ Tracking issue: #2. Work package: #3 (WP0), #4 (WP1), #5 (WP2), #6 (WP3), #7 (WP
 
 | Track | Status | Fokus & Kondisi Saat Ini |
 |---|---|---|
-| **Track A — Operational Stability** | **ACTIVE** | Menyelesaikan batch hardening G1 yang sedang berjalan (`core/rest_client.py`, `main.py`, `scripts/doctor.py`, `scripts/restore_db.py` + test) serta menutup sisa gap non-ML prioritas tinggi dari [ML_IMPLEMENTATION_NOTES.md](ML_IMPLEMENTATION_NOTES.md). |
+| **Track A — Operational Stability** | **ACTIVE** | Batch hardening G1 sudah masuk `main` (`4c6b0f3`), tetapi cek izin API key belum berfungsi (gap #12 masih terbuka). Fokus: menutup gap #12 dan sisa gap non-ML prioritas tinggi dari [ML_IMPLEMENTATION_NOTES.md](ML_IMPLEMENTATION_NOTES.md). |
 | **Track B — ML Research Decision Gate** | **PAUSED (`G3 STOP`)** | WP0–WP3 **DONE**; G2 ADR **ACCEPTED (2026-12-22)**. Evaluasi pasar riil **G3-v1 & G3-v2 berakhir `STOP`** (holdout `2026-11-14T17:59:59.999Z -> 2026-12-20T14:14:59.999Z` **SPENT**, `prior_trials = 6` kumulatif). WP4–WP8 **BLOCKED / DEFERRED** sampai ada hipotesis sinyal lebih kuat + fresh holdout + model lolos `APPROVED_FOR_SHADOW`. **Dilarang menghubungkan `ml/` ke runtime sebelum `APPROVED_FOR_SHADOW`.** |
 | **Track C — Live / Paper Readiness** | **FUTURE (BLOCKED)** | Menunggu penyelesaian Track A + strategi tervalidasi out-of-sample (strategi non-ML atau kandidat ML yang lolos G3/G4) + persetujuan eksplisit operator (G5) dan review keamanan independen (WP8). |
 
 ### Track A — Operational Stability (Active)
 
-1. **Batch hardening G1 berjalan (review, uji, dan commit):**
-   - `core/rest_client.py` + `tests/test_rest_retry_and_ws_stale.py`: upward jitter pada REST retry/backoff (menutup gap #5).
-   - `main.py`: blokir entry otomatis (`system_state.is_running = False`) saat startup balance sync / position reconciliation gagal (menutup gap #10).
-   - `scripts/doctor.py`: pemeriksaan izin API key Mainnet (`apiRestrictions` / `enableWithdrawals` wajib off; menutup gap #12).
-   - `scripts/restore_db.py` + `tests/test_restore_db.py`: CLI restore SQLite aman dengan `PRAGMA quick_check` dan atomic replace (memulai penutupan gap #17).
+1. **Batch hardening G1 (sudah di `main` via `4c6b0f3`; diverifikasi ulang terhadap `ea2e714`):**
+   - **`DONE` (gap #5):** upward jitter pada REST retry/backoff di `core/rest_client.py`, diuji di `tests/test_rest_retry_and_ws_stale.py`. Jika server mengirim `Retry-After`, nilai itu dipakai tanpa jitter.
+   - **`DONE` dengan batasan (gap #10):** `main.py` set `system_state.is_running = False` bila startup balance sync / position reconciliation melempar exception. Belum ada test langsung untuk jalur ini; `/resume` Telegram dapat mengaktifkan entry lagi tanpa reconcile ulang; kegagalan recheck/probe per simbol di dalam reconcile hanya dicatat sebagai warning.
+   - **`OPEN` (gap #12):** `check_api_key_restrictions` di `scripts/doctor.py` mencari `rest_api.get_api_key_permission`, yang tidak ada di `binance-sdk-spot==15.1.0`. Pada Mainnet hasilnya selalu `PASS` dengan pesan `skipped (SDK does not expose apiRestrictions)`, sehingga izin withdrawal **tidak pernah diperiksa**. Belum ada test. Sampai diperbaiki, operator harus memeriksa izin key secara manual di Binance.
+   - **`DONE` (gap #17, sebagian):** `scripts/restore_db.py` (`PRAGMA quick_check`, atomic replace) + `tests/test_restore_db.py`. Prosedur dan drill restore belum didokumentasikan.
 2. **Sisa gap non-ML prioritas tinggi dari [ML_IMPLEMENTATION_NOTES.md](ML_IMPLEMENTATION_NOTES.md) (PR terpisah sebelum WP7 / Live):**
+   - **Cek izin API key Mainnet (gap #12):** panggil endpoint `apiRestrictions` dengan cara yang benar-benar tersedia, gagalkan `doctor` bila tidak bisa diverifikasi atau withdrawal aktif, dan tambahkan test.
    - **Eksposur agregat portofolio (gap #1, prasyarat WP7):** batas eksposur (notional) agregat total tersedia via `risk.max_total_exposure_usdt` (default `0.0` = nonaktif, perlu ditinjau operator). Batas *open risk* (jarak ke stop) agregat belum ada.
    - **State machine posisi/order eksplisit (gap #2):** audit dan eksplisitkan status `unknown/reconciliation_required` di `core/executor.py`.
    - **Pemisahan key Testnet vs Mainnet (gap #13):** validasi eksplisit tipe key terhadap mode `exchange.testnet`.
    - **Fault-injection suite menyeluruh (gap #9, prasyarat WP7):** uji WS reconnect, partial fill, cancel race, dan protective stop secara terpadu.
    - **Runbook operator & restore drill (gap #17, #19):** dokumentasikan prosedur restore drill dan runbook per skenario (exchange outage, DB corrupt, key revoked) di [OPERATIONS.md](OPERATIONS.md).
-   - **CI & hygiene backlog (gap #15, #23, #24, ADR-0006):** tambahkan langkah `pip-audit` ke [.github/workflows/ci.yml](../.github/workflows/ci.yml), evaluasi `schema_version` untuk migrasi SQLite, susun threat model, dan (opsional jika disetujui manusia) aktifkan Ruff lint.
+   - **CI & hygiene backlog (gap #15, #23, #24, ADR-0006):** tambahkan langkah `pip-audit` ke [.github/workflows/ci.yml](../.github/workflows/ci.yml), evaluasi `schema_version` untuk migrasi SQLite, susun threat model, tinjau CVE-2026-92786 pada `lightgbm==4.7.0` (`pip-audit --strict` 2026-12-24; out-of-bounds write lewat file model buatan penyerang; header `requirements-ml.txt` masih menyatakan bersih per 2026-12-20), dan (opsional jika disetujui manusia) aktifkan Ruff lint.
 
 ### Track B — ML Research Decision Gate (Paused at G3 `STOP`)
 
@@ -33,6 +34,8 @@ Tracking issue: #2. Work package: #3 (WP0), #4 (WP1), #5 (WP2), #6 (WP3), #7 (WP
 - **WP1 (`DONE`):** kontrak `ml/schemas.py`, section config `ml` off-by-default/fail-closed, test statis larangan import, dan 7 draft ADR (`9832115`, `04e7417`).
 - **WP2 (`DONE`):** fitur kausal `ml/features.py`, dataset builder `ml/dataset.py`, `requirements-ml.txt`, CI job `test-ml`, dan spesifikasi [ML_STRATEGY.md](ML_STRATEGY.md) (`1b1cef1`).
 - **WP3 (`DONE`):** training walk-forward dengan purge/embargo, kalibrasi kronologis, DSR/B&H/regime evaluation, mirror Mainnet `data-api.binance.vision`, dan artefak G3-v1 (`5b71faf`, `cb45fdb`, `18e6a64`, `c1ffa85`).
+  - **Belum diimplementasikan dari spesifikasi WP3 (#6):** metrik ROC-AUC dan PR-AUC, serta pembanding strategi non-ML existing (gate hanya membandingkan no-trade, buy-and-hold, dan `logreg`). Lengkapi sebelum membuka kembali Track B. `metrics.json` dan `feature_schema.json` tidak ditulis terpisah; isinya ada di `metadata.json` / `report.json`.
+  - Artefak model dan data pasar tidak ada di git, sehingga angka G3 di bawah hanya tercatat di dokumen dan tidak dapat diverifikasi ulang dari repo.
 - **G3-v1 (`STOP` — holdout SPENT):** 180 hari Spot Mainnet `15m` (`BTCUSDT,SOLUSDT,XRPUSDT`, `v1_btc`, `models/spot_15m_h4_v1btc/g3-real-v1/`, SHA `5b71faf`) menghasilkan 0 kandidat `APPROVED_FOR_SHADOW` (`logreg` `RESEARCH_ONLY`, `hist_gb` & `lightgbm` `REJECTED`; 3 trial DSR terpakai). Holdout `2026-11-14T17:59:59.999Z -> 2026-12-20T14:14:59.999Z` berstatus **SPENT** untuk promosi WP4.
 - **G3-v2 (`STOP` — audit eksplorasi di holdout SPENT):** `models/spot_15m_h4_v1btc/g3-real-v2/` (SHA `5b71faf`, `class_weight=None` seragam, deadband simetris, `prior_trials=3`, `num_trials=6`) juga menghasilkan 0 kandidat `APPROVED_FOR_SHADOW` (`hist_gb` tersimpan dengan status `REJECTED`: val `1 trade`, `net_pnl=-0.2228`, `PF=0.0`, `DSR=0.0`; `lightgbm` & `logreg` `REJECTED`; seluruh kandidat `0 trades` di holdout). Total trial DSR kumulatif menjadi **`6`**.
 - **Syarat membuka kembali Track B (sebelum WP4):**
