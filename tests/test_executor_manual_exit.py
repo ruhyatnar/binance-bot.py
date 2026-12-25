@@ -131,7 +131,7 @@ def test_open_position_post_fill_failure_still_tracked(tmp_path: Path) -> None:
 def test_exec_report_protective_fill_closes_position(tmp_path: Path) -> None:
     db, state, _rest, _ws, ex, _ = _make_executor(tmp_path)
     with db:
-        pid = _seed(db, state, protective=777)
+        _seed(db, state, protective=777)
         seen = []
         ex.risk_manager.record_trade_result = lambda s, p: seen.append((s, p))
         ex.handle_execution_report({"i": 777, "s": "BTCUSDT", "S": "SELL", "o": "STOP_LOSS_LIMIT",
@@ -190,7 +190,7 @@ def test_panic_records_trade_result(tmp_path: Path) -> None:
 def test_reconcile_stale_zero_balance_rechecked(tmp_path: Path) -> None:
     db, state, rest, _ws, ex, _ = _make_executor(tmp_path)
     with db:
-        pid = _seed(db, state)
+        _seed(db, state)
         rest.get_account.side_effect = [
             {"balances": [{"asset": "BTC", "free": "0", "locked": "0"}]},
             {"balances": [{"asset": "BTC", "free": "0.01", "locked": "0"}]},

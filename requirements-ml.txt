@@ -1,6 +1,7 @@
 # Optional ML research/training dependencies (Python 3.11+).
 # Keep runtime core working without these packages installed.
-# Pinned exact versions tested and audited with `pip-audit --strict` (2026-12-20): No known vulnerabilities found.
+# Pinned exact versions tested and audited with `pip-audit --strict` (2026-12-25).
+# Known and accepted: lightgbm 4.7.0, CVE-2026-92786, no fixed release on PyPI (docs/THREAT_MODEL.md).
 # pyarrow is optional (Parquet export); CLI falls back to CSV when absent.
 numpy==2.4.6
 pandas==3.1.2

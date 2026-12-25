@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -37,6 +38,7 @@ from core.readiness import evaluate_production_readiness
 from core.rest_client import BinanceRestClient
 from core.risk_manager import RiskManager
 from core.state import SystemState
+from core.validation_report import strategy_fingerprint
 from core.telegram_rpc import TelegramRpcHandler
 from core.ws_client import SpeedExecutionEngine
 import main as main_module
@@ -345,6 +347,13 @@ def test_risk_manager_partial_legs_accumulate_and_flush_once(tmp_path: Path) -> 
         db.close()
 
 
+def _stamp_soak_trades(shadow_db_path: Path, cfg: AppConfig) -> None:
+    """Mark seeded shadow trades as produced by the strategy under test."""
+    with sqlite3.connect(shadow_db_path) as conn:
+        conn.execute("UPDATE positions SET strategy_hash = ?", (strategy_fingerprint(cfg),))
+    conn.close()
+
+
 def test_readiness_shadow_soak_counts_distinct_completed_trade_groups(tmp_path: Path) -> None:
     shadow_db_path = tmp_path / "bot_shadow_mainnet.db"
     shadow_db = DatabaseManager(str(shadow_db_path))
@@ -395,6 +404,7 @@ def test_readiness_shadow_soak_counts_distinct_completed_trade_groups(tmp_path: 
         )
         flt = SymbolFilterCache()
         flt._filters["BTCUSDT"] = SymbolFilters("BTCUSDT", "BTC", "USDT", Decimal("0.01"), Decimal("0.001"), Decimal("0.001"), Decimal("5"))
+        _stamp_soak_trades(shadow_db_path, cfg)
         res = evaluate_production_readiness(
             config=cfg, state=SystemState(), db=main_db, executor=SimpleNamespace(filters=flt),
         )
@@ -1138,6 +1148,7 @@ def test_w4_6_readiness_shadow_soak_pnl_gate_and_mainnet_shadow_progress(tmp_pat
 
     mdb = DatabaseManager(str(main_db_path))
     try:
+        _stamp_soak_trades(shadow_db_path, _build_cfg(paper_trading=False, min_soak=2))
         # 1. Live Mainnet fails when count is met (2/2) but net PnL <= 0
         res_neg = evaluate_production_readiness(
             config=_build_cfg(paper_trading=False, min_soak=2),
@@ -1164,6 +1175,7 @@ def test_w4_6_readiness_shadow_soak_pnl_gate_and_mainnet_shadow_progress(tmp_pat
         finally:
             sdb2.close()
 
+        _stamp_soak_trades(shadow_db_path, _build_cfg(paper_trading=False, min_soak=2))
         # 2. Live Mainnet passes with 3/2 completed groups and +12.50 USDT net PnL
         res_pos = evaluate_production_readiness(
             config=_build_cfg(paper_trading=False, min_soak=2),
@@ -1189,7 +1201,7 @@ def test_w4_6_readiness_shadow_soak_pnl_gate_and_mainnet_shadow_progress(tmp_pat
         assert "3/30" in cred_shadow["detail"]
         assert "+12.50 USDT" in cred_shadow["detail"]
 
-        # 4. Explicit min_shadow_soak_trades=0 opt-out still passes in Live Mainnet with valid creds
+        # 4. min_shadow_soak_trades=0 is not an opt-out on Live Mainnet
         res_optout = evaluate_production_readiness(
             config=_build_cfg(paper_trading=False, min_soak=0),
             state=SystemState(),
@@ -1197,6 +1209,6 @@ def test_w4_6_readiness_shadow_soak_pnl_gate_and_mainnet_shadow_progress(tmp_pat
             executor=SimpleNamespace(filters=flt),
         )
         cred_optout = next(c for c in res_optout["checks"] if c["id"] == "credentials")
-        assert cred_optout["status"] == "PASS"
+        assert cred_optout["status"] == "FAIL"
     finally:
         mdb.close()

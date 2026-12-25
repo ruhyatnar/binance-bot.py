@@ -263,7 +263,10 @@ def test_hard_readiness_arming_gate_blocks_live_mainnet_only(tmp_path: Path) -> 
     # Populate 30 closed shadow trades -> readiness passes and allows arming
     sdb = DatabaseManager(shadow_db_path)
     for _ in range(30):
-        pid = sdb.create_position("BTCUSDT", 50000.0, 0.001, 50500.0, 49000.0, 52000.0)
+        pid = sdb.create_position(
+            "BTCUSDT", 50000.0, 0.001, 50500.0, 49000.0, 52000.0,
+            strategy_hash=strategy_fingerprint(live_soak_cfg),
+        )
         sdb.close_position(pid, realized_pnl=1.0, exit_reason="take_profit")
     sdb.close()
 

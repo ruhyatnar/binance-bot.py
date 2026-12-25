@@ -26,6 +26,7 @@ from ml.train import (
     make_purged_temporal_split,
     save_model_artifact,
     simulate_buy_and_hold_benchmark,
+    compute_classification_metrics,
     simulate_strategy_returns,
     train_and_evaluate,
 )
@@ -360,6 +361,7 @@ def test_cli_train_and_evaluate_end_to_end(tmp_path: Path):
             "--folds", "4",
             "--prior-trials", "4",
             "--class-weight", "balanced",
+            "--baseline-db", str(db_path),
         ]
     ) == 0
     cli_report = json.loads((models_root / "cli-smoke" / "v1" / "report.json").read_text(encoding="utf-8"))
@@ -375,3 +377,12 @@ def test_cli_train_and_evaluate_end_to_end(tmp_path: Path):
         ]
     ) == 0
     assert json.loads(eval_out.read_text(encoding="utf-8"))["model_id"] == "cli-smoke"
+
+
+def test_auc_metrics_and_missing_strategy_baseline_blocks_approval():
+    y = np.array([0, 0, 2, 2])
+    proba = np.array([[0.8, 0.1, 0.1], [0.7, 0.2, 0.1], [0.1, 0.1, 0.8], [0.2, 0.1, 0.7]])
+    scores = compute_classification_metrics(y, proba, label_mode="three_class")
+    assert scores["roc_auc_up"] == 1.0 and scores["pr_auc_up"] == 1.0
+    one_class = compute_classification_metrics(np.array([0, 0]), proba[:2], label_mode="three_class")
+    assert one_class["roc_auc_up"] is None and one_class["pr_auc_up"] is None

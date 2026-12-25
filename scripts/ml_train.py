@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
+from decimal import Decimal
 import json
 from pathlib import Path
 import sys
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
-from core.history_store import HistoricalKlineStore
+from core.history_store import HistoricalKlineStore, interval_to_ms
 from ml.dataset import build_dataset_from_store, save_dataset
 from ml.features import LabelConfig, require_ml_libs
 
@@ -63,6 +64,46 @@ def _cmd_build_dataset(args: argparse.Namespace) -> int:
     return 0
 
 
+def _strategy_baseline(
+    db_path: str, config_path: str, timeframe: str, label_config: dict[str, Any]
+) -> Callable[[Any], float]:
+    """Replay the built-in scanner over a row set's time span, per 100 of capital per trade."""
+    from core.config import load_config
+    from scripts.backtest import run_backtest
+
+    config = load_config(config_path, env_path=None)
+    iv_ms = interval_to_ms(timeframe)
+    htf_interval = config.strategy.mtf_kline_interval
+
+    def replay(rows: Any) -> float:
+        total = 0.0
+        with closing(HistoricalKlineStore(db_path)) as store:
+            for symbol, part in rows.groupby("symbol"):
+                start, end = int(part["open_time"].min()), int(part["close_time"].max())
+                warmup = config.strategy.kline_limit * iv_ms
+                candles = store.load_klines(str(symbol), timeframe, start_ms=start - warmup, end_ms=end)
+                if not candles:
+                    raise ValueError(f"No {timeframe} klines for {symbol} in {db_path}")
+                htf = None
+                if config.strategy.enable_mtf_regime and htf_interval != timeframe:
+                    htf_start = start - config.strategy.mtf_ema_period * interval_to_ms(htf_interval)
+                    htf = store.load_klines(str(symbol), htf_interval, start_ms=htf_start, end_ms=end)
+                result = run_backtest(
+                    candles,
+                    config,
+                    symbol=str(symbol),
+                    htf_candles=htf,
+                    fee_rate=Decimal(str(label_config["fee_bps_per_side"])) / Decimal(10000),
+                    slippage_bps=Decimal(str(label_config["slippage_bps_per_side"])),
+                    simulate_grid_tp=bool(config.risk.grid_tp_enabled),
+                    entry_start_ts_ms=start,
+                )
+                total += float(result["net_pnl"]) / float(config.risk.order_quote_usdt) * 100.0
+        return total
+
+    return replay
+
+
 def _cmd_train(args: argparse.Namespace) -> int:
     from ml.train import save_model_artifact, train_and_evaluate
 
@@ -82,6 +123,11 @@ def _cmd_train(args: argparse.Namespace) -> int:
         calibrate=not bool(args.no_calibrate),
         class_weight=class_weight,
         prior_trials=args.prior_trials,
+        strategy_baseline=(
+            _strategy_baseline(args.baseline_db, args.baseline_config, report["timeframe"], report["label_config"])
+            if args.baseline_db
+            else None
+        ),
     )
     saved = save_model_artifact(
         eval_res,
@@ -174,6 +220,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--no-calibrate", action="store_true")
     p_train.add_argument("--class-weight", choices=("none", "balanced"), default="none")
     p_train.add_argument("--prior-trials", type=int, default=0)
+    p_train.add_argument(
+        "--baseline-db",
+        default=None,
+        help="Kline DB for replaying the current non-ML strategy; without it no model can be APPROVED_FOR_SHADOW.",
+    )
+    p_train.add_argument("--baseline-config", default="config/config.example.yaml")
     p_train.set_defaults(handler=_cmd_train)
 
     p_eval = sub.add_parser("evaluate", help="Evaluate a saved checksum-verified artifact on a dataset.")

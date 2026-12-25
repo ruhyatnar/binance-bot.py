@@ -191,3 +191,31 @@ def test_config_default_validation_and_runtime_patch() -> None:
         validate_and_apply_runtime_patch(cfg, {"risk": {"max_total_exposure_usdt": -1}})
     validate_and_apply_runtime_patch(cfg, {"risk": {"max_total_exposure_usdt": 75.0}})
     assert cfg.risk.max_total_exposure_usdt == 75.0
+
+
+def test_open_risk_cap_blocks_a_buy_that_would_exceed_it(tmp_path: Path) -> None:
+    overrides = {"order_quote_usdt": 25.0, "max_open_positions": 5, "stop_loss_pct": 2.0, "sl_mode": "fixed_pct"}
+    # Held position risks 10 x (100 - 96) = 40 USDT; the new buy risks 2% of 25 = 0.5 USDT.
+    for cap, buys in ((40.5, True), (40.4, False), (0.0, True)):
+        executor, state, _rest, ws, _db = _make_executor(tmp_path, {**overrides, "max_total_open_risk_usdt": cap})
+        state.set_position(
+            "ETHUSDT",
+            {"id": 1, "symbol": "ETHUSDT", "quantity": 10.0, "entry_price": 100.0, "stop_loss_price": 96.0},
+        )
+        executor.open_position("BTCUSDT", 100.0)
+        assert ws.market_buy.called is buys, cap
+
+
+def test_position_without_a_stop_is_fully_at_risk(tmp_path: Path) -> None:
+    executor, state, _rest, ws, _db = _make_executor(
+        tmp_path, {"max_total_open_risk_usdt": 50.0, "max_open_positions": 5}
+    )
+    _held(state, "ETHUSDT", 1.0)  # 100 USDT, no stop
+    executor.open_position("BTCUSDT", 100.0)
+    ws.market_buy.assert_not_called()
+
+
+def test_open_risk_cap_cannot_be_negative(tmp_path: Path) -> None:
+    config = load_config("config/config.example.yaml", env_path=None)
+    with pytest.raises(ValueError, match="max_total_open_risk_usdt"):
+        validate_and_apply_runtime_patch(config, {"risk": {"max_total_open_risk_usdt": -1}})

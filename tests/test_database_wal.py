@@ -3,7 +3,9 @@
 import sqlite3
 from unittest.mock import patch
 
-from core.database import DatabaseManager
+import pytest
+
+from core.database import SCHEMA_VERSION, DatabaseManager
 
 
 def test_pragma_busy_timeout_before_wal(tmp_path) -> None:
@@ -166,3 +168,14 @@ def test_composite_key_non_destructive_migration(tmp_path) -> None:
     assert len(trades) == 1
     assert trades[0]["composite_key"] == "SOLUSDT:99"
     db.close()
+
+
+def test_schema_version_is_stamped_and_a_newer_file_is_refused(tmp_path):
+    path = str(tmp_path / "v.db")
+    DatabaseManager(path).close()
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+    conn.close()
+    with pytest.raises(RuntimeError, match="schema version"):
+        DatabaseManager(path)

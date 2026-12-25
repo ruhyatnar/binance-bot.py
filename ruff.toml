@@ -1,0 +1,8 @@
+# Only rules that point at broken code; style is left to the existing convention.
+target-version = "py311"
+line-length = 120
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
+# Scripts and tests adjust sys.path before importing; short names follow local convention.
+ignore = ["E402", "E731", "E741"]

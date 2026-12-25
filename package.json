@@ -1,0 +1,31 @@
+{
+  "name": "binance-bot.py",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bot trading kripto bare-metal berbasis Python 3.11+ untuk Binance Spot & Testnet. Dirancang dengan arsitektur asinkron (`asyncio` + `FastAPI`), eksekusi order latensi rendah, manajemen risiko berlapis, dan Control Center WebUI bawaan tanpa ketergantungan Docker atau layanan eksternal.",
+  "directories": {
+    "doc": "docs",
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "./venv/bin/python -m pytest -q",
+    "test:e2e": "playwright test",
+    "check:js": "node --check webui/js/theme-init.js && for f in webui/js/main.js webui/js/modules/*.js; do node --input-type=module --check < \"$f\" || exit 1; done"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ruhyatnar/binance-bot.py.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/ruhyatnar/binance-bot.py/issues"
+  },
+  "homepage": "https://github.com/ruhyatnar/binance-bot.py#readme",
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "playwright": "1.65.2"
+  }
+}

@@ -22,6 +22,7 @@ from core.notifier import NotifierManager
 from core.rest_client import BinanceRestClient
 from core.risk_manager import RiskManager
 from core.state import SystemState
+from core.validation_report import strategy_fingerprint
 from core.ws_client import SpeedExecutionEngine
 from strategy.trade_policy import GridTpDecision, GridTpStep, evaluate_exit, evaluate_grid_take_profit
 
@@ -29,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 _TERMINAL_ORDER_STATUSES = frozenset({"FILLED", "CANCELED", "EXPIRED", "REJECTED"})
 _ZERO = Decimal("0")
+_UNKNOWN_STATE_KEY = "unknown_entries_v1"
+# Binance's largest recvWindow: after this, a "not found" order can no longer arrive.
+_UNKNOWN_GRACE_SECONDS = 60.0
 
 
 _to_decimal = to_decimal
@@ -113,6 +117,8 @@ class OrderLifecycleManager:
         self._pending_entries: dict[str, dict[str, Any]] = {}
         # Quote size of each buy; outlives the pending entry until its position exists.
         self._buy_reservations: dict[str, Decimal] = {}
+        # Buys whose outcome is unknown; each blocks its symbol until the exchange answers.
+        self._unknown_entries: dict[str, dict[str, Any]] = self._load_unknown_entries()
         self._early_buy_reports: OrderedDict[int, tuple[float, dict[str, Any]]] = OrderedDict()
         self._pending_retry_after: dict[str, float] = {}
         self._in_flight_symbols: set[str] = set()
@@ -125,6 +131,187 @@ class OrderLifecycleManager:
         self._readiness_gate_cache: Optional[tuple[float, dict[str, Any]]] = None
         self._ws_order_commissions: OrderedDict[int, dict[str, Any]] = OrderedDict()
         self._sync_audited_orders: OrderedDict[int, tuple[bool, bool, bool, bool]] = OrderedDict()
+
+    def _load_unknown_entries(self) -> dict[str, dict[str, Any]]:
+        read = getattr(self.db, "get_risk_state", None)
+        saved = read(_UNKNOWN_STATE_KEY) if callable(read) else None
+        return dict(saved) if isinstance(saved, dict) else {}
+
+    def _save_unknown_entries(self) -> None:
+        write = getattr(self.db, "set_risk_state", None)
+        if not callable(write):
+            return
+        try:
+            write(_UNKNOWN_STATE_KEY, self._unknown_entries)
+        except Exception as exc:
+            logger.error("Failed to persist unknown order state: %s", exc)
+
+    def unknown_entry_symbols(self) -> list[str]:
+        with self._lock:
+            return sorted(self._unknown_entries)
+
+    def _mark_entry_unknown(self, sym: str, quote_qty: Decimal, exc: Exception, **carry: Any) -> bool:
+        """Block ``sym`` when a buy may have reached the exchange; ``carry`` keeps fills already known."""
+        if not getattr(exc, "outcome_unknown", False) and classify_binance_error(exc).phase not in (
+            "ambiguous",
+            "accepted",
+        ):
+            return False
+        client_order_id = str(carry.pop("client_order_id", "") or getattr(exc, "client_order_id", "") or "")
+        with self._lock:
+            self._unknown_entries[sym] = {
+                "client_order_id": client_order_id,
+                "quote_usdt": str(quote_qty),
+                "since": time.time(),
+                **carry,
+            }
+            self._save_unknown_entries()
+        message = f"Buy outcome for {sym} is unknown (clientOrderId={client_order_id or '?'}); symbol blocked until reconciled"
+        logger.critical(message)
+        self.state.add_log("ERROR", message)
+        if self.notifier is not None:
+            self._notify("order_unknown", "Unknown order outcome", message, level="CRITICAL")
+        return True
+
+    @staticmethod
+    def _carried_fills(source: dict[str, Any]) -> dict[str, Any]:
+        """JSON-safe fees and trade ids of a pending entry, for an unknown entry."""
+        return {
+            "prior_fee_usdt": str(source.get("prior_fee_usdt", _ZERO)),
+            "prior_fee_base": str(source.get("prior_fee_base", _ZERO)),
+            "seen_trade_ids": sorted(source.get("seen_trade_ids", ())),
+            "strategy_id": source.get("strategy_id"),
+            "regime_tag": source.get("regime_tag"),
+        }
+
+    def _resolve_unknown_entries(self) -> None:
+        for sym in self.unknown_entry_symbols():
+            with self._lock:
+                if sym in self._in_flight_symbols:
+                    continue
+                entry = self._unknown_entries.get(sym)
+                if entry is None:
+                    continue
+                self._in_flight_symbols.add(sym)
+            try:
+                if self._resolve_unknown_entry(sym, entry):
+                    with self._lock:
+                        self._unknown_entries.pop(sym, None)
+                        self._save_unknown_entries()
+                    logger.warning("Unknown order state for %s resolved", sym)
+            except Exception as exc:
+                logger.warning("Cannot resolve unknown order for %s yet: %s", sym, exc)
+            finally:
+                with self._lock:
+                    self._in_flight_symbols.discard(sym)
+
+    def _final_order(self, sym: str, **lookup: Any) -> Optional[dict[str, Any]]:
+        """The order once terminal; cancels a live one and returns None until the next cycle."""
+        order = self.rest_client.get_order(sym, **lookup)
+        if str(order.get("status", "")).upper() in _TERMINAL_ORDER_STATUSES:
+            return order
+        self.rest_client.cancel_order(sym, order_id=int(order["orderId"]))
+        return None
+
+    def _fold_into_unknown(self, sym: str, entry: dict[str, Any], order: dict[str, Any]) -> None:
+        """Add a terminal order's fill to the totals carried by an unknown entry."""
+        executed = max(_to_decimal(order.get("executedQty")), _to_decimal(entry.pop("old_qty", 0)))
+        quote = max(_to_decimal(order.get("cummulativeQuoteQty")), _to_decimal(entry.pop("old_quote", 0)))
+        if executed <= _ZERO:
+            return
+        price = quote / executed if quote > _ZERO else _compute_avg_fill_price(order, _to_decimal(order.get("price")))
+        order_id = int(order["orderId"])
+        try:
+            trades = self.rest_client.get_my_trades(sym, order_id=order_id) or []
+        except Exception as exc:
+            # Only the fee depends on this; the position and its stop must not wait for it.
+            logger.warning("Fee lookup failed for %s order %s: %s", sym, order_id, exc)
+            trades = []
+        fees = {
+            "prior_fee_usdt": _to_decimal(entry.get("prior_fee_usdt")),
+            "prior_fee_base": _to_decimal(entry.get("prior_fee_base")),
+            "seen_trade_ids": set(entry.get("seen_trade_ids", ())),
+            "strategy_id": entry.get("strategy_id"),
+            "regime_tag": entry.get("regime_tag"),
+        }
+        with self._lock:
+            self._accumulate_fills_into_pending_locked(
+                sym, fees, [{**t, "tradeId": t.get("id")} for t in trades if isinstance(t, dict)], price
+            )
+        self._upsert_trade_audit(
+            order_id=str(order_id),
+            symbol=sym,
+            side="BUY",
+            order_type=str(order.get("type", "MARKET")).upper(),
+            price=float(price),
+            quantity=float(_to_decimal(order.get("origQty"), default=executed)),
+            executed_qty=float(executed),
+            status=str(order.get("status", "FILLED")).upper(),
+            client_order_id=str(order.get("clientOrderId") or ""),
+            cummulative_quote_qty=float(executed * price),
+        )
+        # Totals change only after everything that can fail, so a retry never counts a fill twice.
+        entry.update(self._carried_fills(fees))
+        entry["prior_qty"] = str(_to_decimal(entry.get("prior_qty")) + executed)
+        entry["prior_quote"] = str(_to_decimal(entry.get("prior_quote")) + executed * price)
+
+    def _resolve_unknown_entry(self, sym: str, entry: dict[str, Any]) -> bool:
+        """True once the exchange has given a final answer and any fill is recorded."""
+        with self._lock:
+            # A pending entry restored for the same order settles it; two owners would open it twice.
+            if not entry.get("handoff") and sym in self._pending_entries:
+                return True
+        if entry.get("old_order_id"):
+            old = self._final_order(sym, order_id=int(entry["old_order_id"]))
+            if old is None:
+                return False
+            self._fold_into_unknown(sym, entry, old)
+            entry.pop("old_order_id", None)
+            with self._lock:
+                self._save_unknown_entries()
+
+        client_order_id = str(entry.get("client_order_id") or "")
+        if not client_order_id:
+            # shortcut: no id to look up, so the block stays; every live submit path sets one.
+            return False
+        try:
+            order = self._final_order(sym, orig_client_order_id=client_order_id)
+            if order is None:
+                return False
+        except Exception as exc:
+            if classify_binance_error(exc).code != -2013:
+                raise
+            if time.time() - float(entry.get("since", 0.0)) < _UNKNOWN_GRACE_SECONDS:
+                return False
+            order = None
+        # Totals are kept on a copy so a failed finalize does not count this order twice.
+        totals = dict(entry)
+        if order is not None:
+            self._fold_into_unknown(sym, totals, order)
+
+        executed = _to_decimal(totals.get("prior_qty"))
+        if executed <= _ZERO:
+            return True
+        if self.state.get_position(sym) is not None:
+            logger.critical("%s: %s bought but a position already exists; reconcile manually", sym, executed)
+            return True
+        fee_base = _to_decimal(totals.get("prior_fee_base"))
+        if self.filters.round_qty(sym, max(_ZERO, executed - fee_base)) <= _ZERO:
+            logger.warning("%s: unknown buy nets to dust (%s); releasing the symbol", sym, executed)
+            return True
+        return (
+            self._finalize_opened_position(
+                sym,
+                executed,
+                _to_decimal(totals.get("prior_quote")) / executed,
+                fills=[],
+                extra_entry_fee_usdt=_to_decimal(totals.get("prior_fee_usdt")),
+                extra_base_commission=fee_base,
+                strategy_id=totals.get("strategy_id"),
+                regime_tag=totals.get("regime_tag"),
+            )
+            is not None
+        )
 
     def _record_sync_audit(self, order_id: str, tca_kw: dict[str, Any]) -> None:
         try:
@@ -738,6 +925,8 @@ class OrderLifecycleManager:
                 try:
                     oid_int = int(row.get("order_id"))  # type: ignore[arg-type]
                 except (TypeError, ValueError):
+                    continue
+                if self._unknown_entries.get(sym, {}).get("handoff"):
                     continue
                 limit_px = _to_decimal(row.get("price"))
                 orig_qty = _to_decimal(row.get("quantity"))
@@ -1395,28 +1584,56 @@ class OrderLifecycleManager:
             with self._lock:
                 self._in_flight_symbols.discard(sym)
 
-    def _exposure_allows(self, sym: str, quote_usdt: Decimal) -> bool:
-        """True if buying ``quote_usdt`` of ``sym`` stays within the aggregate exposure cap."""
-        if float(getattr(self.config.risk, "max_total_exposure_usdt", 0.0) or 0.0) <= 0:
+    def _exposure_allows(self, sym: str, quote_usdt: Decimal, price: Decimal = _ZERO) -> bool:
+        """True if buying ``quote_usdt`` of ``sym`` stays within the aggregate exposure and open-risk caps."""
+        if not self._has_aggregate_cap():
             return True
         with self._lock:
-            committed = quote_usdt
-            for other in self._in_flight_symbols | set(self._pending_entries):
+            others: dict[str, Decimal] = {}
+            for other in self._in_flight_symbols | set(self._pending_entries) | set(self._unknown_entries):
                 if other == sym or self.state.get_position(other) is not None:
                     continue
                 entry = self._pending_entries.get(other)
-                committed += _to_decimal(
-                    entry.get("target_quote_usdt") if entry else self._buy_reservations.get(other)
+                unknown = self._unknown_entries.get(other)
+                others[other] = _to_decimal(
+                    entry.get("target_quote_usdt") if entry
+                    else unknown.get("quote_usdt") if unknown
+                    else self._buy_reservations.get(other)
                 )
-            allowed, total = self.risk_manager.check_total_exposure(committed)
+            allowed, total = self.risk_manager.check_total_exposure(quote_usdt + sum(others.values(), _ZERO))
+            if not allowed:
+                logger.info(
+                    "Skipping buy for %s: exposure %.2f would exceed max_total_exposure_usdt=%s",
+                    sym, total, self.config.risk.max_total_exposure_usdt,
+                )
+                return False
+            if float(getattr(self.config.risk, "max_total_open_risk_usdt", 0.0) or 0.0) <= 0:
+                return True
+            new_risk = quote_usdt * self._stop_fraction(sym, price)
+            for other, quote in others.items():
+                limit_price = _to_decimal((self._pending_entries.get(other) or {}).get("limit_price"))
+                new_risk += quote * self._stop_fraction(other, limit_price)
+            allowed, total = self.risk_manager.check_total_open_risk(new_risk)
         if not allowed:
             logger.info(
-                "Skipping buy for %s: exposure %.2f would exceed max_total_exposure_usdt=%s",
-                sym,
-                total,
-                self.config.risk.max_total_exposure_usdt,
+                "Skipping buy for %s: open risk %.2f would exceed max_total_open_risk_usdt=%s",
+                sym, total, self.config.risk.max_total_open_risk_usdt,
             )
         return allowed
+
+    def _has_aggregate_cap(self) -> bool:
+        return any(
+            float(getattr(self.config.risk, name, 0.0) or 0.0) > 0
+            for name in ("max_total_exposure_usdt", "max_total_open_risk_usdt")
+        )
+
+    def _stop_fraction(self, sym: str, fallback_price: Decimal) -> Decimal:
+        """Share of a new buy lost if its stop filled; 1 when no price is available."""
+        price = self._get_market_ref_price(sym, fallback=fallback_price)
+        if price <= _ZERO:
+            return Decimal(1)
+        _, stop = self.risk_manager.compute_protection_levels(price, atr_value=self._compute_symbol_atr(sym))
+        return max(_ZERO, price - stop) / price
 
     def open_position(
         self,
@@ -1509,6 +1726,9 @@ class OrderLifecycleManager:
             if sym in self._in_flight_symbols or sym in self._pending_entries:
                 logger.info("Skipping position open for %s: order already in flight or pending", sym)
                 return None
+            if sym in self._unknown_entries:
+                logger.debug("Skipping position open for %s: reconciliation required", sym)
+                return None
             bal_until = self._insufficient_balance_until.get(quote_asset, 0.0)
             now_mono = time.monotonic()
             if now_mono < bal_until:
@@ -1520,7 +1740,7 @@ class OrderLifecycleManager:
                 )
                 return None
 
-            active_entry_syms = self._in_flight_symbols | set(self._pending_entries.keys())
+            active_entry_syms = self._in_flight_symbols | set(self._pending_entries) | set(self._unknown_entries)
             pending_opens = sum(
                 1 for s_ in active_entry_syms if self.state.get_position(s_) is None
             )
@@ -1675,7 +1895,7 @@ class OrderLifecycleManager:
             arr_mid_dec, spread_bps_val = self._current_depth_snapshot(sym)
             if arr_mid_dec is None or arr_mid_dec <= _ZERO:
                 arr_mid_dec = mid_dec
-            if not self._exposure_allows(sym, quote_qty):
+            if not self._exposure_allows(sym, quote_qty, mid_dec):
                 return None
             self._buy_reservations[sym] = quote_qty
             self._in_flight_symbols.add(sym)
@@ -1722,6 +1942,7 @@ class OrderLifecycleManager:
                         post_only=post_only,
                     )
                 except Exception as exc:
+                    self._mark_entry_unknown(sym, quote_qty, exc)
                     if self._is_insufficient_balance_error(exc):
                         with self._lock:
                             self._insufficient_balance_until[quote_asset] = (
@@ -1933,6 +2154,7 @@ class OrderLifecycleManager:
             try:
                 order = self.ws_client.market_buy(sym, quote_str)
             except Exception as exc:
+                self._mark_entry_unknown(sym, quote_qty, exc)
                 if self._is_insufficient_balance_error(exc):
                     with self._lock:
                         self._insufficient_balance_until[quote_asset] = (
@@ -2188,6 +2410,16 @@ class OrderLifecycleManager:
                         fill_ts_ms = fb_fill_ms
                 except Exception as exc:
                     logger.warning("Market fallback after limit timeout failed for %s: %s", sym, exc)
+                    # The limit fills travel with the unknown entry so one position covers both orders.
+                    if self._mark_entry_unknown(
+                        sym,
+                        entry["target_quote_usdt"],
+                        exc,
+                        prior_qty=str(total_filled),
+                        prior_quote=str(total_quote),
+                        **self._carried_fills(entry),
+                    ):
+                        return "canceled"
 
         if total_filled > _ZERO:
             sellable_check = self.filters.round_qty(sym, total_filled)
@@ -2231,6 +2463,29 @@ class OrderLifecycleManager:
             level="INFO",
         )
         return "canceled"
+
+    def _hand_off_pending(self, sym: str, entry: dict[str, Any], new_cid: str, exc: Exception) -> bool:
+        """After an ambiguous reprice, let the unknown resolver settle the old and the replacement order."""
+        old_oid = int(entry["order_id"])
+        marked = self._mark_entry_unknown(
+            sym,
+            entry["target_quote_usdt"],
+            exc,
+            client_order_id=new_cid,
+            handoff=True,
+            old_order_id=old_oid,
+            old_qty=str(entry["current_executed_qty"]),
+            old_quote=str(entry["current_quote_qty"]),
+            prior_qty=str(entry["prior_executed_qty"]),
+            prior_quote=str(entry["prior_quote_qty"]),
+            **self._carried_fills(entry),
+        )
+        if marked:
+            with self._lock:
+                self._pending_entries.pop(sym, None)
+                self._tracked_orders.pop(old_oid, None)
+                self.state.remove_order(old_oid)
+        return marked
 
     def _cancel_and_settle_pending(
         self,
@@ -2408,7 +2663,7 @@ class OrderLifecycleManager:
                 new_price = self._compute_limit_buy_price(sym, ref_price, post_only=post_only)
                 known_filled = entry["prior_executed_qty"] + entry["current_executed_qty"]
                 remaining_qty = self.filters.round_qty(sym, max(_ZERO, entry["target_qty"] - known_filled))
-                if float(getattr(self.config.risk, "max_total_exposure_usdt", 0.0) or 0.0) > 0:
+                if self._has_aggregate_cap():
                     # A reprice is a new buy: re-check the cap and never pay above the reserved quote.
                     if not self._exposure_allows(sym, entry["target_quote_usdt"]):
                         outcome = self._cancel_and_settle_pending(
@@ -2461,8 +2716,10 @@ class OrderLifecycleManager:
                     summary["repriced"] += 1
                     continue
 
+                new_cid = f"cr_{uuid.uuid4().hex[:24]}"
                 try:
                     cr = self.ws_client.cancel_replace_order(
+                        new_client_order_id=new_cid,
                         symbol=sym,
                         cancel_order_id=old_oid,
                         side="BUY",
@@ -2475,6 +2732,8 @@ class OrderLifecycleManager:
                 except Exception as exc:
                     err_code = classify_binance_error(exc).code
                     err_data = getattr(exc, "data", None)
+                    if self._hand_off_pending(sym, entry, new_cid, exc):
+                        continue
                     if err_code == -2021:
                         cancel_resp = err_data.get("cancelResponse") if isinstance(err_data, dict) else None
                         outcome = self._settle_terminated_pending(
@@ -3037,6 +3296,11 @@ class OrderLifecycleManager:
                     self._in_flight_symbols.discard(sym)
 
     def _create_position_record(self, **kwargs: Any) -> int:
+        # Binds the trade to the strategy that opened it; the readiness soak gate counts only matches.
+        try:
+            kwargs["strategy_hash"] = strategy_fingerprint(self.config)
+        except Exception as exc:
+            logger.warning("Cannot fingerprint strategy; trade will not count towards shadow soak: %s", exc)
         try:
             return int(self.db.create_position(**kwargs))
         except TypeError:
@@ -3060,6 +3324,7 @@ class OrderLifecycleManager:
                     "entry_slippage_bps",
                     "signal_to_fill_ms",
                     "initial_stop_loss_price",
+                    "strategy_hash",
                 )
             }
             return int(self.db.create_position(**legacy))
@@ -5049,6 +5314,7 @@ class OrderLifecycleManager:
 
     def reconcile_open_orders(self) -> dict[str, Any]:
         """Sync open orders with Binance and cancel stale orders exceeding timeout."""
+        self._resolve_unknown_entries()
         exchange_orders = self.rest_client.get_open_orders() or []
         now = time.time()
         timeout = self.config.risk.order_timeout_seconds
@@ -6506,6 +6772,7 @@ class OrderLifecycleManager:
                     if (
                         symbol in self._in_flight_symbols
                         or symbol in self._pending_entries
+                        or symbol in self._unknown_entries
                         or self.state.get_position(symbol) is not None
                     ):
                         continue

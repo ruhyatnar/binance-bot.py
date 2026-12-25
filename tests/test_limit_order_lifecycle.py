@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import pytest
 
@@ -188,6 +188,7 @@ def test_limit_timeout_reprices_via_atomic_cancel_replace_with_partial_fill_qty(
         assert res["repriced"] == 1
         # Replacement qty MUST be remaining 0.6 (1.0 - 0.4), NEVER full 1.0!
         ws.cancel_replace_order.assert_called_once_with(
+            new_client_order_id=ANY,
             symbol="BTCUSDT",
             cancel_order_id=6001,
             side="BUY",

@@ -91,7 +91,7 @@ Do not retune these rules on 2024 to 2026. If any of them is followed up, run it
 
 ## 3. Should the readiness gate require an out-of-sample pass?
 
-**Recommendation: yes.** This does not depend on the results above. Status: points 1 and 2 below were implemented separately in PR #16; point 3 is still open. The description of the gate that follows is as it was before that change.
+**Recommendation: yes.** This does not depend on the results above. Status: points 1 and 2 below were implemented separately in PR #16; point 3 was implemented on 2026-12-25. The description of the gate that follows is as it was before that change.
 
 What the gate checks today:
 
@@ -105,3 +105,47 @@ Proposed change, as a separate pull request:
 3. Count shadow-soak trades only from that same hash, and do not allow 0 on Live Mainnet.
 
 Until a strategy passes, this check blocks Live Mainnet, which is the intended effect.
+
+## 4. Pre-registration: published Donchian ensemble (written before fetching data for it)
+
+Code: `scripts/trend_research.py`. Source: Zarattini, Pagani, Barbon, ["Catching Crypto Trends"](https://concretumgroup.com/wp-content/uploads/2026/02/Catching-Crypto-Trends.pdf), April 2025. Every rule below is the paper's unless listed as a deviation. Nothing is fitted or tuned here.
+
+**Signal.** Daily closes. For each lookback n in 5, 10, 20, 30, 60, 90, 150, 250, 360: go long when the close is the highest of the last n closes. The trailing stop is the channel midpoint, only ever raised; exit when the close is at or below the stop. Weight per lookback is `min(25% / volatility, 100%)` while long, with volatility from 90 daily returns, annualised over 365 days. The asset weight is the mean of the nine. A change that comes only from volatility is traded when it exceeds 20% of the current weight.
+
+**Candidates.**
+
+| Name | Universe |
+|---|---|
+| `donchian_3` | BTCUSDT, SOLUSDT, XRPUSDT, one third each |
+| `donchian_top20` | At each month end, the 20 USDT pairs with the highest 30-day median dollar volume, 1/20 each. Eligible: at least 365 daily bars, median dollar volume >= 2M USDT; dropped mid-month if it falls below 1M or the median absolute daily move is under 0.5% |
+
+`donchian_top20` includes pairs that Binance has since delisted, and excludes stablecoins, fiat, wrapped, gold and leveraged tokens. Benchmark: equal-weight buy and hold of the same universe.
+
+**Deviations from the paper.** Binance data instead of CoinMarketCap; weight capped at 100% instead of 200% (spot, no borrowing); fill at the next open instead of the close; 10 bps fee plus 5 bps slippage (stress 15) instead of 10 bps; dollar volume estimated as base volume times close. The 20% threshold is read as relative to the current weight.
+
+**Pass rules.** The seven rules of section 1, holdout 2024-01-01 to 2026-12-23, with 12 cumulative trials (10 before, 2 here). The period after the paper's sample (from 2025-04-01) is reported separately and is not a gate.
+
+## 5. Results of section 4 (run 2026-12-25)
+
+**Neither candidate passes. Keep live trading disarmed.**
+
+728 USDT pairs were listed in `exchangeInfo`; 550 had at least 365 daily bars. Holdout 2024-01-01 to 2026-12-23, after costs:
+
+| | Net return | Sharpe | Max drawdown | Average exposure | Entries | Net at stress cost | 2024 / 2025 / 2026 | DSR | Failed rules |
+|---|---|---|---|---|---|---|---|---|---|
+| `donchian_3` | +26.1% | 0.82 | 14% | 14% | 118 | +23.9% | +34 / -4 / -2% | 0.40 | DSR, positive years |
+| buy and hold (3) | +11.8% | 0.37 | 72% | 100% | - | +11.8% | +164 / -14 / -51% | 0.15 | benchmark |
+| `donchian_top20` | +8.2% | 0.41 | 10% | 9% | 1093 | +6.7% | +11 / -3 / +1% | 0.17 | DSR |
+| buy and hold (top 20) | -56.6% | -0.04 | 78% | 99% | - | -57.1% | +28 / -48 / -34% | 0.04 | benchmark |
+
+- Before the holdout the ensemble had Sharpe 1.48 (`donchian_3`) and 1.00 (`donchian_top20`), so it is weaker on recent data, as the earlier candidates were.
+- After the paper's sample (from 2025-04-01): `donchian_3` -3.3%, `donchian_top20` +0.3%. That is flat in a falling market, not evidence of profit.
+- The small drawdowns come mostly from holding little: the volatility target keeps about 90% of capital in cash.
+- `donchian_top20` passes every rule except the Deflated Sharpe one, which needs a Sharpe of roughly 1.6 over three years.
+- Limits: pairs that Binance no longer lists in `exchangeInfo` are missing, and the holdout is not untouched (section 1).
+
+Not integrated into the bot. The engine trades tick signals with TP/SL, while this strategy rebalances daily weights, so running it would need a separate execution path. If it is pursued, run these rules unchanged as a paper portfolio and judge them only on data after 2026-12-23.
+
+```bash
+python -m scripts.trend_research
+```

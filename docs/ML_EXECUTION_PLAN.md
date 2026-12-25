@@ -19,13 +19,12 @@ Tracking issue: #2. Work package: #3 (WP0), #4 (WP1), #5 (WP2), #6 (WP3), #7 (WP
    - **`DONE` dengan batasan (gap #10):** `main.py` set `system_state.is_running = False` bila startup balance sync / position reconciliation melempar exception. Belum ada test langsung untuk jalur ini; `/resume` Telegram dapat mengaktifkan entry lagi tanpa reconcile ulang; kegagalan recheck/probe per simbol di dalam reconcile hanya dicatat sebagai warning.
    - **`DONE` (gap #12):** `scripts/doctor.py` memanggil `GET /sapi/v1/account/apiRestrictions` lewat `send_signed_request` SDK (versi `4c6b0f3` sebelumnya tidak pernah memeriksa apa pun) dan gagal bila withdrawal aktif atau tidak dapat diverifikasi; diuji di `tests/test_doctor_api_key.py`.
    - **`DONE` (gap #17, sebagian):** `scripts/restore_db.py` (`PRAGMA quick_check`, atomic replace) + `tests/test_restore_db.py`. Prosedur dan drill restore belum didokumentasikan.
-2. **Sisa gap non-ML prioritas tinggi dari [ML_IMPLEMENTATION_NOTES.md](ML_IMPLEMENTATION_NOTES.md) (PR terpisah sebelum WP7 / Live):**
-   - **Eksposur agregat portofolio (gap #1, prasyarat WP7):** batas eksposur (notional) agregat total tersedia via `risk.max_total_exposure_usdt` (default `0.0` = nonaktif, perlu ditinjau operator). Batas *open risk* (jarak ke stop) agregat belum ada.
-   - **State machine posisi/order eksplisit (gap #2):** audit dan eksplisitkan status `unknown/reconciliation_required` di `core/executor.py`.
-   - **Pemisahan key Testnet vs Mainnet (gap #13):** validasi eksplisit tipe key terhadap mode `exchange.testnet`.
-   - **Fault-injection suite menyeluruh (gap #9, prasyarat WP7):** uji WS reconnect, partial fill, cancel race, dan protective stop secara terpadu.
-   - **Runbook operator & restore drill (gap #17, #19):** dokumentasikan prosedur restore drill dan runbook per skenario (exchange outage, DB corrupt, key revoked) di [OPERATIONS.md](OPERATIONS.md).
-   - **CI & hygiene backlog (gap #15, #23, #24, ADR-0006):** tambahkan langkah `pip-audit` ke [.github/workflows/ci.yml](../.github/workflows/ci.yml), evaluasi `schema_version` untuk migrasi SQLite, susun threat model, tinjau CVE-2026-92786 pada `lightgbm==4.7.0` (`pip-audit --strict` 2026-12-24; out-of-bounds write lewat file model buatan penyerang; header `requirements-ml.txt` masih menyatakan bersih per 2026-12-20), dan (opsional jika disetujui manusia) aktifkan Ruff lint.
+2. **Sisa gap non-ML (ditutup 2026-12-25):**
+   - **`DONE`** batas open risk agregat `risk.max_total_open_risk_usdt` (default `0.0` = nonaktif, perlu ditinjau operator).
+   - **`DONE` untuk entry** status order `unknown` yang tersimpan dan `reconciliation_required` setelah sinkronisasi startup gagal. Belum mencakup exit dan error lokal setelah order terkirim.
+   - **`DONE`** `BINANCE_KEY_ENVIRONMENT` menolak key yang environment-nya tidak cocok.
+   - **`DONE` sebagian** fault-injection di `tests/test_fault_injection.py` (unknown order, cancel, restart, reconcile gagal). Partial fill dan protective stop tetap diuji di suite executor, belum dalam satu skenario terpadu.
+   - **`DONE`** runbook dan restore drill di [OPERATIONS.md](OPERATIONS.md), [threat model](THREAT_MODEL.md), `schema_version` SQLite, Ruff dan `pip-audit` di CI. CVE-2026-92786 diterima sementara.
 
 ### Track B — ML Research Decision Gate (Paused at G3 `STOP`)
 
@@ -33,7 +32,7 @@ Tracking issue: #2. Work package: #3 (WP0), #4 (WP1), #5 (WP2), #6 (WP3), #7 (WP
 - **WP1 (`DONE`):** kontrak `ml/schemas.py`, section config `ml` off-by-default/fail-closed, test statis larangan import, dan 7 draft ADR (`9832115`, `04e7417`).
 - **WP2 (`DONE`):** fitur kausal `ml/features.py`, dataset builder `ml/dataset.py`, `requirements-ml.txt`, CI job `test-ml`, dan spesifikasi [ML_STRATEGY.md](ML_STRATEGY.md) (`1b1cef1`).
 - **WP3 (`DONE`):** training walk-forward dengan purge/embargo, kalibrasi kronologis, DSR/B&H/regime evaluation, mirror Mainnet `data-api.binance.vision`, dan artefak G3-v1 (`5b71faf`, `cb45fdb`, `18e6a64`, `c1ffa85`).
-  - **Belum diimplementasikan dari spesifikasi WP3 (#6):** metrik ROC-AUC dan PR-AUC, serta pembanding strategi non-ML existing (gate hanya membandingkan no-trade, buy-and-hold, dan `logreg`). Lengkapi sebelum membuka kembali Track B. `metrics.json` dan `feature_schema.json` tidak ditulis terpisah; isinya ada di `metadata.json` / `report.json`.
+  - **`DONE` (2026-12-25, spesifikasi WP3 #6):** ROC-AUC dan PR-AUC (kelas UP, `null` bila hanya satu kelas) serta pembanding strategi non-ML (`ml_train.py train --baseline-db <klines.db>`). Tanpa `--baseline-db` tidak ada model yang bisa `APPROVED_FOR_SHADOW`. `metrics.json` dan `feature_schema.json` tidak ditulis terpisah; isinya ada di `metadata.json` / `report.json`.
   - Artefak model dan data pasar tidak ada di git, sehingga angka G3 di bawah hanya tercatat di dokumen dan tidak dapat diverifikasi ulang dari repo.
 - **G3-v1 (`STOP` — holdout SPENT):** 180 hari Spot Mainnet `15m` (`BTCUSDT,SOLUSDT,XRPUSDT`, `v1_btc`, `models/spot_15m_h4_v1btc/g3-real-v1/`, SHA `5b71faf`) menghasilkan 0 kandidat `APPROVED_FOR_SHADOW` (`logreg` `RESEARCH_ONLY`, `hist_gb` & `lightgbm` `REJECTED`; 3 trial DSR terpakai). Holdout `2026-11-14T17:59:59.999Z -> 2026-12-20T14:14:59.999Z` berstatus **SPENT** untuk promosi WP4.
 - **G3-v2 (`STOP` — audit eksplorasi di holdout SPENT):** `models/spot_15m_h4_v1btc/g3-real-v2/` (SHA `5b71faf`, `class_weight=None` seragam, deadband simetris, `prior_trials=3`, `num_trials=6`) juga menghasilkan 0 kandidat `APPROVED_FOR_SHADOW` (`hist_gb` tersimpan dengan status `REJECTED`: val `1 trade`, `net_pnl=-0.2228`, `PF=0.0`, `DSR=0.0`; `lightgbm` & `logreg` `REJECTED`; seluruh kandidat `0 trades` di holdout). Total trial DSR kumulatif menjadi **`6`**.
@@ -81,10 +80,10 @@ EA di sini adalah **ML Decision Engine**: model menghasilkan probabilitas, decis
 - Laporan PR wajib: ringkasan, file berubah, perintah test + output, risiko tersisa, bukti tidak ada jalur ML → order.
 - Jangan klaim test lulus atau tool tersedia tanpa menjalankannya.
 
-Perintah test & verifikasi sesuai [.github/workflows/ci.yml](../.github/workflows/ci.yml) (terverifikasi, 2 job aktif: `test` dan `test-ml` pada Python 3.11 + Node 20):
+Perintah test & verifikasi sesuai [.github/workflows/ci.yml](../.github/workflows/ci.yml) (3 job: `audit`, `test`, dan `test-ml` pada Python 3.11):
 - Job `test`: `python -m compileall -q config core ml scripts server strategy tests main.py`, `pytest -q`, `python scripts/check_env_drift.py` (memakai template `.env.example`), dan `npm run check:js`.
 - Job `test-ml`: `python -m compileall -q ml scripts tests` dan `pytest -q tests/test_ml_*.py` (dengan `requirements-ml.txt`).
-- Catatan CI: Ruff lint dan `pip-audit` belum dikonfigurasi di `ci.yml` (tercatat sebagai backlog Track A / ADR-0006).
+- Job `audit`: `ruff check .`, `pip-audit --strict` untuk kedua berkas requirements, dan `npm audit`.
 
 ## 2. Peta WP dan gerbang manusia
 

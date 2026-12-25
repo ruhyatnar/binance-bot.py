@@ -17,7 +17,7 @@ from pathlib import Path
 import platform
 import re
 import subprocess
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from core.history_store import interval_to_ms
 from ml.features import BINARY_LABEL_TO_ID, THREE_CLASS_LABEL_TO_ID, require_ml_libs
@@ -51,7 +51,7 @@ def _require_train_libs() -> dict[str, Any]:
         import joblib
         from sklearn.ensemble import HistGradientBoostingClassifier
         from sklearn.linear_model import LogisticRegression
-        from sklearn.metrics import accuracy_score, f1_score, log_loss
+        from sklearn.metrics import accuracy_score, average_precision_score, f1_score, log_loss, roc_auc_score
         from sklearn.pipeline import Pipeline
         from sklearn.preprocessing import StandardScaler
     except ImportError as exc:
@@ -67,6 +67,8 @@ def _require_train_libs() -> dict[str, Any]:
         "LogisticRegression": LogisticRegression,
         "accuracy_score": accuracy_score,
         "f1_score": f1_score,
+        "roc_auc_score": roc_auc_score,
+        "average_precision_score": average_precision_score,
         "log_loss": log_loss,
         "Pipeline": Pipeline,
         "StandardScaler": StandardScaler,
@@ -412,8 +414,8 @@ def compute_classification_metrics(
     proba: Any,
     *,
     label_mode: str,
-) -> dict[str, float]:
-    """Compute log-loss, Brier score, ECE (for UP class), accuracy, and macro-F1."""
+) -> dict[str, float | None]:
+    """Log-loss, Brier, ECE, ROC-AUC and PR-AUC (UP vs rest), accuracy, macro-F1."""
     libs = _require_train_libs()
     np = libs["np"]
     y = np.asarray(y_true, dtype=np.int64)
@@ -421,7 +423,10 @@ def compute_classification_metrics(
     n_classes = 3 if label_mode == "three_class" else 2
     up_id = THREE_CLASS_LABEL_TO_ID["UP"] if label_mode == "three_class" else BINARY_LABEL_TO_ID["UP"]
     if len(y) == 0:
-        return {"log_loss": 0.0, "brier_up": 0.0, "brier_macro": 0.0, "ece_up": 0.0, "accuracy": 0.0, "macro_f1": 0.0}
+        return {
+            "log_loss": 0.0, "brier_up": 0.0, "brier_macro": 0.0, "ece_up": 0.0,
+            "accuracy": 0.0, "macro_f1": 0.0, "roc_auc_up": None, "pr_auc_up": None,
+        }
 
     p_clip = np.clip(p, 1e-12, 1.0 - 1e-12)
     p_clip = p_clip / p_clip.sum(axis=1, keepdims=True)
@@ -433,11 +438,14 @@ def compute_classification_metrics(
     p_up = p_clip[:, up_id]
     brier_up = float(np.mean((p_up - y_up) ** 2))
     ece_up = _expected_calibration_error(y_up, p_up, np)
+    both_classes = 0.0 < y_up.mean() < 1.0  # AUC is undefined on a single class
     return {
         "log_loss": round(ll, 6),
         "brier_up": round(brier_up, 6),
         "brier_macro": round(brier_macro, 6),
         "ece_up": round(ece_up, 6),
+        "roc_auc_up": round(float(libs["roc_auc_score"](y_up, p_up)), 6) if both_classes else None,
+        "pr_auc_up": round(float(libs["average_precision_score"](y_up, p_up)), 6) if both_classes else None,
         "accuracy": round(float(libs["accuracy_score"](y, y_pred)), 6),
         "macro_f1": round(float(libs["f1_score"](y, y_pred, average="macro", zero_division=0)), 6),
     }
@@ -803,6 +811,7 @@ def _evaluate_model_candidate(
     num_trials: int,
     baseline_val_net_pnl: float | None,
     baseline_holdout_net_pnl: float | None = None,
+    strategy_net_pnl: tuple[float, float] | None = None,
     class_weight: str | None = None,
     model_params: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -926,8 +935,15 @@ def _evaluate_model_candidate(
         None if baseline_holdout_net_pnl is None else (holdout_sim["net_pnl"] > baseline_holdout_net_pnl)
     )
 
+    beats_strategy: bool | None = (
+        None
+        if strategy_net_pnl is None
+        else stitched_sim["net_pnl"] > strategy_net_pnl[0] and holdout_sim["net_pnl"] > strategy_net_pnl[1]
+    )
+
     if (
         val_gate["passed"]
+        and (beats_strategy is True)
         and beats_no_trade
         and beats_bh
         and (beats_baseline is True)
@@ -958,12 +974,17 @@ def _evaluate_model_candidate(
             "no_trade": {"net_pnl": 0.0, "total_trades": 0, "profit_factor": 0.0},
             "buy_and_hold_validation": {k: v for k, v in bh_val.items() if k not in ("trade_returns", "trade_pnls")},
             "buy_and_hold_holdout": {k: v for k, v in bh_holdout.items() if k not in ("trade_returns", "trade_pnls")},
+            "existing_strategy_net_pnl": (
+                None if strategy_net_pnl is None
+                else {"validation": strategy_net_pnl[0], "holdout": strategy_net_pnl[1]}
+            ),
         },
         "beats_checks": {
             "no_trade": beats_no_trade,
             "buy_and_hold": beats_bh,
             "baseline_logreg": beats_baseline,
             "baseline_logreg_holdout": beats_baseline_holdout,
+            "existing_strategy": beats_strategy,
         },
         "by_symbol_validation": _breakdown_by_column(
             stitched_val_df, stitched_val_proba, "symbol",
@@ -995,6 +1016,7 @@ def train_and_evaluate(
     prior_trials: int = 0,
     min_train_rows: int = 40,
     min_val_rows: int = 10,
+    strategy_baseline: Callable[[Any], float] | None = None,
 ) -> dict[str, Any]:
     """Run purged walk-forward + frozen-holdout training and evaluation across candidates."""
     _require_train_libs()
@@ -1028,6 +1050,15 @@ def train_and_evaluate(
         min_val_rows=min_val_rows,
     )
 
+    # Net PnL of the current non-ML strategy on the same rows; without it nothing is approved.
+    strategy_net_pnl: tuple[float, float] | None = None
+    if strategy_baseline is not None:
+        val_idx = [i for fold in split.folds for i in fold.val_idx]
+        strategy_net_pnl = (
+            strategy_baseline(sorted_df.iloc[val_idx]),
+            strategy_baseline(sorted_df.iloc[split.holdout_idx]),
+        )
+
     eff_prior_trials = int(prior_trials)
     num_trials = eff_prior_trials + len(names)
     results: dict[str, dict[str, Any]] = {}
@@ -1049,6 +1080,7 @@ def train_and_evaluate(
             num_trials=num_trials,
             baseline_val_net_pnl=None if name == "logreg" else baseline_val_net_pnl,
             baseline_holdout_net_pnl=None if name == "logreg" else baseline_holdout_net_pnl,
+            strategy_net_pnl=strategy_net_pnl,
             class_weight=cw,
         )
         if name == "logreg":

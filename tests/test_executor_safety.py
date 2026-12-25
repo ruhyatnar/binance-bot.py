@@ -513,7 +513,6 @@ def test_fixed_mode_free_usdt_precheck_and_insufficient_balance_backoff(tmp_path
 
 
 def test_market_sell_uses_market_lot_size_step(tmp_path):
-    from decimal import Decimal
     from core.filters import SymbolFilterCache
 
     executor, state, rest, ws, _ = _make_executor(

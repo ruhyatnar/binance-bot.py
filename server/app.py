@@ -1317,10 +1317,14 @@ def create_app(
         private_key_path = str(body.get("private_key_path") or "").strip()
 
         env_updates: dict[str, str] = {}
+        target_env = "testnet" if mode.startswith("testnet") else "mainnet"
         if api_key:
             env_updates["BINANCE_API_KEY"] = api_key
+            env_updates["BINANCE_KEY_ENVIRONMENT"] = target_env
         elif _is_placeholder(config.binance_api_key):
             raise HTTPException(status_code=400, detail="api_key is required")
+        elif (target_env == "testnet") != bool(config.exchange.testnet):
+            raise HTTPException(status_code=400, detail=f"A {target_env} api_key is required when switching environment")
 
         if auth_method == "ed25519":
             try:
@@ -1373,6 +1377,8 @@ def create_app(
 
         async with config_lock:
             await asyncio.to_thread(write_env_atomic, Path(env_path), env_updates)
+            # The in-app restart re-execs with this environment and dotenv does not override it.
+            os.environ.update(env_updates)
             await asyncio.to_thread(
                 save_setup_config_atomic,
                 Path(resolved_config_path),
@@ -1630,7 +1636,6 @@ def create_app(
         loaded: dict[str, Any], cfg_obj: AppConfig, run_backtest_fn: Any
     ) -> dict[str, Any]:
         import inspect
-        from decimal import Decimal
 
         sig = inspect.signature(run_backtest_fn)
         accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -1656,7 +1661,6 @@ def create_app(
         return bt_kwargs
 
     async def _run_backtest_impl(payload: dict[str, Any]) -> dict[str, Any]:
-        from decimal import Decimal
         from scripts.backtest import run_backtest
 
         loaded = await _load_backtest_inputs(payload)
@@ -1862,7 +1866,6 @@ def create_app(
     ) -> dict[str, Any]:
         if backtest_lock.locked():
             raise HTTPException(status_code=409, detail="Another backtest is already running")
-        from decimal import Decimal
         from scripts.backtest import run_backtest
 
         use_cache = bool(payload.get("use_cache", False))

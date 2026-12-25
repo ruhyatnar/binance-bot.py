@@ -148,11 +148,11 @@ def test_readiness_credentials_support_ed25519_and_require_secret_in_live(tmp_pa
         testnet=False,
         api_secret="",
         private_key_path=str(pem),
-        risk_overrides={"min_shadow_soak_trades": 0},
     )
     r_ed = evaluate_production_readiness(config=cfg_ed, state=state, db=db, rest_client=rest)
-    cred_pass = next(c for c in r_ed["checks"] if c["id"] == "credentials")
-    assert cred_pass["status"] == "PASS"
+    cred_ed = next(c for c in r_ed["checks"] if c["id"] == "credentials")
+    # The Ed25519 key is accepted; what still blocks is the missing shadow soak.
+    assert "Shadow soak" in cred_ed["detail"]
     db.close()
 
 

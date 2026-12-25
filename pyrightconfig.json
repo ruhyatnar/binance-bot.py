@@ -1,0 +1,8 @@
+{
+  "venvPath": ".",
+  "venv": "venv",
+  "typeCheckingMode": "off",
+  "reportUndefinedVariable": "error",
+  "reportMissingImports": "error",
+  "reportCallIssue": "error"
+}

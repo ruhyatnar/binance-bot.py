@@ -28,6 +28,8 @@ class SystemState:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._is_running: bool = True
+        # Set when the startup sync failed; blocks entries whatever is_running says.
+        self.reconcile_required: bool = False
         self._testnet: bool = True
         self.started_at: float = time.time()
 

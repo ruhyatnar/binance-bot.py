@@ -194,6 +194,11 @@ def run_doctor(
             ok, msg = check_port_available(bind_host, bind_port)
             results.append(("port_available", ok, msg))
 
+    if cfg is not None and cfg.binance_api_key and not os.getenv("BINANCE_KEY_ENVIRONMENT", "").strip():
+        results.append(
+            ("binance_key_environment", True, "not set; add BINANCE_KEY_ENVIRONMENT=testnet|mainnet to .env")
+        )
+
     # 6. REST ping & clock offset
     if skip_rest:
         results.append(("rest_ping", True, "skipped (--skip-rest)"))

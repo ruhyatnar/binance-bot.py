@@ -71,6 +71,8 @@ chmod 600 .env config/config.yaml
 | `ALERT_WEBHOOK_URL` | Opsional | Webhook HTTPS generik untuk payload JSON event notifikasi (tervalidasi anti-SSRF). |
 
 > **Aturan Drift `.env.example` (`scripts/check_env_drift.py`):**
+`BINANCE_KEY_ENVIRONMENT` (`testnet`/`mainnet`, opsional tetapi disarankan) menyatakan lingkungan penerbit API key. Bila tidak cocok dengan `exchange.testnet`, kredensial diabaikan dan bot tetap pause. Wizard setup mengisinya otomatis; mengganti lingkungan lewat WebUI mewajibkan API key baru.
+
 > Jangan menambahkan key aktif (tanpa tanda `#`) secara sembarangan ke `.env.example` atau memodifikasi key aktif tanpa menyinkronkan `.env` lokal/CI. `scripts/check_env_drift.py` (dijalankan di CI dan `doctor`) gagal jika ada key aktif pada `.env.example` yang hilang di `.env` atau jika terdapat nilai non-placeholder yang tampak seperti secret di `.env.example`.
 
 ### Variabel Lingkungan Tambahan (Opsional / Runtime)
@@ -92,11 +94,13 @@ File `config/config.yaml` memiliki 7 section yang dikenali dan divalidasi oleh `
 |---|---|
 | `exchange` | `testnet`, `symbols`, `recv_window_ms`, `ws_stale_seconds`, `request_timeout_sec`, `engine_poll_interval_seconds`, `kline_refresh_interval_seconds`, `htf_refresh_interval_seconds`, `reconcile_interval_seconds`, `enable_ws_klines`. |
 | `strategy` | `gain_threshold_pct`, `window_seconds`, `min_volume_multiplier`, `max_spread_pct`, `kline_interval`, `kline_limit`, `enable_mtf_regime`, `mtf_ema_period`, `mtf_kline_interval`, `mtf_slope_bars`, `chase_guard_pct`, `chase_guard_allow_breakout`, `knife_guard_pct`, `knife_guard_lookback_bars`, `anti_chase_max_atr_dist`, `anti_chase_ema_period`, `candle_min_close_strength`, `candle_min_body_ratio`, `atr_expansion_min_ratio`, `atr_expansion_sma_period`, `max_bar_gap_multiplier`, `max_fee_to_target_pct`, `max_rsi`, `rsi_period`, `atr_period`, `volume_lookback_bars`, `correlation_guard_enabled`, `max_portfolio_correlation`, `correlation_lookback_bars`, `min_window_coverage_ratio`, `symbol_overrides`. |
-| `risk` | `order_quote_usdt`, `max_open_positions`, `take_profit_pct`, `stop_loss_pct`, `trailing_stop_pct`, `trailing_activation_pct`, `trailing_rsi_exhaustion_threshold`, `trailing_rsi_tighten_factor`, `trailing_amend_step_pct`, `sl_mode` (`fixed_pct`/`atr`), `atr_sl_multiplier`, `atr_tp_multiplier`, `target_volatility_pct`, `kelly_fraction` (`<=0.25`), `kelly_min_trades`, `include_unrealized_in_daily_loss`, `rolling_drawdown_reset_daily`, `enforce_readiness_arming_gate`, `min_shadow_soak_trades`, `cusum_enabled`, `cusum_min_trades`, `cusum_slack_k`, `cusum_threshold_h`, `cusum_hard_threshold_h`, `cusum_action` (`throttle`/`pause`/`alert_only`), `max_step_dust_pct`, `order_timeout_seconds`, `symbol_cooldown_seconds`, `daily_max_loss_usdt`, `daily_profit_lock_usdt`, `breakeven_trigger_pct`, `breakeven_fee_buffer_pct`, `estimated_fee_rate_pct`, `time_stop_seconds`, `enable_exchange_stop_loss`, `exchange_stop_limit_offset_pct`, `enable_orphan_adoption`, `orphan_adopt_window_hours`, `max_slippage_pct`, `sizing_mode` (`fixed`/`fixed_usdt`/`risk_based`/`fixed_fractional`/`volatility_targeted`/`fractional_kelly`), `risk_per_trade_pct`, `max_symbol_allocation_pct`, `max_trades_per_day`, `max_loss_streak`, `loss_streak_pause_seconds`, `rolling_drawdown_limit_usdt`, `rolling_drawdown_window_trades`, `paper_trading`, `armed_for_live_orders`, `max_order_notional_usdt`, `max_total_exposure_usdt`, `enable_order_test_preflight`, `btc_crash_drop_pct`, `btc_crash_window_seconds`, `btc_crash_stale_seconds`, `pair_daily_max_loss_usdt`, `utc_session_windows`, `entry_order_type` (`MARKET`/`LIMIT`/`LIMIT_MAKER`), `limit_entry_offset_bps`, `limit_order_timeout_seconds`, `limit_order_max_reprices`, `limit_order_max_chase_pct`, `limit_order_timeout_action` (`cancel`/`market_fallback`), `grid_tp_enabled`, `grid_tp_steps`, `pending_smart_cancel_enabled`, `pending_max_runaway_atr`, `pending_max_bars_ttl`, `shadow_initial_usdt`, `shadow_latency_ms`, `shadow_maker_fee_pct`, `shadow_taker_fee_pct`, `shadow_db_path`, `local_paper_broker_on_testnet`. |
+| `risk` | `order_quote_usdt`, `max_open_positions`, `take_profit_pct`, `stop_loss_pct`, `trailing_stop_pct`, `trailing_activation_pct`, `trailing_rsi_exhaustion_threshold`, `trailing_rsi_tighten_factor`, `trailing_amend_step_pct`, `sl_mode` (`fixed_pct`/`atr`), `atr_sl_multiplier`, `atr_tp_multiplier`, `target_volatility_pct`, `kelly_fraction` (`<=0.25`), `kelly_min_trades`, `include_unrealized_in_daily_loss`, `rolling_drawdown_reset_daily`, `enforce_readiness_arming_gate`, `min_shadow_soak_trades`, `cusum_enabled`, `cusum_min_trades`, `cusum_slack_k`, `cusum_threshold_h`, `cusum_hard_threshold_h`, `cusum_action` (`throttle`/`pause`/`alert_only`), `max_step_dust_pct`, `order_timeout_seconds`, `symbol_cooldown_seconds`, `daily_max_loss_usdt`, `daily_profit_lock_usdt`, `breakeven_trigger_pct`, `breakeven_fee_buffer_pct`, `estimated_fee_rate_pct`, `time_stop_seconds`, `enable_exchange_stop_loss`, `exchange_stop_limit_offset_pct`, `enable_orphan_adoption`, `orphan_adopt_window_hours`, `max_slippage_pct`, `sizing_mode` (`fixed`/`fixed_usdt`/`risk_based`/`fixed_fractional`/`volatility_targeted`/`fractional_kelly`), `risk_per_trade_pct`, `max_symbol_allocation_pct`, `max_trades_per_day`, `max_loss_streak`, `loss_streak_pause_seconds`, `rolling_drawdown_limit_usdt`, `rolling_drawdown_window_trades`, `paper_trading`, `armed_for_live_orders`, `max_order_notional_usdt`, `max_total_exposure_usdt`, `max_total_open_risk_usdt`, `enable_order_test_preflight`, `btc_crash_drop_pct`, `btc_crash_window_seconds`, `btc_crash_stale_seconds`, `pair_daily_max_loss_usdt`, `utc_session_windows`, `entry_order_type` (`MARKET`/`LIMIT`/`LIMIT_MAKER`), `limit_entry_offset_bps`, `limit_order_timeout_seconds`, `limit_order_max_reprices`, `limit_order_max_chase_pct`, `limit_order_timeout_action` (`cancel`/`market_fallback`), `grid_tp_enabled`, `grid_tp_steps`, `pending_smart_cancel_enabled`, `pending_max_runaway_atr`, `pending_max_bars_ttl`, `shadow_initial_usdt`, `shadow_latency_ms`, `shadow_maker_fee_pct`, `shadow_taker_fee_pct`, `shadow_db_path`, `local_paper_broker_on_testnet`. |
 | `server` | `host`, `port`, `ws_push_interval_seconds`, `max_ws_clients`. |
 | `database` | `path` (default `data/bot_audit.db`). |
 
 `risk.max_total_exposure_usdt` (default `0.0` = nonaktif) membatasi total nilai posisi terbuka (dinilai pada mid price, fallback ke harga entry) ditambah seluruh order beli yang pending/in-flight. Order beli baru yang membuat total **melebihi** batas dilewati (tepat di batas masih diizinkan), termasuk market fallback dan reprice limit order. Exit (TP/SL/trailing/manual/panic) tidak pernah diblokir, dan posisi yang sudah melampaui batas tidak ditutup paksa.
+
+`risk.max_total_open_risk_usdt` (default `0.0` = nonaktif) membatasi modal yang hilang bila semua stop terisi: `(entry - stop) x qty` untuk tiap posisi, ditambah jarak stop order beli baru dan pending. Posisi tanpa stop dihitung penuh. Gap dan slippage melewati stop tidak dimodelkan. Exit tidak pernah diblokir.
 | `notifications` | `cooldown_seconds` (kredensial channel tetap hanya di `.env`). |
 | `screener` | `enabled`, `scan_interval_minutes`, `top_n_symbols`, `candidate_pool_size`, `trend_kline_interval`, `trend_kline_limit`, `min_quote_volume_usdt`, `testnet_min_quote_volume_usdt`, `max_spread_pct`, `testnet_max_spread_pct`, `min_adx`, `min_rsi`, `max_rsi`, `ema_fast_period`, `ema_slow_period`, `adx_period`, `rsi_period`, `atr_period`, `atr_score_min_pct`, `atr_score_max_pct`, `retain_score_bonus`, `denylist_symbols`. |
 
@@ -349,13 +353,51 @@ Opsi `main.py download-data` (`core/history_store.py`):
 
 ---
 
+## 8a. Runbook Insiden
+
+Ancaman dan kontrolnya: [THREAT_MODEL.md](THREAT_MODEL.md). Untuk semua skenario, pause dulu (`/pause` Telegram atau `POST /api/v1/control/toggle`) dan verifikasi posisi serta order di aplikasi Binance; itu sumber kebenaran.
+
+### Binance tidak bisa dijangkau
+
+1. Jangan restart berulang. Posisi dengan exchange stop tetap terlindungi di Binance.
+2. Posisi tanpa exchange stop tidak terlindungi selama gangguan: tutup manual di Binance bila perlu.
+3. Setelah pulih, tunggu log reconcile sukses sebelum `/resume`. Bila sinkronisasi startup gagal, entry ditolak (`reconciliation_required`) sampai satu siklus reconcile berhasil, meskipun sudah di-resume.
+
+### Hasil order tidak diketahui
+
+Log `CRITICAL` "Buy outcome for <SYMBOL> is unknown" berarti respons order hilang. Symbol itu diblokir dan dihitung dalam batas eksposur sampai bursa menjawab; reconcile memeriksanya otomatis (order terisi diadopsi sebagai posisi, sisa order dibatalkan, order yang tidak pernah sampai dilepas setelah 60 detik). Untuk limit entry, fill parsial yang sudah ada digabung dengan order susulan (market fallback atau reprice) menjadi satu posisi, sehingga fill itu belum punya stop sampai hasilnya diketahui; periksa saldo di Binance bila bursa lama tidak bisa dijangkau. Jangan menghapus state ini secara manual. Cari `clientOrderId` dari log di riwayat order Binance bila blokir tidak hilang.
+
+### API key dicabut atau bocor
+
+1. Hapus key di Binance, lalu periksa riwayat order dan withdrawal.
+2. Buat key baru tanpa izin withdrawal dan dengan IP allowlist; isi lewat wizard atau WebUI setup beserta environment-nya.
+3. Jalankan `./venv/bin/python main.py doctor`. Bila `BOT_ADMIN_TOKEN` ikut bocor, ganti juga.
+
+### Database rusak
+
+Backup dibuat lewat `POST /api/v1/system/backups` di `data/backups/` (`data/backups/shadow/` untuk shadow).
+
+1. Hentikan bot. `restore_db` tidak memeriksa apakah bot masih berjalan.
+2. Verifikasi: `./venv/bin/python -m scripts.restore_db --backup <backup.db> --target <database> --dry-run`
+3. Restore dengan perintah yang sama tanpa `--dry-run`. File lama disimpan sebagai `.pre_restore.<waktu>.bak`.
+4. Start, lalu cocokkan posisi terbuka dengan saldo Binance: transaksi setelah waktu backup tidak ada di database.
+
+Latihan restore: ulangi langkah 2 dan 3 dengan `--target` ke file sementara, minimal setiap bulan. Drill 2026-12-25 pada database uji yang sengaja dirusak pulih dengan `quick_check ok` dan posisi terbukanya utuh.
+
+### Database lebih baru dari aplikasi
+
+Startup menolak database dengan `user_version` lebih tinggi. Jalankan versi bot yang membuatnya, atau restore backup dari versi lama.
+
+---
+
 ## 9. CI dan Verifikasi Pengujian
 
 Langkah yang dijalankan pada pipeline CI (`.github/workflows/ci.yml`) dan verifikasi lokal (`package.json`):
 
 ```bash
-# 1. Byte-compile semua modul Python
-./venv/bin/python -m compileall -q config core scripts server strategy tests main.py
+# 1. Byte-compile dan lint
+./venv/bin/python -m compileall -q config core ml scripts server strategy tests main.py
+./venv/bin/ruff check .
 
 # 2. Seluruh unit & integration test backend
 ./venv/bin/python -m pytest -q
@@ -393,7 +435,7 @@ Setelah pemeriksaan lokal lulus, uji koneksi REST dan offset waktu dengan `./ven
 | `Another bot instance is already holding lock ...` | `ModeScopedInstanceLock` mencegah dua proses mengakses scope (`testnet`/`live`/`shadow`) atau file SQLite yang sama. Verifikasi proses aktif dengan `ps`/`systemctl status` sebelum melakukan apa pun; jangan menghapus lock file saat proses masih hidup. |
 | Health endpoint tidak merespons | Uji `curl -fsS http://127.0.0.1:8000/api/v1/health`, lalu cek log startup / `journalctl`. Jika server terikat ke `127.0.0.1`, akses dari luar VPS wajib memakai SSH tunnel (`ssh -N -L 8000:127.0.0.1:8000 ...`). |
 | API/WebUI mengembalikan `401 Unauthorized` atau `429` | Pastikan token Bearer cocok dengan `BOT_ADMIN_TOKEN` di `.env` yang sedang dibaca proses. Setelah 10 kegagalan per IP dalam 300 detik, `AuthFailureLimiter` memblokir sementara dengan `429` dan header `Retry-After`. Jangan pernah menempelkan token ke URL atau log publik. |
-| Live Mainnet otomatis ter-disarm atau `open_position` ditolak Hard Readiness Gate | Periksa `GET /api/v1/system/readiness` atau tab `System` -> `Production Readiness Scorecard`. Untuk Live Mainnet (`enforce_readiness_arming_gate=true`): (1) `risk.enable_exchange_stop_loss` wajib `true`; (2) jika `grid_tp_enabled=true` dan sizing `fixed`, `order_quote_usdt` wajib `>= 11.0`; (3) kredensial & filter simbol valid; (4) jika `min_shadow_soak_trades > 0`, shadow DB (`shadow_db_path`) harus memiliki minimal jumlah trade tertutup tersebut **dan** total net PnL positif (`> 0`); (5) `python -m scripts.validate_strategy` harus lulus untuk konfigurasi saat ini (ulangi setelah mengubah strategi, exit, atau simbol, dan paling lambat tiap 90 hari). |
+| Live Mainnet otomatis ter-disarm atau `open_position` ditolak Hard Readiness Gate | Periksa `GET /api/v1/system/readiness` atau tab `System` -> `Production Readiness Scorecard`. Untuk Live Mainnet (`enforce_readiness_arming_gate=true`): (1) `risk.enable_exchange_stop_loss` wajib `true`; (2) jika `grid_tp_enabled=true` dan sizing `fixed`, `order_quote_usdt` wajib `>= 11.0`; (3) kredensial & filter simbol valid; (4) `min_shadow_soak_trades >= 1` dan shadow DB (`shadow_db_path`) harus memiliki minimal sejumlah itu trade tertutup dari konfigurasi strategi saat ini **dan** total net PnL-nya positif (`> 0`); (5) `python -m scripts.validate_strategy` harus lulus untuk konfigurasi saat ini (ulangi setelah mengubah strategi, exit, atau simbol, dan paling lambat tiap 90 hari). |
 | `/ws/stream` langsung putus (kode `1008`) saat dibuka di browser | Periksa kecocokan header `Origin` dan `Host`: `server/app.py` menolak koneksi WebSocket bila `Origin` (mis. `http://vps-ip:8000` atau domain reverse proxy) berbeda dari `Host` yang diterima FastAPI. Gunakan SSH tunnel ke `127.0.0.1:8000` atau pastikan reverse proxy meneruskan header `Host` dengan benar. |
 | `PATCH /api/v1/config` ditolak `400 Explicit confirmation is required to enable live orders` | Payload yang mengaktifkan live orders (`paper_trading=false` & `armed_for_live_orders=true`) atau melonggarkan guard Mainnet (`testnet=false`, `enforce_readiness_arming_gate=false`, menurunkan `min_shadow_soak_trades`, atau mematikan `enable_exchange_stop_loss` di Mainnet) wajib menyertakan `"confirm_live_trading": true`. Periksa juga array `restart_required` pada respons bila mengubah `exchange.*`, `server.*`, `database.*`, `notifications.*`, atau `risk.paper_trading`/`risk.shadow_*`. |
 | Telegram RPC tidak merespons di grup/channel atau mengabaikan perintah | Untuk `TELEGRAM_CHAT_ID <= 0` (grup/supergroup) atau non-numerik, `TELEGRAM_ALLOWED_USER_IDS` di `.env`/environment service **wajib** diisi `user_id` Telegram pengirim (dipisahkan koma), jika tidak semua perintah ditolak. Pastikan juga jam sistem sinkron karena pesan lebih tua dari 120 detik diabaikan. Untuk `/panic`, kirim `/panic confirm` dalam 30 detik. |

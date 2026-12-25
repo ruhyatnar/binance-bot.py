@@ -1432,6 +1432,8 @@ async def reconcile_loop(
     shutdown_event: asyncio.Event,
     ws_client: Any = None,
     depth_engine: Optional[DepthCacheEngine] = None,
+    rest_client: Any = None,
+    state: Optional[SystemState] = None,
 ) -> None:
     """Periodically reconcile open orders and cancel stale timed-out orders."""
     while not shutdown_event.is_set():
@@ -1451,7 +1453,13 @@ async def reconcile_loop(
             if ws_client is not None and isinstance(SpeedExecutionEngine, type) and isinstance(ws_client, SpeedExecutionEngine):
                 await asyncio.to_thread(ws_client.probe_heartbeat)
             await asyncio.to_thread(executor.reconcile_open_orders)
+            pending_startup_sync = state is not None and state.reconcile_required
+            if pending_startup_sync:
+                await asyncio.to_thread(_load_initial_balances, rest_client, state)
             await asyncio.to_thread(executor.reconcile_positions_with_exchange)
+            if pending_startup_sync:
+                state.reconcile_required = False
+                logger.warning("Startup reconciliation succeeded; entries stay paused until resumed")
             if ws_client is not None and ws_client.should_rotate():
                 if not await asyncio.to_thread(executor.has_in_flight_orders):
                     await asyncio.to_thread(ws_client.rotate)
@@ -1901,6 +1909,7 @@ async def run_bot() -> int:
                 await asyncio.to_thread(executor.reconcile_positions_with_exchange)
             except Exception as exc:
                 system_state.is_running = False
+                system_state.reconcile_required = True
                 logger.error(
                     "Startup balance sync / position reconciliation failed; entries paused (is_running=False): %s",
                     exc,
@@ -2062,6 +2071,8 @@ async def run_bot() -> int:
                 shutdown_event=shutdown_event,
                 ws_client=ws_client,
                 depth_engine=depth_engine,
+                rest_client=rest_client,
+                state=system_state,
             ),
             name="reconcile_loop",
         )

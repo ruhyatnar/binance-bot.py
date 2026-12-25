@@ -210,6 +210,7 @@ class RiskConfig:
     armed_for_live_orders: bool = False
     max_order_notional_usdt: float = 100.0
     max_total_exposure_usdt: float = 0.0
+    max_total_open_risk_usdt: float = 0.0
     enable_order_test_preflight: bool = True
     btc_crash_drop_pct: float = 0.0
     btc_crash_window_seconds: int = 900
@@ -593,6 +594,9 @@ def load_config(
         max_total_exposure_usdt=_parse_float(
             rk_raw.get("max_total_exposure_usdt"), 0.0, "risk.max_total_exposure_usdt"
         ),
+        max_total_open_risk_usdt=_parse_float(
+            rk_raw.get("max_total_open_risk_usdt"), 0.0, "risk.max_total_open_risk_usdt"
+        ),
         enable_order_test_preflight=_parse_bool(rk_raw.get("enable_order_test_preflight"), True, "risk.enable_order_test_preflight"),
         btc_crash_drop_pct=_parse_float(rk_raw.get("btc_crash_drop_pct"), 0.0, "risk.btc_crash_drop_pct"),
         btc_crash_window_seconds=_parse_int(
@@ -816,6 +820,18 @@ def load_config(
         bot_admin_token=os.environ.get("BOT_ADMIN_TOKEN", "").strip(),
     )
 
+    # Keys look alike, so the operator declares which environment issued them.
+    declared = os.environ.get("BINANCE_KEY_ENVIRONMENT", "").strip().lower()
+    expected = "testnet" if config.exchange.testnet else "mainnet"
+    if declared and declared != expected:
+        logger.error(
+            "BINANCE_KEY_ENVIRONMENT=%r does not match exchange.testnet (%s expected); ignoring API credentials",
+            declared,
+            expected,
+        )
+        config.binance_api_key = config.binance_api_secret = ""
+        config.binance_private_key_path = None
+
     logger.info(
         "Loaded config (testnet=%s, symbols=%s, db=%s)",
         config.exchange.testnet,
@@ -913,6 +929,7 @@ _NON_NEGATIVE_RISK_FIELDS = {
     "rolling_drawdown_limit_usdt",
     "max_order_notional_usdt",
     "max_total_exposure_usdt",
+    "max_total_open_risk_usdt",
     "btc_crash_drop_pct",
     "btc_crash_window_seconds",
     "btc_crash_stale_seconds",

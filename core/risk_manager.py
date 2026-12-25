@@ -358,6 +358,23 @@ class RiskManager:
         total = Decimal(str(round(open_usdt, 8))) + new_and_pending_usdt
         return total <= cap, total
 
+    def check_total_open_risk(self, new_and_pending_usdt: Decimal) -> tuple[bool, Decimal]:
+        """Return ``(allowed, total)`` capital lost if every stop filled, plus new and pending buys.
+
+        ``risk.max_total_open_risk_usdt <= 0`` disables the cap. A position with no stop counts in full.
+        Gaps and slippage past a stop are not modelled.
+        """
+        cap = Decimal(str(getattr(self.config, "max_total_open_risk_usdt", 0.0) or 0.0))
+        if cap <= _ZERO:
+            return True, _ZERO
+        total = new_and_pending_usdt
+        for pos in self.state.get_positions():
+            entry = Decimal(str(pos.get("entry_price") or 0))
+            stop = Decimal(str(pos.get("stop_loss_price") or 0))
+            qty = Decimal(str(pos.get("quantity") or 0))
+            total += max(_ZERO, entry - stop) * qty
+        return total <= cap, total
+
     def can_open_position(
         self,
         symbol: str,
@@ -368,6 +385,8 @@ class RiskManager:
         """Return ``(allowed, reason)`` indicating whether a new position may be opened."""
         if not self.state.is_running:
             return False, "bot_paused"
+        if getattr(self.state, "reconcile_required", False) is True:
+            return False, "reconciliation_required"
 
         daily_pnl = (
             float(self.state.get_daily_pnl())

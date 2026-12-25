@@ -12,7 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import call, AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1046,7 +1046,7 @@ class TestSpeedExecutionEngine:
         rest_client.new_market_buy.return_value = {"orderId": 1, "status": "FILLED"}
         rest_client.cancel_order.return_value = {"orderId": 9, "status": "CANCELED"}
         engine = SpeedExecutionEngine(
-            api_key="k", api_secret="s", rest_client=rest_client, state=SystemState()
+            api_key="k", api_secret="s", rest_client=rest_client, state=SystemState(), recv_window_ms=40
         )
         engine._started = True
         _fake_ws(engine)
@@ -1054,7 +1054,8 @@ class TestSpeedExecutionEngine:
         api.order_place.return_value = _resp(data)
         api.order_cancel.return_value = _resp(data)
         assert engine.market_buy("BTCUSDT", "100.5", new_client_order_id="mb-1")["orderId"] == 1
-        rest_client.get_order.assert_called_once_with("BTCUSDT", orig_client_order_id="mb-1")
+        # Probed again after recvWindow closes, before the buy is resent.
+        assert rest_client.get_order.call_args_list == [call("BTCUSDT", orig_client_order_id="mb-1")] * 2
         rest_client.new_market_buy.assert_called_once_with("BTCUSDT", "100.5", new_client_order_id="mb-1")
         assert engine.cancel_order("BTCUSDT", 9)["orderId"] == 9
 

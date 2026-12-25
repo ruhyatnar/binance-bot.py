@@ -351,6 +351,21 @@ class SpeedExecutionEngine:
         make_coro: Callable[[], Awaitable[Any]],
         rest_call: Callable[[], dict[str, Any]],
     ) -> dict[str, Any]:
+        try:
+            return self._send_with_failover(action_name, sym, client_order_id, make_coro, rest_call)
+        except Exception as exc:
+            # Lets the executor look the order up later when its outcome is unknown.
+            setattr(exc, "client_order_id", client_order_id)
+            raise
+
+    def _send_with_failover(
+        self,
+        action_name: str,
+        sym: str,
+        client_order_id: str,
+        make_coro: Callable[[], Awaitable[Any]],
+        rest_call: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
         if not self._is_ws_ready():
             logger.warning("WS engine not ready for %s; failing over to REST", action_name)
             self._record_rest_failover()
@@ -364,23 +379,34 @@ class SpeedExecutionEngine:
                 self._record_ws_success((time.perf_counter() - t0) * 1000.0)
                 return validated
             logger.warning("WS %s returned invalid/missing orderId (%r); probing order before REST", action_name, resp)
-            self._record_rest_failover()
-            return self._probe_or_rest(sym, client_order_id, rest_call)
+            resend_after = None
         except Exception as exc:
             if not self._is_ambiguous(exc):
                 raise
             logger.warning("WS %s ambiguous (%s); probing order before REST", action_name, exc)
-            self._record_rest_failover()
-            return self._probe_or_rest(sym, client_order_id, rest_call)
+            is_buy = action_name.startswith(("market_buy", "limit_buy"))
+            resend_after = t0 + getattr(self, "recv_window_ms", 0) / 1000.0 if is_buy else None
+        self._record_rest_failover()
+        try:
+            return self._probe_or_rest(sym, client_order_id, rest_call, resend_after)
+        except Exception as exc:
+            # The request may have reached the exchange, whatever this later error says.
+            setattr(exc, "outcome_unknown", True)
+            raise
 
-    def _probe_or_rest(self, sym, client_order_id, rest_call):
+    def _probe_or_rest(self, sym, client_order_id, rest_call, resend_after=None):
         try:
             return self.rest_client.get_order(sym, orig_client_order_id=client_order_id)
         except Exception as probe_exc:
-            if classify_binance_error(probe_exc).code == -2013:
-                logger.info("Order %s not found (-2013); sending REST order", client_order_id)
-                return rest_call()
-            raise
+            if classify_binance_error(probe_exc).code != -2013:
+                raise
+        # A buy sent within recvWindow can still execute, so look again once the window closes.
+        remaining = (resend_after or 0.0) - time.perf_counter()
+        if remaining > 0:
+            time.sleep(remaining)
+            return self._probe_or_rest(sym, client_order_id, rest_call)
+        logger.info("Order %s not found (-2013); sending REST order", client_order_id)
+        return rest_call()
 
     def _place(self, sym: str, side: str, order_type: str, cid: str, **kw: Any) -> Callable[[], Awaitable[Any]]:
         # Strings are passed through untouched (SDK annotates float but serializes str as-is).

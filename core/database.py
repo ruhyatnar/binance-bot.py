@@ -72,6 +72,10 @@ def _utc_today() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+# Bump when a migration changes the schema; an older build then refuses the newer file.
+SCHEMA_VERSION = 1
+
+
 class DatabaseManager:
     """Thread-safe SQLite manager with WAL mode for trade audits and positions."""
 
@@ -106,6 +110,11 @@ class DatabaseManager:
             self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._conn.execute("PRAGMA mmap_size=0;")
             self._conn.execute("PRAGMA journal_size_limit=16777216;")
+            found = int(self._conn.execute("PRAGMA user_version;").fetchone()[0])
+            if found > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Database {self.db_path} has schema version {found}, this build supports {SCHEMA_VERSION}"
+                )
 
             self._conn.execute(
                 """
@@ -224,6 +233,10 @@ class DatabaseManager:
                 self._conn.execute(
                     "ALTER TABLE positions ADD COLUMN executed_grid_steps_json TEXT DEFAULT '[]'"
                 )
+            if "strategy_hash" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE positions ADD COLUMN strategy_hash TEXT DEFAULT ''"
+                )
             if "is_partial_leg" not in existing_cols:
                 self._conn.execute(
                     "ALTER TABLE positions ADD COLUMN is_partial_leg INTEGER DEFAULT 0"
@@ -277,6 +290,7 @@ class DatabaseManager:
                 ON trade_audit(symbol, side, timestamp)
                 """
             )
+            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             self._conn.commit()
         logger.info("Initialized SQLite database at %s", self.db_path)
 
@@ -496,6 +510,7 @@ class DatabaseManager:
         entry_slippage_bps: Optional[float] = None,
         signal_to_fill_ms: Optional[float] = None,
         initial_stop_loss_price: Optional[float] = None,
+        strategy_hash: str = "",
     ) -> int:
         opened_at = _utc_now_iso()
         init_qty = float(quantity) if initial_quantity is None else float(initial_quantity)
@@ -509,9 +524,9 @@ class DatabaseManager:
                         stop_loss_price, initial_stop_loss_price, take_profit_price, status,
                         realized_pnl, opened_at, closed_at, entry_fee_usdt,
                         trade_group_id, initial_quantity, executed_grid_steps_json, is_partial_leg,
-                        strategy_id, regime_tag, entry_slippage_bps, signal_to_fill_ms
+                        strategy_id, regime_tag, entry_slippage_bps, signal_to_fill_ms, strategy_hash
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         symbol.strip().upper(),
@@ -534,6 +549,7 @@ class DatabaseManager:
                         str(regime_tag or ""),
                         float(entry_slippage_bps) if entry_slippage_bps is not None else None,
                         float(signal_to_fill_ms) if signal_to_fill_ms is not None else None,
+                        str(strategy_hash or ""),
                     ),
                 )
             self._metrics_cache = None
@@ -593,9 +609,10 @@ class DatabaseManager:
                         realized_pnl, fee_usdt, exit_reason, opened_at, closed_at,
                         entry_fee_usdt, trade_group_id, initial_quantity,
                         executed_grid_steps_json, is_partial_leg,
-                        strategy_id, exit_slippage_bps
+                        strategy_id, exit_slippage_bps, strategy_hash
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, 'CLOSED_PARTIAL', ?, ?, ?, ?, ?, 0.0, ?, ?, ?, 1, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, 'CLOSED_PARTIAL', ?, ?, ?, ?, ?, 0.0, ?, ?, ?, 1, ?, ?,
+                        (SELECT strategy_hash FROM positions WHERE id = ?))
                     """,
                     (
                         symbol.strip().upper(),
@@ -614,6 +631,7 @@ class DatabaseManager:
                         str(executed_grid_steps_json),
                         str(strategy_id or "volatility_v1"),
                         float(exit_slippage_bps) if exit_slippage_bps is not None else None,
+                        int(position_id),
                     ),
                 )
             self._metrics_cache = None

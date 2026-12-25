@@ -9,14 +9,15 @@ import sqlite3
 from typing import Any, Optional
 import urllib.parse
 
-from core.validation_report import check_validation_report
+from core.validation_report import check_validation_report, strategy_fingerprint
 
 
-def _query_shadow_soak_stats(shadow_db: Path) -> tuple[int, float]:
-    """Read completed shadow trade-group count and realized PnL from shadow SQLite DB."""
+def _query_shadow_soak_stats(shadow_db: Path, config: Any) -> tuple[int, float]:
+    """Completed trade groups and realized PnL opened by the current strategy fingerprint."""
     if not shadow_db.is_file():
         return 0, 0.0
     try:
+        fingerprint = strategy_fingerprint(config)
         uri = f"file:{urllib.parse.quote(str(shadow_db.resolve()))}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=2.0)
         try:
@@ -34,6 +35,7 @@ def _query_shadow_soak_stats(shadow_db: Path) -> tuple[int, float]:
                         {pnl_expr}
                     FROM positions
                     WHERE status != 'OPEN'
+                      AND strategy_hash = ?
                       AND (
                           trade_group_id IS NULL
                           OR trade_group_id = ''
@@ -42,11 +44,13 @@ def _query_shadow_soak_stats(shadow_db: Path) -> tuple[int, float]:
                               WHERE status = 'OPEN' AND trade_group_id IS NOT NULL AND trade_group_id != ''
                           )
                       )
-                    """
+                    """,
+                    (fingerprint,),
                 ).fetchone()
             else:
                 row = conn.execute(
-                    f"SELECT COUNT(*), {pnl_expr} FROM positions WHERE status != 'OPEN'"
+                    f"SELECT COUNT(*), {pnl_expr} FROM positions WHERE status != 'OPEN' AND strategy_hash = ?",
+                    (fingerprint,),
                 ).fetchone()
             trades = int(row[0]) if row and row[0] is not None else 0
             raw_pnl = float(row[1]) if row and row[1] is not None else 0.0
@@ -210,8 +214,16 @@ def evaluate_production_readiness(
             10,
             "Exchange trading requires API key and secret or private key",
         )
-    elif is_live_mainnet and min_soak > 0:
-        soak_trades, soak_net_pnl = _query_shadow_soak_stats(shadow_db)
+    elif is_live_mainnet and min_soak <= 0:
+        _add(
+            "credentials",
+            "Exchange Credentials",
+            "FAIL",
+            10,
+            "risk.min_shadow_soak_trades must be at least 1 on Live Mainnet",
+        )
+    elif is_live_mainnet:
+        soak_trades, soak_net_pnl = _query_shadow_soak_stats(shadow_db, config)
         if soak_trades < min_soak:
             _add(
                 "credentials",
@@ -237,7 +249,7 @@ def evaluate_production_readiness(
                 f"API key present · shadow soak {soak_trades}/{min_soak} (net PnL {soak_net_pnl:+.2f} USDT)",
             )
     elif is_mainnet_shadow:
-        soak_trades, soak_net_pnl = _query_shadow_soak_stats(shadow_db)
+        soak_trades, soak_net_pnl = _query_shadow_soak_stats(shadow_db, config)
         base_msg = (
             "Local shadow broker active (no exchange keys required)"
             if not has_api_key

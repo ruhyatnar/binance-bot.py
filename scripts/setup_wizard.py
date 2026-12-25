@@ -343,6 +343,7 @@ def _run_terminal_wizard(env_path: Path, config_path: Path, example_path: Path) 
     auth_choice = input("Pilih metode [1/2] (default 1): ").strip() or "1"
     api_key = input("BINANCE_API_KEY (kosongkan jika nanti): ").strip()
     updates: dict[str, str] = {"BINANCE_API_KEY": api_key}
+    updates["BINANCE_KEY_ENVIRONMENT"] = ("testnet" if testnet else "mainnet") if api_key else ""
 
     if auth_choice == "2":
         try:

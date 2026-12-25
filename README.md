@@ -59,7 +59,8 @@ Detail opsi lengkap, REST API, WebSocket, Telegram RPC, dan `systemd` tersedia d
 ## Verifikasi dan Pengujian
 
 ```bash
-./venv/bin/python -m compileall -q config core scripts server strategy tests main.py
+./venv/bin/python -m compileall -q config core ml scripts server strategy tests main.py
+./venv/bin/ruff check .
 ./venv/bin/python -m pytest -q
 ./venv/bin/python scripts/check_env_drift.py
 npm run check:js
@@ -72,6 +73,7 @@ npx playwright test
 
 - [Arsitektur dan Desain Sistem](docs/ARCHITECTURE.md) — peta modul lengkap, alur runtime, transport & order lifecycle, matriks mode eksekusi, Hard Readiness Arming Gate, strategi/risiko, dan persistensi.
 - [Panduan Operasional, Konfigurasi, API, dan Troubleshooting](docs/OPERATIONS.md) — instalasi, `.env`, konfigurasi YAML, referensi REST/WebSocket/AI Analyst, WebUI, Telegram RPC, `systemd`, CLI, dan verifikasi.
+- [Threat Model](docs/THREAT_MODEL.md) — aset, ancaman, kontrol, dan risiko yang diterima.
 - [Troubleshooting](docs/OPERATIONS.md#10-troubleshooting) — diagnosis cepat menggunakan `doctor`, Readiness Gate, `/ws/stream`, Telegram RPC, AI Analyst, dan SQLite WAL.
 
 ## Batas Keselamatan Data
